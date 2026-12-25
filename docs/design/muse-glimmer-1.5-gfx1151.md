@@ -225,6 +225,8 @@ A draft tree, denser weights and attention kernels do not remove the jump. They 
 
 ### Design notes for a new or ported kernel
 
+For the full HIP kernel specification (private `GroupRows` layout, WMMA steps, buffer and graph-capture lifecycle, arithmetic bounds, licence audit and first three coding steps), see the [HIP 16-row uniform `Q4_K` FFN kernel note](hip-16-row-ffn-kernel.md).
+
 1. **Take scale and minimum out of the inner loop.** For a uniform `Q4_K` block let `S = d * scale_code` and `B = -dmin * min_code`, both in FP32, so that a weight is `S * q + B`. llama.cpp rounds activations to INT8 in sub-blocks of 32, each with an FP32 scale `d_j` and codes `u_j`. It stores two values, each rounded to FP16 on its own: `a_j = FP16(d_j)` and `t_j = FP16(d_j * sum(u_j))` ([HIP](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-cuda/quantize.cu#L770-L800), [Vulkan](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/vulkan-shaders/quantize_q8_1.comp#L80-L116)). The block then adds
 
    `S * sum over j of a_j * dot(q_j, u_j) + B * sum over j of t_j`
