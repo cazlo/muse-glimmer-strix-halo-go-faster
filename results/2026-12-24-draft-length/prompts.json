@@ -1,0 +1,27 @@
+{
+  "code": {
+    "effort": "low",
+    "max_tokens": 1500,
+    "text": "Make a tic-tac-toe game for two players in one HTML file, no dependencies, with win and draw detection, a score per player and a new game button. Reply with the full file in one ```html block."
+  },
+  "prose1": {
+    "effort": "low",
+    "max_tokens": 500,
+    "text": "Explain how a heat pump works, why its efficiency drops in cold weather, and what engineers do about it. Write about 500 words of plain prose."
+  },
+  "prose2": {
+    "effort": "low",
+    "max_tokens": 500,
+    "text": "Describe a day in the life of a lighthouse keeper in 1890, in about 400 words of plain prose."
+  },
+  "prose3": {
+    "effort": "low",
+    "max_tokens": 500,
+    "text": "Explain to a new manager how to give useful feedback, with one worked example. About 400 words of plain prose."
+  },
+  "reason": {
+    "effort": "high",
+    "max_tokens": 900,
+    "text": "Five friends finished a race. Ana was not first or last. Ben finished right after Cem. Dia beat Ana but not Cem. Eli was neither first nor second, and did not finish right behind Dia. Find every possible finishing order and prove that there are no others."
+  }
+}
