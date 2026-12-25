@@ -38,7 +38,7 @@ These rules apply to every speed gate below.
 In hand, from single runs: on b13489 Vulkan, steps get 2.7 times slower from 8 to 9 rows, and on b13508 still 2 times. The best draft length depends on the text [[1]](references.md#r1).
 
 1. **Stock Vulkan**, a current build, with draft lengths 0 to 9, 11 and 15, and the repeats that the single runs lack. b13507 and b13508 differ only by the change described in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows) [[13]](references.md#r13) and show its effect.
-2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. That needs a debug build or the driver's pipeline statistics. Such runs are not used for speed.
+2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. A first log is in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows). That needs a debug build or the driver's pipeline statistics. Such runs are not used for speed.
 3. **Stock HIP**, same tag, same draft lengths. Log every BLAS call.
 4. **Other engines:** Gufo with the Muse Glimmer extension, Loom, libosmos, and the two llama.cpp forks for this chip [[28]](references.md#r28) [[29]](references.md#r29), as far as they run the model. Each with its own weights and recommended settings.
 5. **Optional:** a Strix Halo.

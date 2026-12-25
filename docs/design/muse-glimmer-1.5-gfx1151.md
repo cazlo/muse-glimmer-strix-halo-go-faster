@@ -108,7 +108,7 @@ A draft adds 11.4 ms. Before Gufo had a dedicated kernel, 16 rows took 139 to 14
 
 Stock Vulkan grows faster even below the jump: from 4 to 8 rows by 3.5 to 4.6 ms per row. Carried on, a 16-row step would take 131 to 145 ms (projected).
 
-**The drafter** reads about 2.29 GB per draft, with the shared output head, and 0.16 GB to refill its context (counted from the GGUF). At 219 GB/s that is 11 ms (projected). Measured, 3 drafts add 21 ms to a step, which also pays for three more rows.
+**The drafter** reads about 2.29 GB per draft, with the shared output head, and 0.16 GB to refill its context (counted from the GGUF). At 219 GB/s that is 11 ms (projected). At 15 drafts it takes far longer today, about 39 ms (section 5). Measured, 3 drafts add 21 ms to a step, which also pays for three more rows.
 
 **What a faster 16-row step is worth.** On the coding prompt, measured with b13489: 33.1 tok/s at 292 ms. Projected at the same 9.68 tokens per step, against 59.8 tok/s, the lower of the runs with 7 drafts:
 
@@ -140,7 +140,25 @@ Four measurements here fit that diagnosis:
 | Turning narrow tiles off changes nothing: 290.5 and 294.7 ms at 10 and 16 rows | They are not used on this path |
 | Turning integer dot products off slows 8 rows from about 105 to 235 ms, but leaves 10 and 16 rows at 286 and 294 ms | The fast path up to 8 rows needs them; the path above 8 is a different one, as in the issue |
 
-The result with b13508 below is a fifth. A log of the shader itself is still missing.
+The third switch does not reach the INT8 cooperative-matrix path, so it does not test that path. The result with b13508 below is a fifth. The name and tile of the shader have still not been logged.
+
+**Where the time goes.** llama.cpp's timing log for b13489 with 15 drafts, target model only, mean time per matrix product in microseconds ([extract](../../results/2026-12-24-draft-length/timings-b13489-15-drafts.txt)):
+
+| Matrix, output x input | 7 columns | 16 columns | 48 columns | ms per step at 16 |
+| --- | ---: | ---: | ---: | ---: |
+| FFN gate and up, 19,968 x 6,656 | 387 | 1,228 | 1,210 | 127.7 |
+| FFN down, 6,656 x 19,968 | 340 | 1,568 | 1,643 | 81.6 |
+| Q and output gate, 4,096 x 6,656 | 88 and 113 | 249 | 290 | 25.9 |
+| O, 6,656 x 4,096 | 92 | 288 | 337 | 15.0 |
+| Output head, 202,048 x 6,656 | 3,405 | 10,129 | | 10.1 |
+| K and V, 256 x 6,656 | | 40 | 43 | 4.2 |
+
+- The log confirms the change of path: 7 columns run as matrix-vector products, 16 as matrix-matrix products.
+- From 7 to 16 columns, FFN gate and up take 3.2 times as long, FFN down 4.6 times. Sixteen columns take about as long as 48.
+- The FFN takes 209 of the 264 ms, 79%, about its share of the weights. All large matrices slow down, FFN down the most.
+- **The drafter is slow too.** It also runs at 16 columns, and its matrix products take about 39 ms per draft. A fix must cover its shapes as well.
+
+The log slows the run by 11%. The values for 16 columns are means over 109 passes. Those for 7 and 48 columns come from one pass each while reading the prompt, so they are rough; K and V at 7 columns are left out because of an outlier.
 
 **The upstream change.** Pull request 34507, by vnassar after a prototype by AccursedGalaxy, adds 16- and 32-column tiles to that path. b13508 is the first build with it, and b13507 the last without [[13]](../references.md#r13). Reported for Gemma 4 E4B in `Q4_K_M` on an RX 7900 XTX:
 
@@ -162,9 +180,9 @@ There the jump shrank but did not disappear.
 | 11 | 12 | 287.9 | 214.1 | 8.00 | 37.3 |
 | 15 | 16 | 292.2 to 292.3 | 214.8 | 9.26 | 43.1 |
 
-The b13489 column is from section 3, mostly with 1,500 tokens. With 1,500 tokens, 15 drafts gave 217.9 ms and 45.6 tok/s. Other prompts with b13508: prose1 at 15 drafts 13.8 tok/s; prose2 at 15 drafts 12.3 tok/s.
+The b13489 column is from section 3, mostly with 1,500 tokens. With 1,500 tokens, 15 drafts gave 217.9 ms and 45.6 tok/s. On the other prompts 15 drafts with b13508 gave 13.8, 12.3 and 11.5 tok/s on prose and 24.3 on reasoning, about half of what 7 drafts gave with b13489.
 
-So the change helps on this chip: steps of 9 to 16 rows are 26 to 29% shorter. The change touches only that path, so these rows very likely use it. (b13489 and b13508 are 19 tags apart; b13507 against b13508 would isolate it.) But the step still doubles at 9 rows. Upstream's change alone does not make long drafts pay on `gfx1151`. Whether better tiles, a K-split or the matrix-vector path closes the rest is the question for the Vulkan track.
+So the change helps on this chip: steps of 9 to 16 rows are 26 to 29% shorter. The change touches only that path, so these rows very likely use it. (b13489 and b13508 are 19 tags apart; b13507 against b13508 would isolate it.) But the step still doubles at 9 rows. So the missing narrow tiles were not the whole cause, and upstream's change alone does not make long drafts pay on `gfx1151`. Whether better tiles, a K-split or the matrix-vector path closes the rest is the question for the Vulkan track.
 
 ## 6. The hardware
 

@@ -7,6 +7,7 @@ One machine, one session, single runs. Good for seeing the shape of the curve, n
 | File | Content |
 | --- | --- |
 | [`results.jsonl`](results.jsonl) | One line per request, in the order they ran |
+| [`timings-b13489-15-drafts.txt`](timings-b13489-15-drafts.txt) | Time per operation at 15 drafts, from llama.cpp's Vulkan timing log |
 | [`prompts.json`](prompts.json) | Prompt text, token limit and reasoning effort |
 | [`sweep.py`](sweep.py) | The runner. A cleaned copy: paths became arguments. The copy was tested against a stub server only |
 
@@ -19,7 +20,8 @@ One machine, one session, single runs. Good for seeing the shape of the curve, n
 | `nine rows` | 8 drafts, stock settings |
 | `more prompts` | Five prompts at 3, 5, 6 and 7 drafts |
 | `integer dot product off` | `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` |
+| `timing log` | `GGML_VK_PERF_LOGGER=1`, which slows the run (324 against 292 ms per step). Do not compare its speed |
 | `b13508, code` | The first build with [pull request 34507](https://github.com/ggml-org/llama.cpp/pull/34507), stock settings |
-| `b13508, more prompts` | The same prompts at 15 drafts (incomplete: the series was still running) |
+| `b13508, more prompts` | The same prompts at 7 and 15 drafts (incomplete: the series was still running) |
 
 **Reading the fields.** `draft_max` is `--spec-draft-n-max`; a full draft of N is verified in N + 1 rows. `tok_s` is the server's own figure. `tok_per_step` and `ms_per_step` are estimates: steps are counted as output tokens minus accepted drafts, which includes the first token and the edges of the request. `draft-dflash` and `draft-dflash2` select the same code for this drafter. Many prose and all reasoning runs reached the token limit before the answer began, so they mostly measure reasoning text.
