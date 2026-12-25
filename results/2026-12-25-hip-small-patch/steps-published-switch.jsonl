@@ -1,0 +1,2 @@
+{"setting": "hip", "n_max": 15, "repeat": 1, "date": "2026-12-25", "ms_per_step": 115.183, "steps": 62, "tokens": 558, "tok_s": 77.996, "prompt_tok_s": 306.8, "drafted": 915, "accepted": 496, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "patch", "n_max": 15, "repeat": 1, "date": "2026-12-25", "ms_per_step": 96.383, "steps": 62, "tokens": 558, "tok_s": 93.21, "prompt_tok_s": 309.5, "drafted": 915, "accepted": 496, "finish": "stop", "reply": "88170b48379a"}
