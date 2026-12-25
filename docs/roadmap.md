@@ -94,7 +94,7 @@ General improvements, so upstream is the preferred home. Each needs its own base
 
 **Target:** as in V1. On this chip a HIP kernel in another engine has come close to it: 70 ms for 16 rows plus 11 ms for the draft (reported [[17]](references.md#r17)).
 
-It starts from stock HIP, which already has a matrix kernel for 3 to 16 rows [[11]](references.md#r11), and from the [design notes](design/muse-glimmer-1.5-gfx1151.md#design-notes-for-a-new-or-ported-kernel).
+It starts from stock HIP, which already has a matrix kernel for 3 to 16 rows [[11]](references.md#r11), the [design notes](design/muse-glimmer-1.5-gfx1151.md#design-notes-for-a-new-or-ported-kernel), and the [HIP 16-row FFN kernel note](design/hip-16-row-ffn-kernel.md).
 
 **Pass:** a gain of 10% over the control, without a regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). Whether current stock is affected is not known.
 
