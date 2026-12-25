@@ -9,7 +9,7 @@ Work towards running Meta's Muse Glimmer 1.5 30B faster on AMD Strix Halo and Go
 - **Not reached:** the 25% we had aimed for on code. At 15 drafts it was 17% on 6 new prompts (3 to 27%), and 18% with the 3 older ones (7 to 32%). Prose varies widely, and some replies got slower, among them both prose answers behind long prompts.
 - **Correctness:** one failure on limits fixed beforehand, and a pass in a follow-up on new prose. [Both are recorded](docs/design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness).
 
-All figures, failed runs included, are in the [results](results/2026-12-25-vulkan-prototype/README.md). To try it, [build it](packaging/vulkan/README.md), set `GGML_VK_Q4K_WIDE16=1` and draft 11 tokens. A HIP path is the second track. Stock HIP is [measured](results/2026-12-25-hip-baseline/README.md): on code it is about 6% slower than the prototype. Our own HIP kernel is so far a [design note](docs/design/hip-16-row-ffn-kernel.md).
+All figures, failed runs included, are in the [results](results/2026-12-25-vulkan-prototype/README.md). To try it, [build it](packaging/vulkan/README.md), set `GGML_VK_Q4K_WIDE16=1` and draft 11 tokens. A HIP path is the second track. Stock HIP is [measured](results/2026-12-25-hip-baseline/README.md): on code it is about 6% slower than the prototype. A [small HIP patch](patches/hip/README.md) shortened its steps by 16% on three code prompts, with the same output. That is a [quick sample](results/2026-12-25-hip-small-patch/README.md) from one session, one pass per prompt, and a full test is open. Our own HIP kernel is so far a [design note](docs/design/hip-16-row-ffn-kernel.md).
 
 It is for people with a Ryzen AI Max+ 395 (Radeon 8060S) or Ryzen AI Max+ PRO 495 (Radeon 8065S) on Linux who run this model with its DFlash-2 drafter, one request at a time, and want an ordinary llama.cpp server with vision and tool calls.
 
@@ -82,8 +82,8 @@ A Linux `llama-server` build as a GitHub release asset, for Vulkan first and the
 ## Documents
 
 - [Design](docs/design/muse-glimmer-1.5-gfx1151.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md)
-- Results with prompts and data: [Vulkan prototype](results/2026-12-25-vulkan-prototype/README.md), [stock HIP](results/2026-12-25-hip-baseline/README.md), [draft length on stock Vulkan](results/2026-12-24-draft-length/README.md)
-- [Patches](patches/vulkan/README.md), build scripts for [Vulkan](packaging/vulkan/README.md) and [HIP](packaging/hip/README.md), [benchmark scripts](bench/README.md), [correctness harness](reference/README.md)
+- Results with prompts and data: [Vulkan prototype](results/2026-12-25-vulkan-prototype/README.md), [stock HIP](results/2026-12-25-hip-baseline/README.md), [small HIP patch, quick sample](results/2026-12-25-hip-small-patch/README.md), [draft length on stock Vulkan](results/2026-12-24-draft-length/README.md)
+- Patches for [Vulkan](patches/vulkan/README.md) and [HIP](patches/hip/README.md), build scripts for [Vulkan](packaging/vulkan/README.md) and [HIP](packaging/hip/README.md), [benchmark scripts](bench/README.md), [correctness harness](reference/README.md)
 - [References and credits](docs/references.md), [corrections to the initial research](docs/corrections.md)
 - [Rules for coding agents](AGENTS.md)
 

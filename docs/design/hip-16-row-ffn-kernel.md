@@ -1,6 +1,6 @@
 # HIP 16-Row Uniform `Q4_K` FFN Kernel on `gfx1151`
 
-Status: source study. Step 1 of section 7 was run on 2026-12-25: [stock HIP baseline](../../results/2026-12-25-hip-baseline/README.md). It answers open questions 1 and 2 of section 8; the text below is from before. No kernel has been written. **Measured** means by this project, **reported** by the cited source, **projected** calculated here. 1 GB = 10^9 bytes, 1 MiB = 2^20 bytes.
+Status: source study. Step 1 of section 7 was run on 2026-12-25: [stock HIP baseline](../../results/2026-12-25-hip-baseline/README.md). It answers open questions 1 and 2 of section 8; the text below is from before. The small patch of the stock kernel that section 4 suggests was tried on the same day, in a [quick sample](../../results/2026-12-25-hip-small-patch/README.md): 368 us for FFN gate and up and 345 us for FFN down at 16 rows, against 437 and 489 for stock. Wider loads alone brought nothing; loading ahead did. The kernel described here has to beat those figures. It is not in this repository. **Measured** means by this project, **reported** by the cited source, **projected** calculated here. 1 GB = 10^9 bytes, 1 MiB = 2^20 bytes.
 
 ## Summary
 

@@ -1,0 +1,5 @@
+kernel,rows,vgprs,scratch_bytes_per_lane,occupancy_waves_per_simd
+"mul_mat_q_few_wmma, Q4_K, stock",3 to 8,114,0,12
+"mul_mat_q_few_wmma, Q4_K, stock",9 to 16,109,0,12
+"mul_mat_q_few_wmma, Q4_K, patch",3 to 8,162,0,9
+"mul_mat_q_few_wmma, Q4_K, patch",9 to 16,209,0,7

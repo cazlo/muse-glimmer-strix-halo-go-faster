@@ -1,0 +1,269 @@
+series,build,repeat,output,input,matrices_in_turn,rows,us
+"variants, one repeat",stock,1,19968,6656,4,8,421.85
+"variants, one repeat",stock,1,19968,6656,4,16,443.19
+"variants, one repeat",stock,1,6656,19968,4,8,462.58
+"variants, one repeat",stock,1,6656,19968,4,16,485.82
+"variants, one repeat",1 wide loads,1,19968,6656,4,8,387.18
+"variants, one repeat",1 wide loads,1,19968,6656,4,16,435.46
+"variants, one repeat",1 wide loads,1,6656,19968,4,8,354.77
+"variants, one repeat",1 wide loads,1,6656,19968,4,16,487.32
+"variants, one repeat",2 half-wave split,1,19968,6656,4,8,359.22
+"variants, one repeat",2 half-wave split,1,19968,6656,4,16,439.55
+"variants, one repeat",2 half-wave split,1,6656,19968,4,8,356.69
+"variants, one repeat",2 half-wave split,1,6656,19968,4,16,460.47
+"variants, one repeat",3 scale and minimum after the loop,1,19968,6656,4,8,409.98
+"variants, one repeat",3 scale and minimum after the loop,1,19968,6656,4,16,403.32
+"variants, one repeat",3 scale and minimum after the loop,1,6656,19968,4,8,375.13
+"variants, one repeat",3 scale and minimum after the loop,1,6656,19968,4,16,358.94
+"variants, one repeat",4 next weights ahead,1,19968,6656,4,8,381.13
+"variants, one repeat",4 next weights ahead,1,19968,6656,4,16,433.30
+"variants, one repeat",4 next weights ahead,1,6656,19968,4,8,385.33
+"variants, one repeat",4 next weights ahead,1,6656,19968,4,16,401.22
+"variants, one repeat",5 whole block at once,1,19968,6656,4,8,380.91
+"variants, one repeat",5 whole block at once,1,19968,6656,4,16,416.31
+"variants, one repeat",5 whole block at once,1,6656,19968,4,8,376.01
+"variants, one repeat",5 whole block at once,1,6656,19968,4,16,417.24
+"variants, one repeat",6 24-bit multiply,1,19968,6656,4,8,375.54
+"variants, one repeat",6 24-bit multiply,1,19968,6656,4,16,450.19
+"variants, one repeat",6 24-bit multiply,1,6656,19968,4,8,345.11
+"variants, one repeat",6 24-bit multiply,1,6656,19968,4,16,495.79
+"variants, one repeat",7 = 1 with K split evenly,1,19968,6656,4,8,374.00
+"variants, one repeat",7 = 1 with K split evenly,1,19968,6656,4,16,476.52
+"variants, one repeat",7 = 1 with K split evenly,1,6656,19968,4,8,358.36
+"variants, one repeat",7 = 1 with K split evenly,1,6656,19968,4,16,477.17
+"variants, one repeat",8 = 2+4,1,19968,6656,4,8,372.21
+"variants, one repeat",8 = 2+4,1,19968,6656,4,16,402.26
+"variants, one repeat",8 = 2+4,1,6656,19968,4,8,388.51
+"variants, one repeat",8 = 2+4,1,6656,19968,4,16,381.64
+"variants, one repeat",9 = 8 + next activations ahead,1,19968,6656,4,8,383.75
+"variants, one repeat",9 = 8 + next activations ahead,1,19968,6656,4,16,362.26
+"variants, one repeat",9 = 8 + next activations ahead,1,6656,19968,4,8,375.98
+"variants, one repeat",9 = 8 + next activations ahead,1,6656,19968,4,16,348.63
+"variants, one repeat",10 = 9+6,1,19968,6656,4,8,371.80
+"variants, one repeat",10 = 9+6,1,19968,6656,4,16,361.04
+"variants, one repeat",10 = 9+6,1,6656,19968,4,8,368.42
+"variants, one repeat",10 = 9+6,1,6656,19968,4,16,343.37
+"variants, one repeat",12 = 10 with K split evenly,1,19968,6656,4,8,366.40
+"variants, one repeat",12 = 10 with K split evenly,1,19968,6656,4,16,373.70
+"variants, one repeat",12 = 10 with K split evenly,1,6656,19968,4,8,354.04
+"variants, one repeat",12 = 10 with K split evenly,1,6656,19968,4,16,358.92
+"variants, one repeat",14 = 10 without the split,1,19968,6656,4,8,409.45
+"variants, one repeat",14 = 10 without the split,1,19968,6656,4,16,382.58
+"variants, one repeat",14 = 10 without the split,1,6656,19968,4,8,363.67
+"variants, one repeat",14 = 10 without the split,1,6656,19968,4,16,363.29
+"variants, three repeats",stock,1,19968,6656,4,8,422.57
+"variants, three repeats",stock,1,19968,6656,4,16,438.07
+"variants, three repeats",stock,1,6656,19968,4,8,465.85
+"variants, three repeats",stock,1,6656,19968,4,16,489.67
+"variants, three repeats",2 half-wave split,1,19968,6656,4,8,359.48
+"variants, three repeats",2 half-wave split,1,19968,6656,4,16,432.60
+"variants, three repeats",2 half-wave split,1,6656,19968,4,8,355.49
+"variants, three repeats",2 half-wave split,1,6656,19968,4,16,458.56
+"variants, three repeats",3 scale and minimum after the loop,1,19968,6656,4,8,403.03
+"variants, three repeats",3 scale and minimum after the loop,1,19968,6656,4,16,401.36
+"variants, three repeats",3 scale and minimum after the loop,1,6656,19968,4,8,370.72
+"variants, three repeats",3 scale and minimum after the loop,1,6656,19968,4,16,356.06
+"variants, three repeats",5 whole block at once,1,19968,6656,4,8,383.33
+"variants, three repeats",5 whole block at once,1,19968,6656,4,16,410.77
+"variants, three repeats",5 whole block at once,1,6656,19968,4,8,375.76
+"variants, three repeats",5 whole block at once,1,6656,19968,4,16,416.44
+"variants, three repeats",8 = 2+4,1,19968,6656,4,8,375.01
+"variants, three repeats",8 = 2+4,1,19968,6656,4,16,399.59
+"variants, three repeats",8 = 2+4,1,6656,19968,4,8,387.81
+"variants, three repeats",8 = 2+4,1,6656,19968,4,16,385.23
+"variants, three repeats",9 = 8 + next activations ahead,1,19968,6656,4,8,389.53
+"variants, three repeats",9 = 8 + next activations ahead,1,19968,6656,4,16,365.68
+"variants, three repeats",9 = 8 + next activations ahead,1,6656,19968,4,8,374.95
+"variants, three repeats",9 = 8 + next activations ahead,1,6656,19968,4,16,347.73
+"variants, three repeats",10 = 9+6,1,19968,6656,4,8,365.37
+"variants, three repeats",10 = 9+6,1,19968,6656,4,16,362.81
+"variants, three repeats",10 = 9+6,1,6656,19968,4,8,370.32
+"variants, three repeats",10 = 9+6,1,6656,19968,4,16,341.26
+"variants, three repeats",12 = 10 with K split evenly,1,19968,6656,4,8,366.66
+"variants, three repeats",12 = 10 with K split evenly,1,19968,6656,4,16,367.03
+"variants, three repeats",12 = 10 with K split evenly,1,6656,19968,4,8,353.65
+"variants, three repeats",12 = 10 with K split evenly,1,6656,19968,4,16,356.99
+"variants, three repeats",stock,2,19968,6656,4,8,417.89
+"variants, three repeats",stock,2,19968,6656,4,16,434.23
+"variants, three repeats",stock,2,6656,19968,4,8,464.46
+"variants, three repeats",stock,2,6656,19968,4,16,493.02
+"variants, three repeats",2 half-wave split,2,19968,6656,4,8,364.82
+"variants, three repeats",2 half-wave split,2,19968,6656,4,16,436.27
+"variants, three repeats",2 half-wave split,2,6656,19968,4,8,353.14
+"variants, three repeats",2 half-wave split,2,6656,19968,4,16,456.12
+"variants, three repeats",3 scale and minimum after the loop,2,19968,6656,4,8,400.96
+"variants, three repeats",3 scale and minimum after the loop,2,19968,6656,4,16,402.75
+"variants, three repeats",3 scale and minimum after the loop,2,6656,19968,4,8,370.51
+"variants, three repeats",3 scale and minimum after the loop,2,6656,19968,4,16,360.41
+"variants, three repeats",5 whole block at once,2,19968,6656,4,8,382.25
+"variants, three repeats",5 whole block at once,2,19968,6656,4,16,421.98
+"variants, three repeats",5 whole block at once,2,6656,19968,4,8,376.52
+"variants, three repeats",5 whole block at once,2,6656,19968,4,16,417.63
+"variants, three repeats",8 = 2+4,2,19968,6656,4,8,375.65
+"variants, three repeats",8 = 2+4,2,19968,6656,4,16,403.79
+"variants, three repeats",8 = 2+4,2,6656,19968,4,8,388.71
+"variants, three repeats",8 = 2+4,2,6656,19968,4,16,382.28
+"variants, three repeats",9 = 8 + next activations ahead,2,19968,6656,4,8,375.48
+"variants, three repeats",9 = 8 + next activations ahead,2,19968,6656,4,16,362.18
+"variants, three repeats",9 = 8 + next activations ahead,2,6656,19968,4,8,375.68
+"variants, three repeats",9 = 8 + next activations ahead,2,6656,19968,4,16,348.28
+"variants, three repeats",10 = 9+6,2,19968,6656,4,8,368.86
+"variants, three repeats",10 = 9+6,2,19968,6656,4,16,360.90
+"variants, three repeats",10 = 9+6,2,6656,19968,4,8,368.06
+"variants, three repeats",10 = 9+6,2,6656,19968,4,16,342.28
+"variants, three repeats",12 = 10 with K split evenly,2,19968,6656,4,8,364.59
+"variants, three repeats",12 = 10 with K split evenly,2,19968,6656,4,16,370.94
+"variants, three repeats",12 = 10 with K split evenly,2,6656,19968,4,8,357.45
+"variants, three repeats",12 = 10 with K split evenly,2,6656,19968,4,16,361.74
+"variants, three repeats",stock,3,19968,6656,4,8,419.70
+"variants, three repeats",stock,3,19968,6656,4,16,435.33
+"variants, three repeats",stock,3,6656,19968,4,8,466.11
+"variants, three repeats",stock,3,6656,19968,4,16,486.52
+"variants, three repeats",2 half-wave split,3,19968,6656,4,8,360.60
+"variants, three repeats",2 half-wave split,3,19968,6656,4,16,442.47
+"variants, three repeats",2 half-wave split,3,6656,19968,4,8,353.45
+"variants, three repeats",2 half-wave split,3,6656,19968,4,16,461.44
+"variants, three repeats",3 scale and minimum after the loop,3,19968,6656,4,8,407.37
+"variants, three repeats",3 scale and minimum after the loop,3,19968,6656,4,16,407.83
+"variants, three repeats",3 scale and minimum after the loop,3,6656,19968,4,8,370.56
+"variants, three repeats",3 scale and minimum after the loop,3,6656,19968,4,16,360.11
+"variants, three repeats",5 whole block at once,3,19968,6656,4,8,384.58
+"variants, three repeats",5 whole block at once,3,19968,6656,4,16,416.55
+"variants, three repeats",5 whole block at once,3,6656,19968,4,8,375.42
+"variants, three repeats",5 whole block at once,3,6656,19968,4,16,415.68
+"variants, three repeats",8 = 2+4,3,19968,6656,4,8,378.20
+"variants, three repeats",8 = 2+4,3,19968,6656,4,16,404.68
+"variants, three repeats",8 = 2+4,3,6656,19968,4,8,391.57
+"variants, three repeats",8 = 2+4,3,6656,19968,4,16,379.35
+"variants, three repeats",9 = 8 + next activations ahead,3,19968,6656,4,8,380.41
+"variants, three repeats",9 = 8 + next activations ahead,3,19968,6656,4,16,363.15
+"variants, three repeats",9 = 8 + next activations ahead,3,6656,19968,4,8,375.18
+"variants, three repeats",9 = 8 + next activations ahead,3,6656,19968,4,16,345.85
+"variants, three repeats",10 = 9+6,3,19968,6656,4,8,368.37
+"variants, three repeats",10 = 9+6,3,19968,6656,4,16,363.36
+"variants, three repeats",10 = 9+6,3,6656,19968,4,8,369.11
+"variants, three repeats",10 = 9+6,3,6656,19968,4,16,341.71
+"variants, three repeats",12 = 10 with K split evenly,3,19968,6656,4,8,370.07
+"variants, three repeats",12 = 10 with K split evenly,3,19968,6656,4,16,368.07
+"variants, three repeats",12 = 10 with K split evenly,3,6656,19968,4,8,357.66
+"variants, three repeats",12 = 10 with K split evenly,3,6656,19968,4,16,360.04
+patch,stock,1,19968,6656,4,1,343.23
+patch,stock,1,19968,6656,4,3,408.34
+patch,stock,1,19968,6656,4,8,410.23
+patch,stock,1,19968,6656,4,9,432.79
+patch,stock,1,19968,6656,4,16,435.53
+patch,stock,1,6656,19968,4,1,335.82
+patch,stock,1,6656,19968,4,3,460.98
+patch,stock,1,6656,19968,4,8,462.82
+patch,stock,1,6656,19968,4,9,483.47
+patch,stock,1,6656,19968,4,16,489.12
+patch,stock,1,4096,6656,18,1,79.27
+patch,stock,1,4096,6656,18,3,106.70
+patch,stock,1,4096,6656,18,8,108.76
+patch,stock,1,4096,6656,18,9,117.06
+patch,stock,1,4096,6656,18,16,119.92
+patch,patch,1,19968,6656,4,1,344.52
+patch,patch,1,19968,6656,4,3,361.22
+patch,patch,1,19968,6656,4,8,367.83
+patch,patch,1,19968,6656,4,9,359.76
+patch,patch,1,19968,6656,4,16,368.75
+patch,patch,1,6656,19968,4,1,331.77
+patch,patch,1,6656,19968,4,3,366.93
+patch,patch,1,6656,19968,4,8,368.22
+patch,patch,1,6656,19968,4,9,345.68
+patch,patch,1,6656,19968,4,16,347.14
+patch,patch,1,4096,6656,18,1,79.27
+patch,patch,1,4096,6656,18,3,103.38
+patch,patch,1,4096,6656,18,8,104.27
+patch,patch,1,4096,6656,18,9,97.61
+patch,patch,1,4096,6656,18,16,98.62
+patch,stock,2,19968,6656,4,1,343.34
+patch,stock,2,19968,6656,4,3,414.34
+patch,stock,2,19968,6656,4,8,416.11
+patch,stock,2,19968,6656,4,9,437.00
+patch,stock,2,19968,6656,4,16,440.69
+patch,stock,2,6656,19968,4,1,334.30
+patch,stock,2,6656,19968,4,3,460.28
+patch,stock,2,6656,19968,4,8,462.44
+patch,stock,2,6656,19968,4,9,482.75
+patch,stock,2,6656,19968,4,16,490.46
+patch,stock,2,4096,6656,18,1,79.36
+patch,stock,2,4096,6656,18,3,108.37
+patch,stock,2,4096,6656,18,8,109.00
+patch,stock,2,4096,6656,18,9,118.10
+patch,stock,2,4096,6656,18,16,120.17
+patch,patch,2,19968,6656,4,1,340.63
+patch,patch,2,19968,6656,4,3,356.74
+patch,patch,2,19968,6656,4,8,361.07
+patch,patch,2,19968,6656,4,9,356.38
+patch,patch,2,19968,6656,4,16,362.33
+patch,patch,2,6656,19968,4,1,336.30
+patch,patch,2,6656,19968,4,3,365.48
+patch,patch,2,6656,19968,4,8,369.27
+patch,patch,2,6656,19968,4,9,343.75
+patch,patch,2,6656,19968,4,16,345.15
+patch,patch,2,4096,6656,18,1,78.96
+patch,patch,2,4096,6656,18,3,101.74
+patch,patch,2,4096,6656,18,8,104.32
+patch,patch,2,4096,6656,18,9,98.31
+patch,patch,2,4096,6656,18,16,99.92
+patch,stock,3,19968,6656,4,1,339.16
+patch,stock,3,19968,6656,4,3,411.54
+patch,stock,3,19968,6656,4,8,412.97
+patch,stock,3,19968,6656,4,9,431.39
+patch,stock,3,19968,6656,4,16,436.83
+patch,stock,3,6656,19968,4,1,334.85
+patch,stock,3,6656,19968,4,3,461.51
+patch,stock,3,6656,19968,4,8,463.59
+patch,stock,3,6656,19968,4,9,484.48
+patch,stock,3,6656,19968,4,16,484.91
+patch,stock,3,4096,6656,18,1,79.00
+patch,stock,3,4096,6656,18,3,106.70
+patch,stock,3,4096,6656,18,8,108.28
+patch,stock,3,4096,6656,18,9,119.52
+patch,stock,3,4096,6656,18,16,119.05
+patch,patch,3,19968,6656,4,1,340.96
+patch,patch,3,19968,6656,4,3,363.86
+patch,patch,3,19968,6656,4,8,369.57
+patch,patch,3,19968,6656,4,9,359.27
+patch,patch,3,19968,6656,4,16,367.60
+patch,patch,3,6656,19968,4,1,333.23
+patch,patch,3,6656,19968,4,3,366.03
+patch,patch,3,6656,19968,4,8,368.45
+patch,patch,3,6656,19968,4,9,345.13
+patch,patch,3,6656,19968,4,16,344.21
+patch,patch,3,4096,6656,18,1,79.57
+patch,patch,3,4096,6656,18,3,104.39
+patch,patch,3,4096,6656,18,8,105.64
+patch,patch,3,4096,6656,18,9,97.43
+patch,patch,3,4096,6656,18,16,98.72
+published switch,stock,1,19968,6656,4,2,337.03
+published switch,stock,1,19968,6656,4,16,439.82
+published switch,stock,1,6656,19968,4,2,343.00
+published switch,stock,1,6656,19968,4,16,487.85
+published switch,stock,1,4096,6656,18,2,88.16
+published switch,stock,1,4096,6656,18,16,119.63
+published switch,patch,1,19968,6656,4,2,338.79
+published switch,patch,1,19968,6656,4,16,363.05
+published switch,patch,1,6656,19968,4,2,340.84
+published switch,patch,1,6656,19968,4,16,341.70
+published switch,patch,1,4096,6656,18,2,88.30
+published switch,patch,1,4096,6656,18,16,98.99
+published switch,patch,2,19968,6656,4,2,336.59
+published switch,patch,2,19968,6656,4,16,362.42
+published switch,patch,2,6656,19968,4,2,341.64
+published switch,patch,2,6656,19968,4,16,341.18
+published switch,patch,2,4096,6656,18,2,88.09
+published switch,patch,2,4096,6656,18,16,100.14
+published switch,stock,2,19968,6656,4,2,336.17
+published switch,stock,2,19968,6656,4,16,445.28
+published switch,stock,2,6656,19968,4,2,339.57
+published switch,stock,2,6656,19968,4,16,489.61
+published switch,stock,2,4096,6656,18,2,87.36
+published switch,stock,2,4096,6656,18,16,120.64
+published switch,switch set to 2,1,19968,6656,4,2,340.68
+published switch,switch set to 2,1,19968,6656,4,16,432.41
+published switch,switch set to 2,1,6656,19968,4,2,338.41
+published switch,switch set to 2,1,6656,19968,4,16,492.29
+published switch,switch set to 2,1,4096,6656,18,2,87.18
+published switch,switch set to 2,1,4096,6656,18,16,115.91

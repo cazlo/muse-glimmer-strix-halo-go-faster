@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: 2026-12-25. M0, the first set of documents, is done. V1 has a [prototype](../results/2026-12-25-vulkan-prototype/README.md) but no release. M1 is still open: stock Vulkan lacks its repeats and longer contexts, and [stock HIP](../results/2026-12-25-hip-baseline/README.md) was measured once, up to 30K. The [second item of M1](#m1-measurement), which shader runs above 8 rows, is [answered](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
+Status: 2026-12-25. M0, the first set of documents, is done. V1 has a [prototype](../results/2026-12-25-vulkan-prototype/README.md) but no release. M1 is still open: stock Vulkan lacks its repeats and longer contexts, and [stock HIP](../results/2026-12-25-hip-baseline/README.md) was measured once, up to 30K. H1 has a [small patch](../patches/hip/README.md) with a [quick sample](../results/2026-12-25-hip-small-patch/README.md) and has not passed. The [second item of M1](#m1-measurement), which shader runs above 8 rows, is [answered](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
 
 Two tracks are planned, and both are meant to ship:
 
@@ -104,6 +104,8 @@ General improvements, so upstream is the preferred home. Each needs its own base
 **Target:** as in V1. On this chip a HIP kernel in another engine has come close to it: 70 ms for 16 rows plus 11 ms for the draft (reported [[17]](references.md#r17)).
 
 It starts from stock HIP, which already has a matrix kernel for 3 to 16 rows [[11]](references.md#r11), the [design notes](design/muse-glimmer-1.5-gfx1151.md#design-notes-for-a-new-or-ported-kernel), and the [HIP 16-row FFN kernel note](design/hip-16-row-ffn-kernel.md).
+
+**State, 2026-12-25:** a [small patch](../patches/hip/README.md) of that kernel, without converted weights, took 97.2 ms for 16 rows instead of 115.7 on one short prompt, with output identical to stock. That is a [quick sample](../results/2026-12-25-hip-small-patch/README.md): one session, three code prompts, one pass. The pass below needs the full test. A kernel with repacked weights has to beat this patch, not only stock.
 
 **Pass:** a gain of 10% over the control, without a regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). With b13489 and ROCm 10.2.0 it did [not occur in our checks](../results/2026-12-25-hip-baseline/README.md#launch-blocking-and-hip-graphs), which did not include several server slots.
 
