@@ -69,6 +69,7 @@ Temperature 0, seed 1, 16,384 tokens of context, short prompts, low reasoning ef
 
 | Drafts, at most | Rows | ms per step | Tokens per step | tok/s, code | Drafts accepted |
 | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0, no drafter | 1 | 68 | 1 | 14.7 | |
 | 3 (default) | 4 | 89 | 3.7 | 41.7 | |
 | 5 | 6 | 101 | 5.19 | 51.3 | 84% |
 | 7 | 8 | 108 | 6.44 | **59.8** | 78% |
@@ -132,7 +133,7 @@ Text that is harder to draft gains less. With 7 drafts instead of 15 the drafter
 
 **What is established.** On b13489, stock Vulkan sends up to 8 rows (4 if the driver offers the second version of cooperative matrices) to matrix-vector shaders and more to matrix-matrix shaders [[10]](../references.md#r10). We measured the jump between 8 and 10 rows. We did not log which pipelines ran.
 
-**The likely cause.** llama.cpp issue 34078 reports the same jump from 8 to 9 rows on a Radeon RX 7900 XTX. A commenter traced it on an RX 7900 XT: the weights go to the INT8 cooperative-matrix path, whose smallest tile has 32 columns, so with 9 rows 23 of 32 columns are wasted [[12]](../references.md#r12). The narrow tiles for 9 to 32 columns that b13489 has are only added to two other paths; [`cm1_create_mmq`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L3231) does not get them. `Q4_K` on RDNA 3, which includes `gfx1151` in this backend, uses that path if the driver offers INT8 cooperative matrices. That is consistent with our numbers. It has not been confirmed on `gfx1151`.
+**The likely cause.** llama.cpp issue 34078 reports the same jump from 8 to 9 rows on a Radeon RX 7900 XTX. A commenter traced it on an RX 7900 XT: the weights go to the INT8 cooperative-matrix path, whose smallest tile has 32 columns, so with 9 rows 23 of 32 columns are wasted [[12]](../references.md#r12). The narrow tiles for 9 to 32 columns that b13489 has are only added to two other paths; [`cm1_create_mmq`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L3231) does not get them. `Q4_K` on RDNA 3, which includes `gfx1151` in this backend, uses that path if the driver offers INT8 cooperative matrices. Two of our measurements fit this: the step time is flat from 10 to 16 rows, and a run with 9 drafts and llama.cpp's narrow tiles switched off (`GGML_VK_DISABLE_NARROW_MUL_MAT`) took the same time, 290.5 against 291.2 ms per step. The report on the RX 7900 XTX saw the same. The pipeline itself has not been logged on `gfx1151`.
 
 **The upstream change.** Pull request 34507 adds 16- and 32-column tiles to that path. It was merged on 2026-12-19; the first build with it is b13508 [[13]](../references.md#r13). Its author reports, for a small `Q4_K` model on an RX 7900 XTX:
 
@@ -234,7 +235,7 @@ If KV storage or trees are ever touched: a ring of exactly 2,048 entries loses h
 
 **What "correct" means here.** The reference is the same llama.cpp build with the new code switched off, reading the same GGUF. We do not claim to match the safetensors. INT8 rounding of activations is part of both the stock paths and Meta's training. Without it, perplexity on one code text was slightly better (1.521 against 1.563, reported [[20]](../references.md#r20)), so it is a trade, not a gain.
 
-**Different widths can give different text.** In our sweep the greedy code answers had 4,294 to 4,348 characters, depending on the draft length. Kernels for different widths add in a different order, and near-ties flip. Gufo's kernels avoid this by design: a row has the same bits at any width [[19]](../references.md#r19). For our code this is a goal, not a promise.
+**Different widths can give different text.** In our sweep the greedy code answers had 4,294 to 4,348 characters for the same 1,500 tokens, depending on the draft length. Kernels for different widths add in a different order, and near-ties flip. Gufo's kernels avoid this by design: a row has the same bits at any width [[19]](../references.md#r19). For our code this is a goal, not a promise.
 
 A kernel must pass, in this order:
 
