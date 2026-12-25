@@ -12,9 +12,9 @@ Open for each track is how it gets its speed: a contribution upstream, a port wi
 | Milestone | Track | Starts after |
 | --- | --- | --- |
 | [M1: measurement](#m1-measurement) | both | |
-| [V1: first Vulkan release](#v1-first-vulkan-release) | Vulkan | M1 steps 1 and 2 for prototypes; the stock Vulkan baseline (M1 steps 1 and 2) and the reported numbers and source study (M1 step 4) for a port, a new kernel or a release |
+| [V1: first Vulkan release](#v1-first-vulkan-release) | Vulkan | M1 steps 1 and 2 for prototypes, ports and new kernels; all of M1 for a release |
 | [V2: the rest of Vulkan](#v2-the-rest-of-vulkan) | Vulkan | V1 |
-| [H1: one fast HIP width](#h1-one-fast-hip-width) | HIP | now for a source study; stock HIP baseline (M1 step 3) for a port, a new kernel or speed gates |
+| [H1: one fast HIP width](#h1-one-fast-hip-width) | HIP | now, with a source study and then a kernel; its speed gate needs the stock HIP baseline (M1 step 3) |
 | [H2: first HIP release](#h2-first-hip-release) | HIP | M1 step 3 and the [decision on supervision](architecture.md#supervision). It ships after H1 has passed |
 | [L1: container and Lemonade backend](#l1-container-and-lemonade-backend) | both | a release with users |
 
