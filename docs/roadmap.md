@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: 2026-12-24. This set of documents is M0.
+Status: 2026-12-25. M0, the first set of documents, is done. V1 has a [prototype](../results/2026-12-25-vulkan-prototype/README.md) but no release. M1 is still open: stock Vulkan lacks its repeats and longer contexts, and stock HIP has not been measured. The [second item of M1](#m1-measurement), which shader runs above 8 rows, is [answered](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
 
 Two tracks are planned, and both are meant to ship:
 
@@ -40,12 +40,12 @@ These rules apply to every speed gate below.
 In hand, from single runs: on b13489 Vulkan, steps get 2.7 times slower from 8 to 9 rows, and on b13508 still 2 times. The best draft length depends on the text [[1]](references.md#r1).
 
 1. **Stock Vulkan**, a current build, with draft lengths 0 to 9, 11 and 15, and the repeats that the single runs lack. b13507 and b13508 differ only by the change described in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows) [[13]](references.md#r13) and show its effect.
-2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. That needs a debug build or the driver's pipeline statistics. A first timing log is in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows). Such runs are not used for speed.
+2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. That needs a debug build or the driver's pipeline statistics. Such runs are not used for speed. **Done** for Vulkan on 2026-12-25: [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
 3. **Stock HIP**, same tag, same draft lengths. Log every BLAS call.
 4. **Other engines (reported numbers and source study):** running Gufo, Loom, libosmos and other engines is outside the scope of this project's measurements. Use their published numbers, marked as reported with their hardware, and read their MIT source (including Gufo, libosmos and the two llama.cpp forks for this chip [[28]](references.md#r28) [[29]](references.md#r29)) as examples of designs that probably work.
 5. **Optional:** a Strix Halo.
 
-**Method.** Fixed public prompts, at least three each for code, reasoning and prose, one set for choosing settings and another for the result. Contexts of 2K and 32K, and 108K for the best setting of each backend. Temperature 0, seed 1; the winners again with the recommended sampling. Record file hashes, the date in the prompt, KV types, power profile, clocks and package power. Time drafting and verification separately, from the start of one draft to the start of the next.
+**Method.** Fixed public prompts, at least three each for code, reasoning and prose, one set for choosing settings and another for the result. Contexts of 2K and 32K, and 108K for the best setting of each backend. Temperature 0, seed 1; the winners again with the recommended sampling. Fix the date in the prompt: the chat template inserts today's, so a series that crosses midnight changes its replies. The template accepts a fixed `current_date`. Record that date, file hashes, KV types, power profile, clocks and package power. Time drafting and verification separately, from the start of one draft to the start of the next.
 
 **Pass:**
 
@@ -69,6 +69,15 @@ A gap of 10 to 15%, or unclear evidence, means the smallest step first: a small 
 ## V1: First Vulkan release
 
 **Target:** a 16-row step at 2K context that costs about what an 8-row step costs today, at most 110 ms from draft to draft on Gorgon Halo. This is a direction, not a gate. It may be out of reach for a small fix. b13508 needs about 216 ms. The slope from 4 to 8 rows, carried on to 16, would give 131 to 145 ms (projected), which would still be a useful gain.
+
+**Where it stands, 2026-12-25.** The [prototype](../results/2026-12-25-vulkan-prototype/README.md) takes [112 to 115 ms at 2K](../results/2026-12-25-vulkan-prototype/README.md#long-prompts), so the target of 110 ms is just missed. It takes 106.7 ms on a short prompt and 125 to 128 ms at 30K. At 11 drafts it was 16% faster on 12 new prompts than the better of stock at 6 and 7 for each prompt (12 to 24%), and 14% with the 9 prompts used to choose the draft lengths (9 to 21%). A gain of 25% on code, our own aim for the prototype, is **not** shown: at 15 drafts 17% on 6 new prompts (3 to 27%), 18% with the 3 older ones (7 to 32%).
+
+Still open for the release:
+
+- the speed rules above: ten pairs per prompt, more than two prompts each at 2K and 32K, and enough prose to judge a regression, since single prose prompts ranged from -45 to +56%;
+- the [correctness list](design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness) in full: a reference outside llama.cpp, 32K, and a decision on the recorded failure at 9 rows;
+- the archive, and tests through Lemonade and with a second model;
+- a build on a newer llama.cpp tag, compared with the upstream change in b13508.
 
 **Pass:**
 

@@ -1,12 +1,13 @@
 # Muse Glimmer 1.5 30B on gfx1151
 
-Status: design, 2026-12-24. No kernel has been written. **Measured** means by this project, **reported** by the cited source, **projected** calculated here. 1 GB = 10^9 bytes.
+Status: design of 2026-12-24, updated on 2026-12-25 with a first Vulkan prototype. It is not a release. HIP kernels have not been written. **Measured** means by this project, **reported** by the cited source, **projected** calculated here. 1 GB = 10^9 bytes.
 
 ## 1. Summary
 
 - Without a drafter, stock Vulkan writes 14.7 tok/s. That already means about 219 GB/s of weights, 80% of the memory's specification. A better kernel can gain little there.
-- With a drafter, speed is tokens per step divided by time per step. On code, tokens per step keep rising up to 15 drafts. But on stock Vulkan b13489 a step takes 2.7 times as long at 9 rows as at 8. That jump is the obstacle.
-- **The target is a 16-row step that costs about what an 8-row step costs today**, at most 110 ms from draft to draft at short context. A dedicated HIP kernel on Strix Halo comes close (reported). Nothing yet shows that Vulkan can.
+- With a drafter, speed is tokens per step divided by time per step. On code, tokens per step keep rising up to 15 drafts. But on stock Vulkan b13489 a step takes 2.7 times as long at 9 rows as at 8. That jump was the obstacle.
+- **The target is a 16-row step that costs about what an 8-row step costs today**, at most 110 ms from draft to draft at 2K context. The [Vulkan prototype](../../results/2026-12-25-vulkan-prototype/README.md#long-prompts) just misses it: 112 to 115 ms at 2K, against 276 to 277 for stock b13489. On a short prompt it takes 106.7 ms, at 30K 125 to 128. A dedicated HIP kernel on Strix Halo comes close to the target as well (reported).
+- **Cheap steps are not enough by themselves.** On 12 new prompts the prototype was 16% faster at 11 drafts than stock at 6 or 7, whichever was faster for the prompt (95% interval 12 to 24%); with the 9 prompts used to choose the draft lengths it is 14% (9 to 21%). On code at 15 drafts it was 17% on 6 new prompts (3 to 27%) and 18% with the 3 older ones (7 to 32%), short of the 25% we had hoped for. Now the number of accepted drafts sets the limit.
 - llama.cpp b13508 contains a change aimed at this jump. With it, a 16-row step took about 216 ms instead of 292. That is still twice the 8-row step, and 7 drafts remained faster than 15 on all five prompts.
 
 ## 2. The model
@@ -76,7 +77,7 @@ Up to 1,500 output tokens. Ranges are repeats. A full draft of N is verified in 
 
 ### Other texts
 
-The [README](../../README.md#settings-to-try-today) has the table for five prompts at 3, 5, 6 and 7 drafts. Seven drafts help code and reasoning. On the three prose prompts seven are level with three or slightly worse. Several prose runs and all reasoning runs reached their token limit before the answer began.
+The [README](../../README.md#settings-for-stock-llamacpp) has the table for five prompts at 3, 5, 6 and 7 drafts. In these single runs seven drafts lead on code and reasoning; over 21 prompts with finished answers, six were faster on every code and reasoning prompt. On the three prose prompts seven are level with three or slightly worse. Several prose runs and all reasoning runs reached their token limit before the answer began.
 
 ### Earlier baseline
 
@@ -129,18 +130,20 @@ Text that is harder to draft gains less. An independent test on another machine 
 
 **Established.** b13489 sends up to 8 rows to matrix-vector shaders and more to matrix-matrix shaders (the limit is 4 on drivers with the second version of cooperative matrices) [[10]](../references.md#r10). We measured the jump exactly there.
 
-**Likely cause.** llama.cpp issue 34078, by illien-dev, reports the same jump on a Radeon RX 7900 XTX. sbmthakur traced it on an RX 7900 XT: the weights go to the INT8 cooperative-matrix path, whose smallest tile has 32 columns, so 9 rows waste 23 of them [[12]](../references.md#r12). The narrow tiles in b13489 are added to two other paths but not to [this one](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L3231).
+**Cause.** llama.cpp issue 34078, by illien-dev, reports the same jump on a Radeon RX 7900 XTX. sbmthakur traced it on an RX 7900 XT: the weights go to the INT8 cooperative-matrix path, whose smallest tile has 32 columns, so 9 rows waste 23 of them [[12]](../references.md#r12). The narrow tiles in b13489 are added to two other paths but not to [this one](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L3231).
 
-Four measurements here fit that diagnosis:
+**Confirmed here on 2026-12-25.** A [logging patch](../../patches/vulkan/0006-debug-vulkan-log-mul-mat-pipelines.patch) printed what each matrix product runs, for target and drafter at 8, 9 and 16 rows:
 
-| Observation | Fits because |
-| --- | --- |
-| The jump is between 8 and 9 rows | That is the limit in the code |
-| Step time is flat from 9 to 16 rows | One 32-column tile serves them all |
-| Turning narrow tiles off changes nothing: 290.5 and 294.7 ms at 10 and 16 rows | They are not used on this path |
-| Turning integer dot products off slows 8 rows from about 105 to 235 ms, but leaves 10 and 16 rows at 286 and 294 ms | The fast path up to 8 rows needs them; the path above 8 is a different one, as in the issue |
+| Products | Up to 8 rows | 9 and 16 rows |
+| --- | --- | --- |
+| All `Q4_K` products, target and drafter | `mul_mat_vec_q4_k_q8_1_f32`: matrix-vector shader, 4 weight rows per workgroup, subgroups of 64 | `matmul_q4_k_q8_1_0`: INT8 cooperative-matrix shader, tile of 32 weight rows x 32 columns, subgroups of 32 |
+| The drafter's BF16 products | `mul_mat_vec_bf16_f32_f32` | `matmul_bf16_aligned_0`: plain shader without cooperative matrices, tile 32 x 32 |
 
-The integer-dot toggle does not reach the INT8 cooperative-matrix path, so it does not test that path, and no toggle identifies the shader by itself. The runs with b13508 below also fit. The name and tile of the shader have not been logged.
+- 9 and 16 rows start exactly the same work: 23 or 16 of the 32 columns are empty. That is why the step time is flat.
+- The matrices that take most of the time get no K-split: FFN gate, up and down, O, the output head and the drafter's input projection. The [rule](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L7272-L7317) splits only below four tiles per compute unit, here 160; FFN down has 208. Q and the output gate are split in 3, K and V in 7.
+- Both `Q4_K` paths round the activations to INT8 in the same way. The BF16 paths differ: above 8 rows stock also rounds the activations to BF16.
+
+This also explains two earlier observations: turning narrow tiles off changed nothing, because they are not used on this path, and turning integer dot products off slowed 8 rows from about 105 to 235 ms but left 10 and 16 rows as they were.
 
 **Where the time goes.** llama.cpp's timing log for b13489 with 15 drafts, target model only, mean time per matrix product in microseconds ([extract](../../results/2026-12-24-draft-length/timings-b13489-15-drafts.txt)):
 
@@ -182,7 +185,7 @@ There the jump shrank but did not disappear.
 
 The b13489 column is from section 3, mostly with 1,500 tokens. With 1,500 tokens, b13508 gave 45.6 tok/s at 15 drafts and 61.8 at 7. On the other prompts 15 drafts with b13508 gave 13.8, 12.3 and 11.5 tok/s on prose and 24.3 on reasoning, against 24.2, 26.1, 23.1 and 45.4 with 7.
 
-The b13508 runs were 26 to 29% shorter at 9 to 16 rows than those with b13489. Output lengths differed in most of these comparisons, and the builds are 19 tags apart; a matched pair of b13507 and b13508 would isolate the change. The step still doubles at 9 rows, so with narrow tiles in place something else remains, and long drafts do not yet pay on `gfx1151`. Whether better tiles, a K-split or the matrix-vector path closes the rest is the question for the Vulkan track.
+The b13508 runs were 26 to 29% shorter at 9 to 16 rows than those with b13489. Output lengths differed in most of these comparisons, and the builds are 19 tags apart; a matched pair of b13507 and b13508 would isolate the change. With it the step still doubles at 9 rows. What closed the rest is in [section 7](#vulkan).
 
 ## 6. The hardware
 
@@ -204,13 +207,22 @@ Before writing a HIP kernel, read sections 4.1.1 (cache hints) and 7.9 (lane lay
 
 ### Vulkan
 
-| Option | For | Against |
-| --- | --- | --- |
-| Newer stock build | Steps above 8 rows were 26 to 29% shorter with b13508; upstream maintains it | Still twice the 8-row step; no gain over 7 drafts |
-| Allow matrix-vector shaders above 8 rows | Tried by sbmthakur on an RX 7900 XT with `Q4_0`: faster than the old path up to 13 rows, slower at 16 [[12]](../references.md#r12) | A global limit; must not slow other shapes |
-| Tune tiles, K-split or rows per wave, and send it upstream | Small, helps other models | Gain unknown |
-| Port from a fork | strix-llama.cpp splits batches into row counts that scale on this chip [[28]](../references.md#r28); NathanW's fork has its own tiles [[29]](../references.md#r29). Both MIT | Both differ from upstream in many other ways |
-| New 16-row shader for uniform `Q4_K` | Can use the notes below | Most work; the driver decides layout and registers |
+What was tried on b13489, and what came of it. Times are ms per step on the JSON prompt, measured on Gorgon Halo; [data and settings](../../results/2026-12-25-vulkan-prototype/README.md). An 8-row step takes 99 ms.
+
+| Option | 9 rows | 12 rows | 16 rows | Outcome |
+| --- | ---: | ---: | ---: | --- |
+| Stock b13489 | 262 to 264 | 266 | 267 to 268 | The control |
+| Newer stock build, b13508 (another prompt, single runs, [section 5](#b13508)) | 206 | 214 | 215 | Twice the 8-row step. Upstream maintains it |
+| Narrower tiles for the INT8 path, our version of the change in b13508 [[13]](../references.md#r13) | not run | not run | not run | Dropped after the timing of single products: 583 to 588 us for the FFN matrices at 16 rows, slower than the two rows below. Not in the series |
+| Matrix-vector shaders above 8 rows, `GGML_VK_MMV_WIDE=17:2` | 98.8 | 116.0 | 144.7 | Best small change up to 14 rows. On an RX 7900 XT the same idea was slower at 16 rows [[12]](../references.md#r12) |
+| The same shaders in groups of 8 columns over tiles of weight rows, `GGML_VK_MMV_SPLIT=17:8` | 119.1 | 138.7 | 134.3 | Best small change at 15 and 16 rows. The tiles matter: without them the second group reads the weights from memory again, and a product takes 29 to 43% longer |
+| Both, `WIDE=12:2` with `SPLIT=17:8` | 98.8 | 116.0 | 134.2 | As fast as the new shader over nine prompts at 9 drafts, slower from 11 on |
+| **New `Q4_K` shader**, `GGML_VK_Q4K_WIDE16=1` | **97.6** | **100.4** | **106.7** | Chosen. One weight row per invocation; small and very long matrices and BF16 use the column groups above |
+
+- The new shader reads the scales of every block and has a short path for blocks whose eight sub-blocks agree, as in this model, and a full path for the others. So it needs neither a check of the tensor nor a private copy of the weights.
+- **Judge a kernel inside the model.** The FFN products took 19 to 26% longer there than alone with stock and 9 to 12% longer with `WIDE`; 4 to 14% longer with the new shader. With `SPLIT` they did not. We do not know why.
+- Splitting into groups of 8 columns is also done in strix-llama.cpp [[28]](../references.md#r28) and in Nathanw1014's fork [[29]](../references.md#r29); no code was taken for it. `WIDE` uses a constant and three array sizes from strix-llama.cpp. Details are in the [patch notes](../../patches/vulkan/README.md#origin-and-licences).
+- Other GPUs and drivers are untested. Without subgroups of 64 the new shader stays off.
 
 ### HIP
 
@@ -221,9 +233,11 @@ Before writing a HIP kernel, read sections 4.1.1 (cache hints) and 7.9 (lane lay
 | Port Gufo's design (MIT) | 16 rows for 5% more than one | Written for INT4 safetensors, another activation rounding and its own engine |
 | New kernel | Full control | Most work and upkeep |
 
-A draft tree, denser weights and attention kernels do not remove the jump. They come later, if at all.
+A draft tree, denser weights and attention kernels did not bear on the jump. With cheap steps, more accepted drafts per step are the next thing to look at.
 
 ### Design notes for a new or ported kernel
+
+Written before the Vulkan prototype. They remain the notes for HIP.
 
 For the full HIP kernel specification (private `GroupRows` layout, WMMA steps, buffer and graph-capture lifecycle, arithmetic bounds, licence audit and first three coding steps), see the [HIP 16-row uniform `Q4_K` FFN kernel note](hip-16-row-ffn-kernel.md).
 
@@ -242,16 +256,47 @@ What a backend may and may not do is in the [architecture](../architecture.md#bo
 
 **Reference.** Speed and behaviour are compared with the same llama.cpp tag unpatched, and with the patched build with the new code off. We do not claim to match Meta's safetensors.
 
-**Activations.** Meta trained with one INT8 scale per token. llama.cpp does not do that; its integer paths use one per 32 values. On Vulkan that includes 2 to 8 rows if the driver has fast signed integer dot products. On one Python text, perplexity was 1.563 with Meta's rounding, 1.521 without, and 1.520 in llama.cpp (reported [[20]](../references.md#r20)). We keep llama.cpp's behaviour.
+**Activations.** Meta trained with one INT8 scale per token. llama.cpp does not do that; its integer paths use one per 32 values. On Vulkan that includes 2 to 8 rows if the driver has fast signed integer dot products. On one Python text, perplexity was 1.563 with Meta's rounding, 1.521 without, and 1.520 in llama.cpp (reported [[20]](../references.md#r20)). We keep llama.cpp's behaviour for `Q4_K`. For BF16 at 9 to 17 rows the prototype does not round the activations, unlike stock at these row counts, so its products are closer to the exact result.
 
 **Text can change with the number of rows.** Our greedy code answers had 4,266 to 4,348 characters for 1,500 tokens, depending on the draft length, while repeats at the same length agreed in token counts and characters. Different summation order in different shaders is a likely reason; we did not trace it. Gufo's kernels give a row the same bits at any width [[18]](../references.md#r18) (E8, E25). That is a goal here, not a promise.
+
+**Text also changes with the date.** The chat template writes the current date into the prompt [[53]](../references.md#r53). A series that crossed local midnight gave other replies and other numbers of accepted drafts for the same build and settings. Pass a fixed `current_date`, and compare replies and tokens per step only within one date.
 
 A change must pass this list. Tolerances are measured on stock and fixed **before** tuning starts.
 
 1. **Unpacking** (for a private layout). Every value read back equals ggml's own decoding. Tests with one uneven block, odd tails, views, reload and failed allocation must end in the stock path.
 2. **The path really ran.** Counters are above zero for every supported shape and zero for every refused one. A change that silently falls back must not pass.
 3. **One matrix product**, at 1 to 17 rows, with zeros, extreme codes, uneven sub-block scales and misaligned tensors. Activation codes, `a_j` and `t_j` equal a scalar version of that backend's own quantizer, with `a_j` and `t_j` rounded separately; the two backends compute `d_j` differently. Integer dot products equal the scalar reference. The FP32 result stays within a fixed multiple of stock's error against an FP64 sum over the same inputs, plus a small absolute allowance. No NaN or infinity.
-4. **The whole model**, token by token over fixed texts at 2K and 32K. The reference is Hugging Face Transformers [[5]](../references.md#r5) in FP32 on the CPU, with the GGUF's weights as decoded by ggml and no activation rounding. (llama.cpp's own CPU path [rounds activations for `Q4_K`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-cpu/ggml-cpu.c#L320-L325).) Mean KL divergence, worst KL divergence and largest logit error against that reference are each bounded by the worst stock error over all row counts plus an allowance fixed beforehand. A changed greedy token is accepted only if stock's margin between its top two tokens is at most twice the permitted logit error.
+4. **The whole model**, token by token over fixed texts at 2K and 32K. The reference is Hugging Face Transformers [[5]](../references.md#r5) in FP32 on the CPU, with the GGUF's weights as decoded by ggml and no activation rounding. (llama.cpp's own CPU path [rounds activations for `Q4_K`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-cpu/ggml-cpu.c#L320-L325).) The limits come from stock alone, over all its row counts, and are fixed before a patched build runs. For each kind of text and for all together: mean, 99th percentile and worst KL divergence, and the error of the 20 highest logits, each at most 1.25 times stock's worst value. Changed greedy tokens: at most 1.25 times as many as in stock's worst case, and only where the reference's margin between its top two tokens is at most 1.25 times the largest margin at which stock itself changes a token.
+
+   *Changed on 2026-12-25.* The first rule accepted a changed token if stock's margin was at most twice the permitted logit error. That accepted every change: over the whole vocabulary stock's own worst logit error is 12, and the logits only range from -20 to +20, so the permitted margin became 29.7. The prototype uses stock's shaders in FP32 without activation rounding as its reference, at 2K; the Transformers reference and 32K remain for a release.
 5. **In the server.** Each reply in a batch is compared with the same request alone: two and more slots, cancellation, a rejected first draft, prompt-cache reuse, an image followed by text, tool calls. For HIP, repeatedly, in normal asynchronous mode, with graph capture on and off.
+
+**Verdict on the Vulkan prototype, 2026-12-25.** Two parts, in this order:
+
+1. **One failure on the limits fixed from stock beforehand.** Everything else passes: single products, the whole model at the other row counts, the server checks and the log of paths; with the switch unset the build is bit-identical to stock. The failure is the 99th percentile of the KL divergence on prose at 9 rows, 0.2503 against a limit of 0.1772. It rests on the 7th worst of 674 positions. It stays recorded as a failure.
+2. **A follow-up on new prose passes.** Texts and rule were registered before the run: five texts, 10,200 tokens, each figure at most 1.25 times stock's worst on the same texts.
+
+| Follow-up on new prose | Prototype at 9, 12, 16 and 17 rows | Stock's worst | Limit |
+| --- | ---: | ---: | ---: |
+| 99th percentile of the KL divergence | 0.00303 to 0.00334 | 0.00316 | 0.00395 |
+| Mean KL divergence | 0.00050 to 0.00053 | 0.00051 | 0.00063 |
+| Changed greedy tokens | 102 to 126 | 136 | 170 |
+
+The registered rule describes the 99th percentile in two ways that do not agree. The table uses the count of the harness; by the other one stock's worst is 0.00313 and the limit 0.00392, and the prototype passes as well ([details](../../reference/README.md)).
+
+**There is a very small systematic difference from stock**, inside the registered limit. Compared at the same row count and position by position, the prototype's mean KL divergence is 4 to 5% higher (+0.000019 to +0.000026). At 12 and 16 rows the 95% bootstrap interval excludes zero whether positions, texts or both are resampled. At 9 and 17 rows it does so only when positions are resampled. For the 99th percentile every interval includes zero. The prototype changes fewer greedy tokens than stock at each of the four row counts.
+
+**Why 9 rows give other results than 12 or 16.** Stock does the same: in both builds 12 and 16 rows agree bit for bit, and 9 rows first differ from them at position 8. The cause is stock's attention shader, not the new shader. With cooperative matrices switched off, attention runs its scalar version while the new paths stay in use, and the prototype's results at 9 and 12 rows are then bit-identical for the first 765 positions. After that the scalar version also changes how it splits its work. This was tested on one of the five texts.
+
+What this does not show:
+
+- The follow-up on new prose ran with the measured build only, which also held the unused patch for narrower tiles. The published series was put through the first check as well: its logits are bit-identical to that build's at all eight row counts, and it has the same single failure.
+- The reference is the same llama.cpp build in FP32 without activation rounding, not Hugging Face Transformers. 32K of context was not tested.
+- All `Q4_K` blocks in these two files are uniform, so the shader's branch for other blocks was tested with synthetic weights only.
+- BF16 products at 9 to 17 rows are judged by the limits for matrix-vector shaders, because they now take that path and keep their activations in FP32. By the limits for stock's matrix shader, which rounds them, they would fail, although they are closer to the exact product. This rule was set after those failures had been seen.
+- A comparison with stock at the same row count was first a pass or fail limit too. The small patches (`WIDE=12:2` with `SPLIT=17:8`) failed it at 9, 12, 16 and 17 rows. A review then found the limit unsound: it came from a single pair of row counts and was narrower than the difference between stock's own results at 7 and 8 rows. Since then the comparison is reported without a verdict. That failure stays on record as well.
+
+Harness, limits, the registered rule and a note on how the percentile is counted: [`reference/`](../../reference/README.md).
 
 If stock itself fails a test, the release waits until that is understood. Attention is compiled without unsafe floating-point options, which changed greedy output on RDNA 3.5 [[14]](../references.md#r14).

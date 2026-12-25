@@ -1,0 +1,684 @@
+vulkan: GGML_VK_Q4K_WIDE16, one switch for 9 to 17 columns: a Q4_K shader with one weight row per invocation, column groups for the rest (experiment)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT, with
+0001-vulkan-mmv-wide.patch and 0002-vulkan-mmv-split.patch applied.
+Compiled and run on Gorgon Halo, Radeon 8065S, 192 GB, Mesa RADV 26.3.2.
+Off unless GGML_VK_Q4K_WIDE16=1 is set. Unset or 0: the path choice of the base.
+
+With the switch on, products with 9 to 17 columns of F32 activations, where the stock choice is a matmul
+shader, go to:
+- Q4_K weights: a new shader, mul_mat_q4k_wide.comp.
+- Q4_K weights with fewer than 2048 weight rows, or with rows of more than 24576 weights: the mat-vec
+  shader in groups of eight columns (0002's ggml_vk_mul_mat_vec_split), with row tiles of 8 MiB.
+- BF16 weights: the same column groups.
+Fused products, misaligned tensors and anything else these paths do not take keep the stock choice, and so
+do Q4_K products where GGML_VK_DISABLE_MMVQ is set, because the shader always reads Q8_1 activations. The
+switch needs full subgroups of 64 invocations, the signed integer dot product enabled on the device,
+workgroups of 512 invocations, 34816 bytes of shared memory and the stock mat-vec limit of eight columns;
+on other devices it changes nothing and says so.
+
+The shader gives each invocation one weight row, so the 64 invocations of a subgroup read the same Q8_1
+activations and the driver can load them once per subgroup. It walks one column at a time over a block's
+eight sub-blocks, with one integer dot product over the 32 weights of a sub-block. Where a block has one
+scale code and one minimum code for its eight sub-blocks, scale and minimum are applied once per block and
+column; any other block takes the per-sub-block sum. Each invocation decides per block, so no tensor has
+to be checked beforehand and writes to a tensor need no invalidation. Four subgroups per workgroup share
+the blocks of a row; their partial sums meet in shared memory.
+
+The backend prints at its end how many products ran the shader, how many went to the column groups and how
+many were left to the stock choice. Options for experiments: :sN subgroups per workgroup (1, 2, 4, 8),
+:rN fewest weight rows for the shader, :kN longest weight row for the shader (0 = any).
+
+The float order differs from the stock paths; the integer dot products are exact.
+
+Changes to 0002's code: the body of ggml_vk_mmv_split_shape takes the column limit as a parameter
+(ggml_vk_mmv_split_shape_cols); ggml_vk_mul_mat_vec_split uses row tiles of 8 MiB when GGML_VK_MMV_SPLIT
+is not set. With GGML_VK_MMV_SPLIT set and this switch unset, 0002 behaves as before.
+
+Origin: written for this patch against b13489. The shader uses the buffer layouts block_q4_K_packed128
+and block_q8_1_x4_packed128 of vulkan-shaders/types.glsl and the scale and minimum code layout that
+get_scale_min_k4 in ggml/src/ggml-quants.c decodes (both b13489, MIT). No code was taken from other
+repositories.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index b3e531085..760443e78 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -142,6 +142,7 @@ enum vk_mul_mat_path {
+     VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
+     VK_MUL_MAT_MAT,            // matmul
+     VK_MUL_MAT_VEC_SPLIT,      // GGML_VK_MMV_SPLIT: mat-vec over groups of activation columns
++    VK_MUL_MAT_Q4K_WIDE,       // GGML_VK_Q4K_WIDE16: one weight row per invocation, 9 to 17 columns
+ };
+ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+ bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index a5126aca2..1a19c79f5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -1038,6 +1038,13 @@ struct vk_quantize_q8_1_push_constants {
+     uint32_t num_blocks;
+ };
+ 
++struct vk_mul_mat_q4k_wide_push_constants {
++    uint32_t nblocks;
++    uint32_t nrows;
++    uint32_t stride_d;
++    uint32_t stride_b;
++};
++
+ struct vk_op_flash_attn_split_k_reduce_push_constants {
+     uint32_t D;
+     uint32_t ne1;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 37a5b283f..40eb87d85 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -406,6 +406,10 @@ struct vk_queue {
+ };
+ 
+ static constexpr uint32_t mul_mat_vec_max_cols = 8;
++// GGML_VK_Q4K_WIDE16 (mul_mat_q4k_wide.comp): activation columns it takes, and workgroups of 1, 2, 4 or 8 subgroups
++static constexpr uint32_t q4k_wide_min_cols = 9;
++static constexpr uint32_t q4k_wide_max_cols = 17;
++static constexpr uint32_t q4k_wide_seg_variants = 4;
+ // mat-vec pipeline slots exist up to this many columns; above mul_mat_vec_max_cols only GGML_VK_MMV_WIDE fills and uses them.
+ // The separate constant and the wider pipeline arrays follow halo-box/strix-llama.cpp (MIT), commit 0d74e79f9a7c.
+ static constexpr uint32_t mul_mat_vec_pipeline_cols = 17;
+@@ -930,6 +934,8 @@ struct vk_device_struct {
+ 
+     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_pipeline_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
++    // GGML_VK_Q4K_WIDE16: [columns - q4k_wide_min_cols][log2 of the subgroups per workgroup]
++    vk_pipeline pipeline_mul_mat_q4k_wide[q4k_wide_max_cols - q4k_wide_min_cols + 1][q4k_wide_seg_variants];
+ 
+     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
+     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
+@@ -1434,6 +1440,11 @@ struct ggml_backend_vk_context {
+     // True when the K dimension in prealloc_y is padded.
+     bool prealloc_y_last_k_padded {};
+ 
++    // GGML_VK_Q4K_WIDE16: products the path ran, by columns, and the Q4_K products with 9 to 17 columns it did not run
++    uint64_t q4k_wide_taken[q4k_wide_max_cols + 1] {};
++    uint64_t q4k_wide_groups[2] {}; // sent to the mat-vec column groups: Q4_K, BF16
++    uint64_t q4k_wide_left {};
++
+     // Track which nodes have been used since the last sync, and whether they were written to
+     std::vector<const ggml_tensor *> unsynced_nodes_written;
+     std::vector<const ggml_tensor *> unsynced_nodes_read;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index ba31de53c..7d2398d52 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1807,6 +1807,71 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
+     return params;
+ }
+ 
++// GGML_VK_Q4K_WIDE16=1 (experiment, off by default): one switch for products with 9 to 17 columns of F32
++// activations, where the stock choice is a matmul shader. Unset or 0: the stock path choice.
++//   Q4_K weights                                    mul_mat_q4k_wide.comp
++//   Q4_K weights with few weight rows or long rows  the mat-vec shader in groups of eight columns
++//   BF16 weights                                    the mat-vec shader in groups of eight columns
++// The column groups are ggml_vk_mul_mat_vec_split, here with row tiles of 8 MiB. Anything these paths do not
++// take keeps the stock choice. Options for experiments follow as ":" fields:
++//   sN  subgroups per workgroup that share the blocks of a weight row: 1, 2, 4 or 8 (default 4)
++//   rN  fewest weight rows the shader takes (default 2048)
++//   kN  longest weight row the shader takes, in weights (default 24576; 0 = any)
++// A value that is not in this form is refused with a warning.
++struct vk_q4k_wide_config {
++    bool on;
++    uint32_t segs;
++    uint64_t min_rows;
++    uint64_t max_k;
++};
++
++static const vk_q4k_wide_config & ggml_vk_q4k_wide_config() {
++    static const vk_q4k_wide_config config = [] {
++        vk_q4k_wide_config c = { false, 4, 2048, 24576 };
++        const char * env = getenv("GGML_VK_Q4K_WIDE16");
++        if (env == nullptr || strcmp(env, "0") == 0) {
++            return c;
++        }
++        const char * s = env;
++        bool ok = *s == '1';
++        if (ok) {
++            ++s;
++        }
++        while (ok && *s == ':') {
++            const char field = s[1];
++            if (field == '\0') {
++                ok = false;
++                break;
++            }
++            s += 2;
++            // unsigned decimal, digits only
++            uint64_t value = 0;
++            ok = (field == 's' || field == 'r' || field == 'k') && *s >= '0' && *s <= '9';
++            for (; ok && *s >= '0' && *s <= '9'; ++s) {
++                value = value * 10 + uint64_t(*s - '0');
++                ok = value <= 0xFFFFFFFFull;
++            }
++            if (ok && field == 's') {
++                ok = value == 1 || value == 2 || value == 4 || value == 8;
++                c.segs = (uint32_t) value;
++            } else if (ok && field == 'r') {
++                c.min_rows = value;
++            } else if (ok) {
++                c.max_k = value;
++            }
++        }
++        if (!ok || *s != '\0') {
++            GGML_LOG_WARN("ggml_vulkan: GGML_VK_Q4K_WIDE16=%s ignored: want 1 with optional fields :s1 :s2 :s4 :s8, :rN and :kN\n", env);
++            return vk_q4k_wide_config{ false, 4, 2048, 24576 };
++        }
++        c.on = true;
++        GGML_LOG_INFO("ggml_vulkan: GGML_VK_Q4K_WIDE16: with %u to %u columns of F32 activations, Q4_K weights take mul_mat_q4k_wide (from %llu weight rows, rows of up to %llu weights (0 = any), %u subgroups per workgroup); other Q4_K weights and BF16 weights take mat-vec groups of %u columns\n",
++                      q4k_wide_min_cols, q4k_wide_max_cols, (unsigned long long) c.min_rows, (unsigned long long) c.max_k, c.segs, mul_mat_vec_max_cols);
++        return c;
++    }();
++    return config;
++}
++
+ // GGML_VK_MMV_WIDE=N[:R] (experiment, off by default): Q4_K and BF16 weights with 9..N activation columns
+ // (N <= mul_mat_vec_pipeline_cols) take the mat-vec shaders in one pass instead of the matmul path.
+ // R (1, 2 or 4) sets the weight rows per workgroup of the Q8_1 integer-dot pipelines at these widths;
+@@ -2363,6 +2428,21 @@ static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char
+ 
+ static constexpr uint32_t matmul_fp16_vector_width = 8;
+ 
++// mul_mat_q4k_wide.comp wants full subgroups of exactly 64 invocations, the signed integer dot product (enabled on
++// the device, not only reported), and workgroups and shared memory for its largest variant of eight subgroups.
++static constexpr uint32_t q4k_wide_rows_per_wg = 64;
++
++static bool ggml_vk_q4k_wide_device(const vk_device & device) {
++    const auto & limits = device->properties.limits;
++    const uint32_t max_wg = q4k_wide_rows_per_wg << (q4k_wide_seg_variants - 1);
++    return device->integer_dot_product && device->integer_dot_signed &&
++           device->subgroup_basic && device->subgroup_size == q4k_wide_rows_per_wg &&
++           device->subgroup_size_control && device->subgroup_require_full_support &&
++           device->subgroup_min_size <= q4k_wide_rows_per_wg && q4k_wide_rows_per_wg <= device->subgroup_max_size &&
++           max_wg <= limits.maxComputeWorkGroupInvocations && max_wg <= limits.maxComputeWorkGroupSize[0] &&
++           uint64_t(q4k_wide_max_cols) * max_wg * sizeof(float) <= limits.maxComputeSharedMemorySize;
++}
++
+ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
+ 
+@@ -4204,6 +4284,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
+     }
+ 
++    if (ggml_vk_q4k_wide_config().on && ggml_vk_q4k_wide_device(device)) {
++        // One subgroup holds 64 weight rows, a workgroup 1 to 8 subgroups. Compiled when first requested.
++        for (uint32_t cols = q4k_wide_min_cols; cols <= q4k_wide_max_cols; ++cols) {
++            for (uint32_t s = 0; s < q4k_wide_seg_variants; ++s) {
++                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_q4k_wide[cols - q4k_wide_min_cols][s], "mul_mat_q4k_wide",
++                                        mul_mat_q4k_wide_len, mul_mat_q4k_wide_data, "main", 3, sizeof(vk_mul_mat_q4k_wide_push_constants),
++                                        {q4k_wide_rows_per_wg, 1, 1}, {q4k_wide_rows_per_wg << s, cols, 1u << s}, 1, true, true, q4k_wide_rows_per_wg);
++            }
++        }
++    }
++
+     if (device->coopmat_fp8_support && !device->coopmat2_fp8_support) {
+         const std::vector<vk_tile_config> tc_fp8 = {
+             {{32, 32, 2}, {32, 32, 1}, 16},
+@@ -6330,6 +6421,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+ #endif
+ 
+         ggml_vk_load_shaders(device);
++        if (ggml_vk_q4k_wide_config().on && !ggml_vk_q4k_wide_device(device)) {
++            GGML_LOG_WARN("ggml_vulkan: GGML_VK_Q4K_WIDE16 changes nothing on %s: it needs full subgroups of 64 invocations, the signed integer dot product, workgroups of 512 invocations and 34816 bytes of shared memory\n", device->name.c_str());
++        }
+ 
+         // Prefer a dedicated transfer queue on AMD dGPUs (non-GCN) when graphics queue use is disabled.
+         const bool prefers_transfer_queue =
+@@ -9406,12 +9500,11 @@ static const vk_mmv_split_config & ggml_vk_mmv_split_config() {
+ }
+ 
+ // The part of the choice that needs only the device and the tensors' shapes and types.
+-static bool ggml_vk_mmv_split_shape(const vk_device & device, const ggml_tensor * dst) {
+-    const vk_mmv_split_config & config = ggml_vk_mmv_split_config();
++static bool ggml_vk_mmv_split_shape_cols(const vk_device & device, const ggml_tensor * dst, uint32_t max_cols) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+     const uint64_t n = dst->ne[1];
+-    if (n <= mul_mat_vec_max_cols || n > config.cols ||
++    if (n <= mul_mat_vec_max_cols || n > max_cols ||
+         ggml_vk_mul_mat_vec_max_cols(device) != mul_mat_vec_max_cols ||
+         (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_BF16) ||
+         src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+@@ -9436,6 +9529,10 @@ static bool ggml_vk_mmv_split_shape(const vk_device & device, const ggml_tensor
+     return true;
+ }
+ 
++static bool ggml_vk_mmv_split_shape(const vk_device & device, const ggml_tensor * dst) {
++    return ggml_vk_mmv_split_shape_cols(device, dst, ggml_vk_mmv_split_config().cols);
++}
++
+ static bool ggml_vk_use_mmv_split(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+     return ggml_vk_mmv_split_shape(ctx->device, dst) && ctx->num_additional_fused_ops == 0 &&
+            get_misalign_bytes(ctx, dst->src[0]) == 0 && get_misalign_bytes(ctx, dst->src[1]) == 0 && get_misalign_bytes(ctx, dst) == 0;
+@@ -9469,7 +9566,8 @@ static void ggml_vk_mul_mat_vec_split(ggml_backend_vk_context * ctx, vk_context
+         row_step *= 2;
+     }
+     uint64_t tile_rows = ne01;
+-    const uint64_t tile_bytes = ggml_vk_mmv_split_config().tile_bytes;
++    // GGML_VK_MMV_SPLIT's own tile size where it is set, else 8 MiB for the products GGML_VK_Q4K_WIDE16 sends here.
++    const uint64_t tile_bytes = ggml_vk_mmv_split_config().cols != 0 ? ggml_vk_mmv_split_config().tile_bytes : 8ull * 1024 * 1024;
+     if (tile_bytes != 0) {
+         tile_rows = std::max<uint64_t>(tile_bytes / src0->nb[1] / row_step, 1) * row_step;
+     }
+@@ -9556,6 +9654,145 @@ static void ggml_vk_mul_mat_vec_split(ggml_backend_vk_context * ctx, vk_context
+     }
+ }
+ 
++// Bytes of the Q8_1 staging of the activations, as the mat-vec path sizes it.
++static uint64_t ggml_vk_q4k_wide_y_size(const ggml_tensor * src1) {
++    return ggml_vk_align_size(ggml_nelements(src1), 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
++}
++
++// GGML_VK_Q4K_WIDE16. The part of the choice that needs only the device and the tensors' shapes and types.
++// The shader always reads Q8_1 activations, so it stands back where MMVQ is disabled.
++static bool ggml_vk_q4k_wide_shape(const vk_device & device, const ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    const uint64_t n = dst->ne[1];
++    return ggml_vk_q4k_wide_config().on && ggml_vk_q4k_wide_device(device) && device->mmvq_mode != -1 &&
++           n >= q4k_wide_min_cols && n <= q4k_wide_max_cols &&
++           ggml_vk_mul_mat_vec_max_cols(device) == mul_mat_vec_max_cols &&
++           src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++           dst->src[2] == nullptr && ggml_vk_src1_prec_allows_q8(dst) &&
++           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++           src0->ne[0] % 256 == 0 && src0->ne[0] == src1->ne[0] && src0->ne[1] == dst->ne[0] &&
++           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++           (uint64_t) src0->ne[1] <= uint64_t(q4k_wide_rows_per_wg) * device->properties.limits.maxComputeWorkGroupCount[0] &&
++           // every buffer is bound whole and indexed with 32 bits
++           ggml_nbytes(src0) <= device->properties.limits.maxStorageBufferRange &&
++           ggml_nbytes(src1) <= device->properties.limits.maxStorageBufferRange &&
++           ggml_vk_q4k_wide_y_size(src1) <= device->properties.limits.maxStorageBufferRange &&
++           ggml_nbytes(dst) <= device->properties.limits.maxStorageBufferRange;
++}
++
++// What GGML_VK_Q4K_WIDE16 does with a product.
++enum vk_q4k_wide_choice {
++    VK_Q4K_WIDE_STOCK,  // not taken: the stock choice
++    VK_Q4K_WIDE_SHADER, // mul_mat_q4k_wide.comp
++    VK_Q4K_WIDE_GROUPS, // the mat-vec shader in groups of eight columns
++};
++
++// By device, shapes and types only. The column groups take
++//  - Q4_K with few weight rows: there are too few subgroups to fill the GPU (measured on 1024 and 256 rows of
++//    6656 weights; 4096 rows are faster in the shader),
++//  - Q4_K with long rows (measured inside a model on 6656 rows of 33280 weights, where the shader is slower
++//    although it is faster in a single-product test),
++//  - BF16, which the shader does not handle.
++static vk_q4k_wide_choice ggml_vk_q4k_wide_choice_shape(const vk_device & device, const ggml_tensor * dst) {
++    const vk_q4k_wide_config & config = ggml_vk_q4k_wide_config();
++    const ggml_tensor * src0 = dst->src[0];
++    if (!config.on || !ggml_vk_q4k_wide_device(device) ||
++        dst->ne[1] < q4k_wide_min_cols || dst->ne[1] > q4k_wide_max_cols) {
++        return VK_Q4K_WIDE_STOCK;
++    }
++    if (src0->type == GGML_TYPE_Q4_K) {
++        if (!ggml_vk_q4k_wide_shape(device, dst)) {
++            return VK_Q4K_WIDE_STOCK;
++        }
++        const bool few_rows  = (uint64_t) dst->ne[0] < config.min_rows;
++        const bool long_rows = config.max_k != 0 && (uint64_t) src0->ne[0] > config.max_k;
++        if (!few_rows && !long_rows) {
++            return VK_Q4K_WIDE_SHADER;
++        }
++    } else if (src0->type != GGML_TYPE_BF16) {
++        return VK_Q4K_WIDE_STOCK;
++    }
++    return ggml_vk_mmv_split_shape_cols(device, dst, q4k_wide_max_cols) ? VK_Q4K_WIDE_GROUPS : VK_Q4K_WIDE_STOCK;
++}
++
++// Fused products and tensors at an unaligned buffer offset keep the stock choice. The shader reads the weights
++// as 16-byte vectors (block_q4_K_packed128) and takes them only at a buffer offset that is a multiple of 16.
++static vk_q4k_wide_choice ggml_vk_q4k_wide_choice_for(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
++    const vk_q4k_wide_choice choice = ggml_vk_q4k_wide_choice_shape(ctx->device, dst);
++    if (choice != VK_Q4K_WIDE_STOCK &&
++        (ctx->num_additional_fused_ops != 0 ||
++         get_misalign_bytes(ctx, dst->src[0]) != 0 || get_misalign_bytes(ctx, dst->src[1]) != 0 || get_misalign_bytes(ctx, dst) != 0)) {
++        return VK_Q4K_WIDE_STOCK;
++    }
++    if (choice == VK_Q4K_WIDE_SHADER && ggml_vk_tensor_buffer_offset(ctx, dst->src[0]) % 16 != 0) {
++        return VK_Q4K_WIDE_STOCK;
++    }
++    return choice;
++}
++
++// Subgroups per workgroup: four unless a row has fewer blocks. Measured on 4096 to 202048 rows with 16 to 130
++// blocks, four is as fast as or faster than 1, 2 and 8. It never depends on the number of columns, so a
++// column's value does not change with the width of the batch.
++static uint32_t ggml_vk_q4k_wide_segs_log2(uint64_t blocks) {
++    uint32_t segs = ggml_vk_q4k_wide_config().segs;
++    while (segs > 1 && segs > blocks) {
++        segs /= 2;
++    }
++    uint32_t log2 = 0;
++    while ((1u << log2) < segs) {
++        ++log2;
++    }
++    return log2;
++}
++
++static void ggml_vk_mul_mat_q4k_wide(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    VK_LOG_DEBUG("ggml_vk_mul_mat_q4k_wide(" << src0 << ", " << src1 << ", " << dst << ")");
++    const uint64_t ne00 = src0->ne[0];
++    const uint64_t ne01 = src0->ne[1];
++    const uint64_t ne11 = src1->ne[1];
++
++    const uint32_t segs_log2 = ggml_vk_q4k_wide_segs_log2(ne00 / 256);
++    vk_pipeline & pipeline = ctx->device->pipeline_mul_mat_q4k_wide[ne11 - q4k_wide_min_cols][segs_log2];
++    GGML_ASSERT(pipeline != nullptr);
++
++    const vk_subbuffer d_X  = ggml_vk_tensor_subbuffer(ctx, src0);
++    const vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
++    const vk_subbuffer d_D  = ggml_vk_tensor_subbuffer(ctx, dst);
++
++    // The activations are staged as the mat-vec path stages them, with its cache keys: one quantize_q8_1 run
++    // serves every product that reads the same tensor.
++    const uint64_t y_ne = ggml_nelements(src1);
++    const uint64_t y_sz = ggml_vk_q4k_wide_y_size(src1);
++    vk_pipeline to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
++    if (ctx->prealloc_size_y < y_sz) {
++        ctx->prealloc_size_y = y_sz;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++    ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
++    // only the staged bytes: the buffer may have grown past the range a descriptor may bind
++    const vk_subbuffer d_Y = { ctx->prealloc_y, 0, y_sz };
++    if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
++        ctx->prealloc_y_last_tensor_used != src1 ||
++        ctx->prealloc_y_last_k_padded) {
++        if (ctx->prealloc_y_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        ggml_vk_quantize_q8_1(ctx, subctx, d_Qy, d_Y, y_ne);
++        ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
++        ctx->prealloc_y_last_tensor_used = src1;
++        ctx->prealloc_y_last_k_padded = false;
++    }
++
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const vk_mul_mat_q4k_wide_push_constants pc = {
++        (uint32_t)(ne00 / 256), (uint32_t)ne01, (uint32_t)ne01, (uint32_t)(ne00 / 128),
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { d_X, d_Y, d_D }, pc, { (uint32_t)ne01, 1, 1 });
++    ctx->prealloc_y_need_sync = true;
++    ctx->q4k_wide_taken[ne11]++;
++}
++
+ static bool ggml_vk_can_use_oversized_fp8_matmul(const vk_device & device, const ggml_tensor * dst) {
+     return device->shader_64b_indexing && ggml_vk_get_fp8_quantization(device, dst).pipeline != nullptr;
+ }
+@@ -9645,6 +9882,11 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
+         get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0) {
+         return VK_MUL_MAT_VEC_TRANSPOSED;
+     }
++    switch (ggml_vk_q4k_wide_choice_for(ctx, dst)) {
++        case VK_Q4K_WIDE_SHADER: return VK_MUL_MAT_Q4K_WIDE;
++        case VK_Q4K_WIDE_GROUPS: return VK_MUL_MAT_VEC_SPLIT;
++        default: break;
++    }
+     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
+     // when ne12 and ne13 are one.
+     if (ggml_vk_use_mul_mat_vec(ctx->device, dst, ctx->num_additional_fused_ops == 0) &&
+@@ -9665,7 +9907,19 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+ 
+     bool folded = false;
+ 
+-    switch (ggml_vk_mul_mat_path(ctx, dst)) {
++    const vk_mul_mat_path path = ggml_vk_mul_mat_path(ctx, dst);
++    if (ggml_vk_q4k_wide_config().on && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_BF16) &&
++        dst->ne[1] >= q4k_wide_min_cols && dst->ne[1] <= q4k_wide_max_cols) {
++        // Counted by the path that runs, which an earlier rule of ggml_vk_mul_mat_path may have chosen.
++        // The shader counts its own products.
++        if (path == VK_MUL_MAT_VEC_SPLIT && ggml_vk_q4k_wide_choice_for(ctx, dst) == VK_Q4K_WIDE_GROUPS) {
++            ctx->q4k_wide_groups[src0->type == GGML_TYPE_BF16 ? 1 : 0]++;
++        } else if (path != VK_MUL_MAT_Q4K_WIDE) {
++            ctx->q4k_wide_left++;
++        }
++    }
++
++    switch (path) {
+         case VK_MUL_MAT_SPLIT_M: {
+             const bool fp8 = src0->type == GGML_TYPE_F8_E4M3 && (ctx->device->coopmat_fp8_support || ctx->device->coopmat2_fp8_support);
+             // The legacy path reserves half the descriptor range for additional offsets.
+@@ -9720,6 +9974,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+         case VK_MUL_MAT_VEC_SPLIT:
+             ggml_vk_mul_mat_vec_split(ctx, subctx, src0, src1, dst);
+             break;
++        case VK_MUL_MAT_Q4K_WIDE:
++            ggml_vk_mul_mat_q4k_wide(ctx, subctx, src0, src1, dst);
++            break;
+     }
+ 
+     if (dst->src[2] != nullptr && !folded) {
+@@ -16569,6 +16826,23 @@ void ggml_backend_vk_free(ggml_backend_t backend) {
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+     VK_LOG_DEBUG("ggml_backend_vk_free(" << ctx->name << ")");
+ 
++    if (ggml_vk_q4k_wide_config().on && !ggml_vk_q4k_wide_device(ctx->device)) {
++        std::cerr << "ggml_vulkan: q4k_wide16 " << ctx->name << ": the device does not qualify, every product kept the stock choice" << std::endl;
++    } else if (ggml_vk_q4k_wide_config().on) {
++        std::string taken;
++        uint64_t total = 0;
++        for (uint32_t n = q4k_wide_min_cols; n <= q4k_wide_max_cols; ++n) {
++            if (ctx->q4k_wide_taken[n] != 0) {
++                taken += " " + std::to_string(n) + ":" + std::to_string(ctx->q4k_wide_taken[n]);
++                total += ctx->q4k_wide_taken[n];
++            }
++        }
++        // On stderr, not through the log callback: llama-server drops the backend's messages at its default verbosity.
++        std::cerr << "ggml_vulkan: q4k_wide16 " << ctx->name << ": ran " << total << " products in the shader (columns:count" << (taken.empty() ? " none" : taken)
++                  << "), sent " << ctx->q4k_wide_groups[0] << " Q4_K and " << ctx->q4k_wide_groups[1] << " BF16 products to the mat-vec column groups, left "
++                  << ctx->q4k_wide_left << " Q4_K or BF16 products with " << q4k_wide_min_cols << " to " << q4k_wide_max_cols << " columns to the stock choice" << std::endl;
++    }
++
+     ggml_vk_cleanup(ctx);
+ 
+     delete ctx;
+@@ -20229,7 +20503,13 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+         const uint64_t k     = node->src[1]->ne[0];
+         const uint64_t batch = node->ne[2] * node->ne[3];
+         std::string    name  = ggml_op_name(node->op);
+-        if ((node->op == GGML_OP_MUL_MAT && ggml_vk_use_mul_mat_vec(device, node, fusion_name == nullptr)) ||
++        // GGML_VK_Q4K_WIDE16. Judged by shape, as below.
++        const vk_q4k_wide_choice q4k_wide = node->op == GGML_OP_MUL_MAT && fusion_name == nullptr ? ggml_vk_q4k_wide_choice_shape(device, node) : VK_Q4K_WIDE_STOCK;
++        if (q4k_wide == VK_Q4K_WIDE_SHADER) {
++            name += "_Q4K_WIDE";
++        } else if (q4k_wide == VK_Q4K_WIDE_GROUPS) {
++            name += "_VEC_SPLIT";
++        } else if ((node->op == GGML_OP_MUL_MAT && ggml_vk_use_mul_mat_vec(device, node, fusion_name == nullptr)) ||
+             (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] == 1)) {
+             name += "_VEC";
+         } else if (node->op == GGML_OP_MUL_MAT && fusion_name == nullptr && ggml_vk_mmv_split_shape(device, node)) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_q4k_wide.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_q4k_wide.comp
+new file mode 100644
+index 000000000..672e84d3a
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_q4k_wide.comp
+@@ -0,0 +1,167 @@
++#version 450
++
++// Q4_K weights times 9 to 17 columns of Q8_1 activations (GGML_VK_Q4K_WIDE16).
++//
++// One invocation owns one weight row and walks its 256-weight blocks. A subgroup therefore reads the same
++// activations in every invocation: their index depends only on the block, so the driver can load them once
++// per subgroup. Each invocation keeps one sum per column and nothing is reduced across invocations.
++// With K_SEGS > 1 a workgroup has K_SEGS subgroups that share the rows and split the blocks; their partial
++// sums meet in shared memory.
++//
++// Per block and column, with the activation scale a_s and the scaled code sum t_s of sub-block s as
++// quantize_q8_1.comp stores them (each rounded to FP16 on its own):
++//   uniform block (all eight scale codes equal, all eight minimum codes equal):
++//     d*sc * sum_s(a_s * dot(q_s, u_s)) - dmin*m * sum_s(t_s)
++//   any other block:
++//     sum_s(d*sc_s * a_s * dot(q_s, u_s) - dmin*m_s * t_s)
++// Both are the same sum, and every invocation looks at its own block: no tensor has to be checked beforehand.
++// The integer dot products are exact. The float order differs from mul_mat_vecq.comp and from mul_mmq.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_KHR_shader_subgroup_basic : require
++
++#include "types.glsl"
++
++layout (push_constant) uniform parameter
++{
++    uint nblocks;  // Q4_K blocks per weight row
++    uint nrows;    // weight rows
++    uint stride_d; // elements between two result columns
++    uint stride_b; // block_q8_1_x4 structs per activation column
++} p;
++
++layout (constant_id = 0) const uint BLOCK_SIZE = 64; // invocations per workgroup: K_SEGS subgroups
++layout (constant_id = 1) const uint NUM_COLS = 16;
++layout (constant_id = 2) const uint K_SEGS = 1;
++
++layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++const uint SG_ROWS = BLOCK_SIZE / K_SEGS;
++
++layout (binding = 0) readonly buffer A {block_q4_K_packed128 data_a[];};
++layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
++layout (binding = 2) writeonly buffer D {float data_d[];};
++
++shared float sums[K_SEGS][NUM_COLS][SG_ROWS];
++
++int dot32(const ivec4 q0, const ivec4 q1, const ivec4 u0, const ivec4 u1) {
++    int s = dotPacked4x8EXT(q0.x, u0.x);
++    s += dotPacked4x8EXT(q0.y, u0.y);
++    s += dotPacked4x8EXT(q0.z, u0.z);
++    s += dotPacked4x8EXT(q0.w, u0.w);
++    s += dotPacked4x8EXT(q1.x, u1.x);
++    s += dotPacked4x8EXT(q1.y, u1.y);
++    s += dotPacked4x8EXT(q1.z, u1.z);
++    s += dotPacked4x8EXT(q1.w, u1.w);
++    return s;
++}
++
++void main() {
++    const uint lane = gl_SubgroupInvocationID;
++    const uint seg  = gl_SubgroupID;
++    const uint row  = gl_WorkGroupID.x * SG_ROWS + lane;
++    const uint kb0  = seg * p.nblocks / K_SEGS;
++    const uint kb1  = (seg + 1) * p.nblocks / K_SEGS;
++
++    float acc[NUM_COLS];
++    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        acc[j] = 0.0f;
++    }
++
++    // rows past the end read the last row and store nothing
++    uint ia = min(row, p.nrows - 1) * p.nblocks + kb0;
++
++    for (uint kb = kb0; kb < kb1; ++kb, ++ia) {
++        const uvec4 head = data_a[ia].q4k[0];
++        const vec2 dm = unpackHalf2x16(head.x);
++
++        // scale and minimum codes of the eight sub-blocks, six bits each (get_scale_min_k4)
++        const uint sc_lo = head.y & 0x3F3F3F3Fu;
++        const uint mn_lo = head.z & 0x3F3F3F3Fu;
++        const uint sc_hi = (head.w & 0x0F0F0F0Fu) | ((head.y >> 2) & 0x30303030u);
++        const uint mn_hi = ((head.w >> 4) & 0x0F0F0F0Fu) | ((head.z >> 2) & 0x30303030u);
++        const uint sc0 = sc_lo & 0xFFu;
++        const uint mn0 = mn_lo & 0xFFu;
++        // Each row decides for itself. A subgroup whose rows disagree on a block runs both branches for it;
++        // one vote per subgroup (subgroupAll) avoids that, but measured 3 to 6% slower where all blocks are uniform.
++        const bool uniform_block =
++            sc_lo == sc0 * 0x01010101u && sc_hi == sc_lo && mn_lo == mn0 * 0x01010101u && mn_hi == mn_lo;
++
++        // 256 weights: in pair pr the low nibbles are sub-block 2*pr, the high nibbles sub-block 2*pr + 1.
++        // q[s] holds sub-block s, one weight per byte.
++        ivec4 q[8][2];
++        [[unroll]] for (uint pr = 0; pr < 4; ++pr) {
++            const uvec4 w0 = data_a[ia].q4k[1 + 2 * pr];
++            const uvec4 w1 = data_a[ia].q4k[2 + 2 * pr];
++            q[2 * pr    ][0] = ivec4(w0 & 0x0F0F0F0Fu);
++            q[2 * pr    ][1] = ivec4(w1 & 0x0F0F0F0Fu);
++            q[2 * pr + 1][0] = ivec4((w0 >> 4) & 0x0F0F0F0Fu);
++            q[2 * pr + 1][1] = ivec4((w1 >> 4) & 0x0F0F0F0Fu);
++        }
++
++        // One column at a time, so that few activation words are held at once.
++        if (uniform_block) {
++            const float S  = dm.x * float(sc0);
++            const float Bm = dm.y * float(mn0);
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                const uint ib = j * p.stride_b + 2 * kb;
++                float P = 0.0f;
++                float T = 0.0f;
++                [[unroll]] for (uint s = 0; s < 8; ++s) {
++                    const uint ib4 = ib + (s >> 2);
++                    const uint i4 = s & 3;
++                    const vec2 ds = vec2(data_b[ib4].ds[i4]);
++                    P = fma(float(dot32(q[s][0], q[s][1], data_b[ib4].qs[2 * i4], data_b[ib4].qs[2 * i4 + 1])), ds.x, P);
++                    T += ds.y;
++                }
++                acc[j] = fma(S, P, acc[j]);
++                acc[j] = fma(-Bm, T, acc[j]);
++            }
++        } else {
++            float S[8];
++            float Bm[8];
++            [[unroll]] for (uint s = 0; s < 8; ++s) {
++                // sub-blocks 0 to 3 have their codes in sc_lo and mn_lo, 4 to 7 in sc_hi and mn_hi
++                S[s]  = dm.x * float(((s < 4 ? sc_lo : sc_hi) >> (8 * (s & 3))) & 0xFFu);
++                Bm[s] = dm.y * float(((s < 4 ? mn_lo : mn_hi) >> (8 * (s & 3))) & 0xFFu);
++            }
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                const uint ib = j * p.stride_b + 2 * kb;
++                [[unroll]] for (uint s = 0; s < 8; ++s) {
++                    const uint ib4 = ib + (s >> 2);
++                    const uint i4 = s & 3;
++                    const vec2 ds = vec2(data_b[ib4].ds[i4]);
++                    const int d = dot32(q[s][0], q[s][1], data_b[ib4].qs[2 * i4], data_b[ib4].qs[2 * i4 + 1]);
++                    acc[j] = fma(S[s], ds.x * float(d), acc[j]);
++                    acc[j] = fma(-Bm[s], ds.y, acc[j]);
++                }
++            }
++        }
++    }
++
++    if (K_SEGS == 1) {
++        if (row < p.nrows) {
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                data_d[j * p.stride_d + row] = acc[j];
++            }
++        }
++    } else {
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            sums[seg][j][lane] = acc[j];
++        }
++        barrier();
++        // subgroup s adds up and stores the columns j with j % K_SEGS == s
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            if (j % K_SEGS == seg && row < p.nrows) {
++                float v = 0.0f;
++                [[unroll]] for (uint g = 0; g < K_SEGS; ++g) {
++                    v += sums[g][j][lane];
++                }
++                data_d[j * p.stride_d + row] = v;
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index d54b501ec..9ee4f626b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -659,6 +659,8 @@ void process_shaders() {
+     string_to_spv("quantize_q8_1_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}});
+     string_to_spv("quantize_q8_1_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}});
+ 
++    string_to_spv("mul_mat_q4k_wide", "mul_mat_q4k_wide.comp", {});
++
+     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
+     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);
+     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "uvec4"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "uvec4"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true);

@@ -1,0 +1,280 @@
+vulkan: GGML_VK_MMV_SPLIT, mat-vec column groups over row tiles (experiment)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT.
+Compiled and run on Gorgon Halo, Radeon 8065S, 192 GB, Mesa RADV 26.3.2.
+Off unless GGML_VK_MMV_SPLIT=N[:T] is set (N 9 to 32, T 0 to 4096 MiB).
+
+Changes after review:
+- strict parsing; a sign, an empty field, other characters or a value out
+  of range are refused with a warning. N above 32 is refused, not clamped.
+- each dispatch binds exactly the rows of its tile and the columns of its
+  group; the timing log names these nodes MUL_MAT_VEC_SPLIT; the log line
+  says where the setting applies.
+
+Origin: written for this patch against b13489. Splitting into groups of at
+most 8 columns is also done, for other weight types and without row tiles, in
+halo-box/strix-llama.cpp (0d74e79f9a7c06806e15ae029ca9e3b841b21031) and
+Nathanw1014/llama.cpp (629d2f7b45285e3f7556648c50c167159c532476), both MIT.
+No code was taken from either.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 368267577..b3e531085 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -141,6 +141,7 @@ enum vk_mul_mat_path {
+     VK_MUL_MAT_VEC_TRANSPOSED, // one output row: B^T*A as a mat-vec
+     VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
+     VK_MUL_MAT_MAT,            // matmul
++    VK_MUL_MAT_VEC_SPLIT,      // GGML_VK_MMV_SPLIT: mat-vec over groups of activation columns
+ };
+ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+ bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 0012320ce..ba31de53c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -9348,6 +9348,214 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
+     }
+ }
+ 
++// GGML_VK_MMV_SPLIT=N[:T] (experiment, off by default): a Q4_K or BF16 MUL_MAT with 9..N activation columns
++// (N <= 32) runs as mat-vec dispatches of at most mul_mat_vec_max_cols columns each (16 = 8 + 8, 17 = 8 + 8 + 1)
++// instead of the matmul path. Every group reads the weights again, so the groups are interleaved over tiles of
++// weight rows of about T MiB (default 16, at most 4096; 0 = each group takes the whole matrix): the later groups
++// of a tile can then be served from the last-level cache. The activations are staged once, as the mat-vec path
++// stages them. Unset, or N <= 8: the stock path choice. A value that is not plain digits in this form, or out of
++// range, is refused with a warning.
++struct vk_mmv_split_config {
++    uint32_t cols;
++    uint64_t tile_bytes;
++};
++
++static const vk_mmv_split_config & ggml_vk_mmv_split_config() {
++    static const vk_mmv_split_config config = [] {
++        vk_mmv_split_config c = { 0, 0 };
++        const char * env = getenv("GGML_VK_MMV_SPLIT");
++        if (env == nullptr) {
++            return c;
++        }
++        // Unsigned decimal, digits only: no sign, no blanks, no empty field.
++        const auto parse_uint = [](const char *& s, uint32_t & value) {
++            if (*s < '0' || *s > '9') {
++                return false;
++            }
++            value = 0;
++            for (; *s >= '0' && *s <= '9'; ++s) {
++                if (value > 99999) {
++                    return false;
++                }
++                value = value * 10 + uint32_t(*s - '0');
++            }
++            return true;
++        };
++        const char * s = env;
++        uint32_t cols = 0;
++        uint32_t tile_mib = 16;
++        bool ok = parse_uint(s, cols);
++        if (ok && *s == ':') {
++            ++s;
++            ok = parse_uint(s, tile_mib) && tile_mib <= 4096;
++        }
++        ok = ok && *s == '\0' && cols <= 4 * mul_mat_vec_max_cols;
++        if (!ok) {
++            GGML_LOG_WARN("ggml_vulkan: GGML_VK_MMV_SPLIT=%s ignored: want N[:T] with N up to %u and T up to 4096\n", env, 4 * mul_mat_vec_max_cols);
++            return c;
++        }
++        if (cols > mul_mat_vec_max_cols) {
++            c.cols = cols;
++            c.tile_bytes = uint64_t(tile_mib) * 1024 * 1024;
++            GGML_LOG_INFO("ggml_vulkan: GGML_VK_MMV_SPLIT: Q4_K and BF16 weights with 9 to %u columns in mat-vec groups of %u where the stock limit is %u, row tiles of %u MiB (0 = none)\n",
++                          c.cols, mul_mat_vec_max_cols, mul_mat_vec_max_cols, tile_mib);
++        }
++        return c;
++    }();
++    return config;
++}
++
++// The part of the choice that needs only the device and the tensors' shapes and types.
++static bool ggml_vk_mmv_split_shape(const vk_device & device, const ggml_tensor * dst) {
++    const vk_mmv_split_config & config = ggml_vk_mmv_split_config();
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    const uint64_t n = dst->ne[1];
++    if (n <= mul_mat_vec_max_cols || n > config.cols ||
++        ggml_vk_mul_mat_vec_max_cols(device) != mul_mat_vec_max_cols ||
++        (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_BF16) ||
++        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        dst->src[2] != nullptr ||
++        src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
++        !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    // Each group of columns is bound at its own offset in the activations and in the result.
++    const uint64_t align = device->properties.limits.minStorageBufferOffsetAlignment;
++    if ((mul_mat_vec_max_cols * (uint64_t) src1->nb[1]) % align != 0 ||
++        (mul_mat_vec_max_cols * (uint64_t) dst->nb[1]) % align != 0) {
++        return false;
++    }
++    if (src0->type == GGML_TYPE_Q4_K) {
++        // The Q8_1 staging holds 36 bytes per 32 values, in structs of four blocks.
++        const uint64_t group_q8_1 = mul_mat_vec_max_cols * (uint64_t) src1->ne[0] / 32 * 36;
++        if (src0->ne[0] % 256 != 0 || group_q8_1 % align != 0 || group_q8_1 % 144 != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool ggml_vk_use_mmv_split(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
++    return ggml_vk_mmv_split_shape(ctx->device, dst) && ctx->num_additional_fused_ops == 0 &&
++           get_misalign_bytes(ctx, dst->src[0]) == 0 && get_misalign_bytes(ctx, dst->src[1]) == 0 && get_misalign_bytes(ctx, dst) == 0;
++}
++
++static void ggml_vk_mul_mat_vec_split(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    VK_LOG_DEBUG("ggml_vk_mul_mat_vec_split(" << src0 << ", " << src1 << ", " << dst << ")");
++    const uint64_t ne00 = src0->ne[0];
++    const uint64_t ne01 = src0->ne[1];
++    const uint64_t ne10 = src1->ne[0];
++    const uint64_t ne11 = src1->ne[1];
++    const auto & limits = ctx->device->properties.limits;
++
++    // One staging choice for all groups, taken as ggml_vk_mat_vec_pipeline takes it for a batch of columns.
++    const bool quantize_y = ctx->device->integer_dot_signed && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) &&
++                            ggml_vk_should_use_mmvq(ctx->device, ne01, mul_mat_vec_max_cols, ne10, src0->type) &&
++                            ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, 1, ne01, ne00) != nullptr;
++    const ggml_type y_type = quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_F32;
++
++    const uint32_t full_groups = ne11 / mul_mat_vec_max_cols;
++    const uint32_t tail_cols   = ne11 % mul_mat_vec_max_cols;
++    vk_pipeline full = ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, y_type, mul_mat_vec_max_cols, ne01, ne00);
++    vk_pipeline tail = tail_cols != 0 ? ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, y_type, tail_cols, ne01, ne00) : nullptr;
++    GGML_ASSERT(full != nullptr && (tail_cols == 0 || tail != nullptr));
++
++    // Tiles of weight rows. A tile starts on a descriptor-aligned offset in the weights and in the result,
++    // and on a multiple of the rows per workgroup (at most 8).
++    const uint64_t align = limits.minStorageBufferOffsetAlignment;
++    uint64_t row_step = 8;
++    while ((row_step * src0->nb[1]) % align != 0 || (row_step * sizeof(float)) % align != 0) {
++        row_step *= 2;
++    }
++    uint64_t tile_rows = ne01;
++    const uint64_t tile_bytes = ggml_vk_mmv_split_config().tile_bytes;
++    if (tile_bytes != 0) {
++        tile_rows = std::max<uint64_t>(tile_bytes / src0->nb[1] / row_step, 1) * row_step;
++    }
++    const uint32_t n_tiles = CEIL_DIV(ne01, tile_rows);
++
++    const vk_subbuffer d_X  = ggml_vk_tensor_subbuffer(ctx, src0);
++    const vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
++    const vk_subbuffer d_D  = ggml_vk_tensor_subbuffer(ctx, dst);
++    vk_subbuffer d_Y = d_Qy;
++    uint64_t y_col_bytes = src1->nb[1];
++
++    if (quantize_y) {
++        const uint64_t y_ne = ggml_nelements(src1);
++        const uint64_t y_sz = ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
++        vk_pipeline to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
++        if (ctx->prealloc_size_y < y_sz) {
++            ctx->prealloc_size_y = y_sz;
++            ggml_vk_preallocate_buffers(ctx, subctx);
++        }
++        ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
++        d_Y = { ctx->prealloc_y, 0, ctx->prealloc_y->size };
++        if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
++            ctx->prealloc_y_last_tensor_used != src1 ||
++            ctx->prealloc_y_last_k_padded) {
++            if (ctx->prealloc_y_need_sync) {
++                ggml_vk_sync_buffers(ctx, subctx);
++            }
++            ggml_vk_quantize_q8_1(ctx, subctx, d_Qy, d_Y, y_ne);
++            ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
++            ctx->prealloc_y_last_tensor_used = src1;
++            ctx->prealloc_y_last_k_padded = false;
++        }
++        y_col_bytes = ne10 / 32 * 36;
++    }
++
++    if (full_groups != 0) {
++        ggml_pipeline_request_descriptor_sets(ctx, full, full_groups * n_tiles);
++    }
++    if (tail_cols != 0) {
++        ggml_pipeline_request_descriptor_sets(ctx, tail, n_tiles);
++    }
++
++    for (uint64_t m0 = 0; m0 < ne01; m0 += tile_rows) {
++        const uint32_t rows = (uint32_t) std::min<uint64_t>(tile_rows, ne01 - m0);
++        uint32_t groups_x = rows;
++        uint32_t groups_z = 1;
++        if (rows > limits.maxComputeWorkGroupCount[0]) {
++            groups_z = 64;
++            groups_x = CEIL_DIV(groups_x, groups_z);
++        }
++
++        // Bind exactly the rows of this tile and, below, the columns of each group.
++        vk_subbuffer x = d_X;
++        x.offset += m0 * src0->nb[1];
++        x.size    = uint64_t(rows) * src0->nb[1];
++
++        for (uint64_t c0 = 0; c0 < ne11; c0 += mul_mat_vec_max_cols) {
++            const uint32_t cols = (uint32_t) std::min<uint64_t>(mul_mat_vec_max_cols, ne11 - c0);
++            const uint64_t d_shift = c0 * dst->nb[1] + m0 * sizeof(float);
++
++            vk_subbuffer y = d_Y;
++            y.offset += c0 * y_col_bytes;
++            y.size    = cols * y_col_bytes;
++            vk_subbuffer d = d_D;
++            d.offset += d_shift;
++            d.size   -= d_shift;
++
++            // As the batched mat-vec: the columns of this group are the batch, the result keeps the full row count as its column stride.
++            const vk_mat_vec_push_constants pc = {
++                (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, rows,
++                0, (uint32_t)ne10, (uint32_t)ne01,
++                0, 0,
++                1, 1, 1, 1,
++            };
++            vk_pipeline & pipeline = cols == mul_mat_vec_max_cols ? full : tail;
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                      { x, y, d, d, d },
++                                      pc, { groups_x, 1, groups_z });
++        }
++    }
++
++    if (quantize_y) {
++        ctx->prealloc_y_need_sync = true;
++    }
++}
++
+ static bool ggml_vk_can_use_oversized_fp8_matmul(const vk_device & device, const ggml_tensor * dst) {
+     return device->shader_64b_indexing && ggml_vk_get_fp8_quantization(device, dst).pipeline != nullptr;
+ }
+@@ -9443,6 +9651,9 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
+         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
+         return VK_MUL_MAT_VEC;
+     }
++    if (ggml_vk_use_mmv_split(ctx, dst)) {
++        return VK_MUL_MAT_VEC_SPLIT;
++    }
+     return VK_MUL_MAT_MAT;
+ }
+ 
+@@ -9506,6 +9717,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+         case VK_MUL_MAT_MAT:
+             folded = ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
+             break;
++        case VK_MUL_MAT_VEC_SPLIT:
++            ggml_vk_mul_mat_vec_split(ctx, subctx, src0, src1, dst);
++            break;
+     }
+ 
+     if (dst->src[2] != nullptr && !folded) {
+@@ -20018,6 +20232,9 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+         if ((node->op == GGML_OP_MUL_MAT && ggml_vk_use_mul_mat_vec(device, node, fusion_name == nullptr)) ||
+             (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] == 1)) {
+             name += "_VEC";
++        } else if (node->op == GGML_OP_MUL_MAT && fusion_name == nullptr && ggml_vk_mmv_split_shape(device, node)) {
++            // GGML_VK_MMV_SPLIT. Judged by shape: a tensor at an unaligned buffer offset still runs as matmul under this name.
++            name += "_VEC_SPLIT";
+         }
+         name += " ";
+         name += ggml_type_name(node->src[0]->type);

@@ -2,11 +2,18 @@
 
 Work towards running Meta's Muse Glimmer 1.5 30B faster on AMD Strix Halo and Gorgon Halo (`gfx1151`) in llama.cpp's `llama-server`, with [Lemonade](https://github.com/lemonade-sdk/lemonade) as the first supported way to use it.
 
-**Status, 2026-12-24: design and first measurements.** There is no kernel, patch or release yet. Two tracks are planned: a fix for the Vulkan backend, which ships first, and a HIP path, which may start now with a source study. Whether each builds its own code, ports existing code or contributes upstream depends on [measurements](docs/roadmap.md#m1-measurement) of stock llama.cpp, reported numbers from other engines and reading their MIT source.
+**Status, 2026-12-25: a Vulkan prototype, not a release.** [Patches](patches/vulkan/README.md) for llama.cpp b13489 make long drafts cheap to verify. Measured on one Gorgon Halo, mostly with short prompts; other GPUs are untested.
+
+- **Step time:** 16 rows take 107 ms instead of 268 on a short prompt, and 112 to 115 ms instead of 277 behind a prompt of 2K tokens. Our target of 110 ms at 2K is just missed. At 30K they take 125 to 128 ms.
+- **Speed:** 16% more tok/s at 11 drafts on 12 new prompts (95% interval 12 to 24%), against stock at 6 or 7 drafts, whichever was faster for the prompt. With the 9 prompts we had chosen the draft lengths on it is 14% (9 to 21%).
+- **Not reached:** the 25% we had aimed for on code. At 15 drafts it was 17% on 6 new prompts (3 to 27%), and 18% with the 3 older ones (7 to 32%). Prose varies widely, and some replies got slower, among them both prose answers behind long prompts.
+- **Correctness:** one failure on limits fixed beforehand, and a pass in a follow-up on new prose. [Both are recorded](docs/design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness).
+
+All figures, failed runs included, are in the [results](results/2026-12-25-vulkan-prototype/README.md). To try it, [build it](packaging/vulkan/README.md), set `GGML_VK_Q4K_WIDE16=1` and draft 11 tokens. A HIP path is the second track; so far it is a [kernel note](docs/design/hip-16-row-ffn-kernel.md).
 
 It is for people with a Ryzen AI Max+ 395 (Radeon 8060S) or Ryzen AI Max+ PRO 495 (Radeon 8065S) on Linux who run this model with its DFlash-2 drafter, one request at a time, and want an ordinary llama.cpp server with vision and tool calls.
 
-## Settings to try today
+## Settings for stock llama.cpp
 
 llama.cpp drafts at most 3 tokens per step by default [[7]](docs/references.md#r7). Longer drafts helped code and reasoning here, but not all prose:
 
@@ -20,8 +27,8 @@ llama.cpp drafts at most 3 tokens per step by default [[7]](docs/references.md#r
 
 Single runs on one Gorgon Halo (Radeon 8065S), llama.cpp b13489 Vulkan, temperature 0 [[1]](docs/references.md#r1). Differences of a few percent mean nothing. All four reasoning runs and several prose runs reached their token limit before the answer began. These are exploratory settings; a tested recommendation is part of [milestone 1](docs/roadmap.md#m1-measurement).
 
-- **Mostly code or reasoning:** try 7.
-- **Mixed use:** 5 or 6 is the safer choice.
+- **Use 6.** A later series of [21 prompts](results/2026-12-25-vulkan-prototype/speed-by-prompt.md) with finished answers decides between 6 and 7: 6 was faster on all 9 code prompts, all 4 reasoning prompts and both JSON prompts, by 0.4 to 13%. That overrules the table above, where 7 leads on code and reasoning.
+- **Prose is open:** 7 was faster on 4 of 6 prose prompts, by up to 74%, and slower on the other two.
 - **Not above 7:** from 8 drafts on, each step takes 2.7 times as long, and code falls to 22 to 33 tok/s. With b13508, which contains a change aimed at this [[13]](docs/references.md#r13), it was about 2 times and 33 to 46 tok/s, so [7 was still faster](docs/design/muse-glimmer-1.5-gfx1151.md#b13508).
 
 With plain `llama-server`, from the folder that holds the two files from [Meta's GGUF repository](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF):
@@ -34,7 +41,7 @@ llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --host 127.0.0.1 --port 18080
 ```
 
-These are the settings of the measurement. For daily use drop `--cache-ram 0`, raise `--ctx-size`, and add `--mmproj` with Meta's projector file for images.
+These are the settings of the measurement, with the 6 drafts we recommend. For daily use drop `--cache-ram 0`, raise `--ctx-size`, and add `--mmproj` with Meta's projector file for images.
 
 With Lemonade (**untested**), for a single load. The model must be in your version's list; v2026.52.0 does not have it [[46]](docs/references.md#r46).
 
@@ -63,7 +70,7 @@ Lemonade also offers two llama.cpp forks tuned for this chip, `llamacpp:halobox`
 Fast HIP kernels for this model on `gfx1151` are not new. What we found missing:
 
 - **Measurements on Gorgon Halo**, comparing stock Vulkan and stock HIP with the same prompts on the same machine. Running the other engines above is outside the scope of this project's measurements; we use their published numbers (marked as reported, with their hardware) and read their MIT source.
-- **Fast checking of long drafts on Vulkan**, without a ROCm install. Upstream is working on it; b13508 was faster here, but not enough.
+- **Fast checking of long drafts on Vulkan**, without a ROCm install. The prototype does this. Upstream is working on it too; b13508 was faster here than b13489, but not enough.
 - **The speed inside `llama-server`**, from Meta's own GGUF files, with vision, tool calls and other models still working.
 
 Changes that help more than this one model go upstream.
@@ -75,7 +82,8 @@ A Linux `llama-server` build as a GitHub release asset, for Vulkan first and the
 ## Documents
 
 - [Design](docs/design/muse-glimmer-1.5-gfx1151.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md)
-- [Raw results, prompts and script](results/2026-12-24-draft-length/README.md)
+- Results with prompts and data: [Vulkan prototype](results/2026-12-25-vulkan-prototype/README.md), [draft length on stock Vulkan](results/2026-12-24-draft-length/README.md)
+- [Patches](patches/vulkan/README.md), [build script](packaging/vulkan/README.md), [benchmark scripts](bench/README.md), [correctness harness](reference/README.md)
 - [References and credits](docs/references.md), [corrections to the initial research](docs/corrections.md)
 - [Rules for coding agents](AGENTS.md)
 
@@ -83,4 +91,4 @@ These documents were drafted and audited with AI models; the [credits](docs/refe
 
 ## Licence
 
-[MIT](LICENSE) for this repository. Model weights are not included; they are Apache-2.0 and come with Meta's usage policy [[4]](docs/references.md#r4). Not affiliated with AMD, Meta, Lemonade or llama.cpp.
+[MIT](LICENSE) for this repository. The patches and parts of `reference/` contain code from llama.cpp, also [MIT](LICENSES/llama.cpp.txt). Model weights are not included; they are Apache-2.0 and come with Meta's usage policy [[4]](docs/references.md#r4). Not affiliated with AMD, Meta, Lemonade or llama.cpp.

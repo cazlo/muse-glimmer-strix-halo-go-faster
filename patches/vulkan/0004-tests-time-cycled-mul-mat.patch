@@ -1,0 +1,241 @@
+tests: time MUL_MAT over many matrices in test-backend-ops perf (test_mul_mat_cycle)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT.
+Test only: touches tests/test-backend-ops, not the backend. Adds matrix products in the shapes of a
+30B model and its drafter to `test-backend-ops perf -o MUL_MAT -p mats=`, cycling over many weight
+matrices so that the weights come from memory and not from cache. TEST_MUL_MAT_MIB sets the amount,
+TEST_MUL_MAT_DUMP keeps the results.
+
+Origin: written against b13489 for this series.
+
+diff --git a/tests/test-backend-ops/common.cpp b/tests/test-backend-ops/common.cpp
+index 4ec00f767..1404fed11 100644
+--- a/tests/test-backend-ops/common.cpp
++++ b/tests/test-backend-ops/common.cpp
+@@ -1418,7 +1418,7 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter,
+     static const size_t graph_nodes = 8192;
+ 
+     ggml_init_params params = {
+-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead_custom(graph_nodes, false),
++        /* .mem_size = */ ggml_tensor_overhead()*2048 + ggml_graph_overhead_custom(graph_nodes, false),
+         /* .mem_base = */ NULL,
+         /* .no_alloc = */ true,
+     };
+@@ -1472,7 +1472,10 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter,
+ 
+     // build graph
+     ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+-    ggml_build_forward_expand(gf, out);
++    const std::vector<ggml_tensor *> timed = perf_nodes(out);
++    for (ggml_tensor * node : timed) {
++        ggml_build_forward_expand(gf, node);
++    }
+ 
+     // warmup run
+     ggml_status status = ggml_backend_graph_compute(backend, gf);
+@@ -1500,9 +1503,11 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter,
+         n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
+     }
+ 
+-    // duplicate the op
+-    for (int i = 1; i < n_runs; i++) {
+-        ggml_graph_add_node(gf, out);
++    // duplicate the op, or repeat the cycle of ops as a whole
++    const int n_timed = (int) timed.size();
++    n_runs = std::max((n_runs + n_timed - 1) / n_timed, 1) * n_timed;
++    for (int i = n_timed; i < n_runs; i++) {
++        ggml_graph_add_node(gf, timed[i % n_timed]);
+     }
+ 
+     // calculate memory
+@@ -1543,7 +1548,9 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter,
+ 
+         // re-draw any data-dependent inputs (expert ids) outside the timed region
+         reinit_perf_iter(ctx.get());
+-    } while (total_time_us < 1000*1000); // run for at least 1 second
++    } while (total_time_us < perf_min_time_us()); // run for at least 1 second by default
++
++    perf_done(out);
+ 
+     // Create test result
+     double avg_time_us      = (double) total_time_us / total_runs;
+diff --git a/tests/test-backend-ops/common.h b/tests/test-backend-ops/common.h
+index 63d2ea9e4..dac7d0511 100644
+--- a/tests/test-backend-ops/common.h
++++ b/tests/test-backend-ops/common.h
+@@ -368,6 +368,14 @@ struct test_case {
+         GGML_UNUSED(ctx);
+     }
+ 
++    // the nodes that eval_perf times in turn, by default only the output
++    virtual std::vector<ggml_tensor *> perf_nodes(ggml_tensor * out) { return { out }; }
++
++    virtual int64_t perf_min_time_us() { return 1000*1000; }
++
++    // after timing, while the output is still there
++    virtual void perf_done(ggml_tensor * out) { GGML_UNUSED(out); }
++
+     virtual size_t op_size(ggml_tensor * t);
+ 
+     virtual uint64_t op_flops(ggml_tensor * t) {
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 293e7dd2c..c5cf3663d 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <map>
+ #include <random>
+ #include <utility>
+ 
+@@ -1946,7 +1947,135 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ #pragma optimize("", on)
+ #endif
+ 
++// Times a product as a model runs it: `mats` weight matrices in turn, each with its own input, so that
++// weights come from memory and not from a cache, and the input is converted for every product.
++// mats = 1 repeats one matrix, like test_mul_mat.
++struct test_mul_mat_cycle : public test_case {
++    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
++
++    const ggml_type type_a;
++    const int64_t m;
++    const int64_t n;
++    const int64_t k;
++    const int mats;
++    std::vector<ggml_tensor *> outs;
++
++    std::string vars() override { return VARS_TO_STR5(type_a, m, n, k, mats); }
++
++    uint64_t op_flops(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return 2 * m * n * k;
++    }
++
++    test_mul_mat_cycle(ggml_type type_a, int64_t m, int64_t n, int64_t k, int mats) : type_a(type_a), m(m), n(n), k(k), mats(mats) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        outs.clear();
++        for (int i = 0; i < mats; i++) {
++            ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
++            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++            ggml_format_name(a, "a%d", i);
++            ggml_format_name(b, "b%d", i);
++            outs.push_back(ggml_mul_mat(ctx, a, b));
++        }
++        return outs[0];
++    }
++
++    // Random rows, repeated with a period that no tile or workgroup size divides. Speed does not depend on the
++    // values, and converting whole matrices takes minutes. The same in every process, so results can be compared.
++    void initialize_tensors(ggml_context * ctx) override {
++        static std::map<std::pair<ggml_type, int64_t>, std::vector<uint8_t>> cache;
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE || t->ne[0] != k) {
++                continue;
++            }
++            const int64_t period = t->type == GGML_TYPE_F32 ? 31 : 1021;
++            std::vector<uint8_t> & rows = cache[{ t->type, k }];
++            const size_t row = ggml_row_size(t->type, k);
++            if (rows.empty()) {
++                std::vector<float> values(period * k);
++                std::mt19937 gen(t->type);
++                std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++                for (float & v : values) {
++                    v = dist(gen);
++                }
++                rows.resize(row * period);
++                ggml_quantize_chunk(t->type, values.data(), rows.data(), 0, period, k, nullptr);
++            }
++            for (int64_t r = 0; r < t->ne[1]; r += period) {
++                ggml_backend_tensor_set(t, rows.data(), r * row, std::min(period, t->ne[1] - r) * row);
++            }
++        }
++    }
++
++    // TEST_MUL_MAT_DUMP=DIR keeps the product as raw floats, to compare two builds or settings.
++    void perf_done(ggml_tensor * out) override {
++        const char * dir = getenv("TEST_MUL_MAT_DUMP");
++        if (dir == nullptr) {
++            return;
++        }
++        std::vector<uint8_t> data(ggml_nbytes(out));
++        ggml_backend_tensor_get(out, data.data(), 0, data.size());
++        const std::string path = std::string(dir) + "/" + ggml_type_name(type_a) + "-" + std::to_string(m) + "x" + std::to_string(k) + "-n" + std::to_string(n) + ".f32";
++        if (FILE * file = fopen(path.c_str(), "wb")) {
++            fwrite(data.data(), 1, data.size(), file);
++            fclose(file);
++        }
++    }
++
++    // Hundreds of products fit in this time. Repeat the whole command to see the spread.
++    int64_t perf_min_time_us() override { return 300*1000; }
++
++    // All products write to one place, so each waits for the one before, as in a chain of layers.
++    std::vector<ggml_tensor *> perf_nodes(ggml_tensor * out) override {
++        for (ggml_tensor * o : outs) {
++            o->data = out->data;
++        }
++        return outs;
++    }
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return ggml_op_name(GGML_OP_MUL_MAT);
++    }
++};
++
++// The products of Muse Glimmer 1.5 30B (Q4_K) and its DFlash2 drafter, at the row counts of drafting.
++// Select them with: perf -o MUL_MAT -p mats=
++static void add_perf_cases_glimmer(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    struct shape { ggml_type type; int64_t m; int64_t k; };
++    static const shape shapes[] = {
++        { GGML_TYPE_Q4_K, 19968,  6656  }, // FFN gate and up
++        { GGML_TYPE_Q4_K, 6656,   19968 }, // FFN down
++        { GGML_TYPE_Q4_K, 4096,   6656  }, // Q and output gate
++        { GGML_TYPE_Q4_K, 6656,   4096  }, // attention output
++        { GGML_TYPE_Q4_K, 256,    6656  }, // K and V
++        { GGML_TYPE_Q4_K, 202048, 6656  }, // output head
++        { GGML_TYPE_Q4_K, 1024,   6656  }, // drafter K and V
++        { GGML_TYPE_Q4_K, 6656,   33280 }, // drafter input projection
++        { GGML_TYPE_BF16, 1664,   6656  }, // drafter convolutions
++        { GGML_TYPE_BF16, 256,    6656  }, // drafter selector
++    };
++    for (const shape & s : shapes) {
++        // 256 MiB of weights, eight times the largest cache of the GPU this is meant for.
++        // TEST_MUL_MAT_MIB sets another amount, for example to see what address translation costs over gigabytes.
++        const char * mib = getenv("TEST_MUL_MAT_MIB");
++        const size_t total = (mib != nullptr ? std::max(1, atoi(mib)) : 256) * (size_t) (1 << 20);
++        const size_t bytes = ggml_row_size(s.type, s.k) * s.m;
++        const int cycle = (int) std::min<size_t>(std::max<size_t>(1, (total + bytes - 1) / bytes), 600);
++        for (int mats : { cycle, 1 }) {
++            for (int n = 1; n <= 17; n++) {
++                test_cases.emplace_back(new test_mul_mat_cycle(s.type, s.m, n, s.k, mats));
++            }
++            if (cycle == 1) {
++                break;
++            }
++        }
++    }
++}
++
+ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    add_perf_cases_glimmer(test_cases);
+ 
+     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
+     for (int n : {1, 2, 4, 8}) {
+diff --git a/tests/test-backend-ops/main.cpp b/tests/test-backend-ops/main.cpp
+index 0714198c4..7c2855c3d 100644
+--- a/tests/test-backend-ops/main.cpp
++++ b/tests/test-backend-ops/main.cpp
+@@ -363,7 +363,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+ 
+ static bool test_case_selected(const test_mode mode, const char * op_names_filter, const char * params_filter, const char * test_file_path) {
+     ggml_init_params params = {
+-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
++        /* .mem_size = */ ggml_tensor_overhead()*2048 + ggml_graph_overhead(),
+         /* .mem_base = */ NULL,
+         /* .no_alloc = */ true,
+     };

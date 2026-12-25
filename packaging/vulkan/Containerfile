@@ -1,0 +1,39 @@
+# Build environment for llama.cpp (Vulkan), modelled on the ubuntu-vulkan x64 job
+# of llama.cpp's own .github/workflows/release.yml at tag b13489.
+#
+# Pinned inputs and when they were published:
+#   ubuntu:22.04 (jammy-20261214.1)     2026-12-16
+#   Ubuntu package snapshot             2026-12-16 00:00 UTC
+#   LunarG Vulkan headers and loader    1.4.313.0~rc1, 2025-05 (last release for jammy)
+# GCC 11.4.0-1ubuntu1~22.04.3 is the version recorded in the official b13489 binaries.
+# The shader compiler is not installed here. llama.cpp b13489 links Shaderc v2026.4 into the
+# Vulkan backend and compiles shaders at run time. Its build downloads the four sources
+# listed in ggml/src/ggml-vulkan/cmake/shaderc/sources.json and checks their SHA-256.
+FROM docker.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+
+ARG SNAPSHOT=20261216T000000Z
+
+ADD --checksum=sha256:587b2d8e79416b394170ab61557c98765570cd153730f819a917866d78f45e1a \
+    https://packages.lunarg.com/vulkan/pool/main/v/vulkan-headers/vulkan-headers_1.4.313.0~rc1-1lunarg22.04-1_all.deb /tmp/debs/vulkan-headers.deb
+ADD --checksum=sha256:0fc9b0587059230743433cdbfd5723dd16b2c13b4a05f397ae45047033f4ddd5 \
+    https://packages.lunarg.com/vulkan/pool/main/v/vulkan-loader/libvulkan1_1.4.313.0~rc1-1lunarg22.04-1_amd64.deb /tmp/debs/libvulkan1.deb
+ADD --checksum=sha256:93a2c6795f08263a66a1a54bf0f8b0627cc7d4c622b11a701ef670ac9c5d6f89 \
+    https://packages.lunarg.com/vulkan/pool/main/v/vulkan-loader/libvulkan-dev_1.4.313.0~rc1-1lunarg22.04-1_amd64.deb /tmp/debs/libvulkan-dev.deb
+
+# The base image has no CA certificates, so the first install skips the TLS check.
+# Packages stay verified: apt checks the signed InRelease file and every package hash.
+RUN set -eu; export DEBIAN_FRONTEND=noninteractive; \
+    for suite in jammy jammy-updates jammy-security; do \
+        echo "deb https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT $suite main universe"; \
+    done > /etc/apt/sources.list; \
+    apt-get -o Acquire::https::Verify-Peer=false update; \
+    apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates; \
+    gcc=11.4.0-1ubuntu1~22.04.3; \
+    apt-get install -y --no-install-recommends \
+        g++-11=$gcc gcc-11=$gcc cpp-11=$gcc gcc-11-base=$gcc \
+        libgcc-11-dev=$gcc libstdc++-11-dev=$gcc libasan6=$gcc libtsan0=$gcc \
+        build-essential=12.9ubuntu3 cmake=3.22.1-1ubuntu1.22.04.2 ninja-build=1.10.1-1 \
+        ccache=4.5.1-1 git=1:2.34.1-1ubuntu1.20 libssl-dev=3.0.2-0ubuntu1.31 python3 \
+        /tmp/debs/vulkan-headers.deb /tmp/debs/libvulkan1.deb /tmp/debs/libvulkan-dev.deb; \
+    dpkg-query -W -f '${Package} ${Version}\n' > /toolchain.txt; \
+    rm -rf /tmp/debs /var/lib/apt/lists/*

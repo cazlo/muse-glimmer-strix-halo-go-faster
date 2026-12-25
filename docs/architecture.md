@@ -1,6 +1,6 @@
 # Architecture
 
-Status: plan, 2026-12-24. Only the documents and the first results exist. The order of work is in the [roadmap](roadmap.md).
+Status: plan of 2026-12-24, updated on 2026-12-25. A Vulkan prototype, its build script, benchmark scripts and a correctness harness exist. There is no release. The order of work is in the [roadmap](roadmap.md).
 
 - llama.cpp stays the engine. This project adds as little as possible to it.
 - Whatever is not covered, or not certain, runs through stock code and says so in the log.
@@ -11,17 +11,17 @@ Status: plan, 2026-12-24. Only the documents and the first results exist. The or
 | Component | Purpose | When |
 | --- | --- | --- |
 | `results/` | Prompts, runner and raw results per session | now |
-| `bench/` | Runner for any OpenAI-compatible server, comparison report | M1 |
+| `bench/` | Now: runners for `llama-server` and `test-backend-ops`, with tables and intervals. Planned: a runner for any OpenAI-compatible server | now, M1 |
 | `profiles/` | Tested settings per backend and build | M1 |
-| `patches/vulkan/`, `patches/hip/` | Two short patch series on one pinned llama.cpp tag | V1, H1 |
-| `reference/` | CPU code for unpacking and one matrix product, one set of test vectors for both backends | V1 |
-| `packaging/` | Archive, manifest, self-test, later a container | V1 |
+| `patches/vulkan/`, `patches/hip/` | Two short patch series on one pinned llama.cpp tag | Vulkan now, as a prototype on b13489; HIP H1 |
+| `reference/` | Now: the correctness harness for Vulkan, with a CPU reference for one matrix product. Planned: unpacking, and test vectors for both backends | now, V1 |
+| `packaging/` | Now: a pinned development build for Vulkan. Planned: archive, manifest, self-test, later a container | now, V1 |
 
 ## Boundary to llama.cpp and ggml
 
 llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, HTTP server, vision and tool calls. A patch may touch one ggml backend: its matrix kernels, the choice between them, and a private copy of the weights in GPU memory. The one planned addition outside this boundary is the [supervision](#supervision) of the HIP build.
 
-**Two kinds of change.** A better tile size or choice of path works on ordinary `Q4_K` and needs no special checks beyond llama.cpp's own. A specialised kernel that relies on this model's uniform blocks needs these:
+**Two kinds of change.** A better tile size or choice of path works on ordinary `Q4_K` and needs no special checks beyond llama.cpp's own. The Vulkan prototype's shader is between the two: it uses uniform blocks for speed, but tests every block while it runs, has a full path for the others and keeps no copy of the weights. So the first and third point below do not apply to it. A specialised kernel that relies on this model's uniform blocks needs these:
 
 - It accepts a tensor only after checking *every* block of it: equal scale and minimum codes in all eight sub-blocks, and type, shape, strides, alignment, GPU and operation. One bad block rejects the whole tensor, because a kernel cannot switch layout in the middle of a matrix.
 - The original tensor stays available to everything else that reads it: other kernels, views, copies and reading back.
@@ -29,7 +29,7 @@ llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, H
 - All checks happen before the work is submitted. After a GPU error the request fails and is not silently retried.
 - If something the kernel depends on cannot be seen at the backend boundary, such as the number of slots, the kernel is off for that configuration.
 
-An environment variable turns the new code off, so one binary can compare both. Counters report how often each path ran.
+An environment variable turns the new code on in a prototype and off in a release, so one binary can compare both. Counters report how often each path ran.
 
 **Weights.** Input is Meta's GGUF, unchanged.
 
