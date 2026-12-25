@@ -29,6 +29,8 @@ Everything here is public, including commit messages, logs and result files.
 
 - Compare on the same machine, model files, prompts, context, sampling, power profile and output length. Say what differs if something must.
 - Compare against stock llama.cpp at its best draft length, not at its default.
+- Fix the date in the prompt with `current_date`. The chat template inserts today's date, so replies change at midnight. Record the date, and compare replies and tokens per step only within one date.
+- Time a kernel inside the model as well as alone. Some paths are slower there.
 - Use a fixed seed and temperature 0 for comparisons, several prompts per kind of text, and paired runs in alternating order. Keep prompts used for tuning apart from prompts used for the result.
 - Report tokens per step, milliseconds per step and the real number of rows next to tok/s. Tokens per step depend mostly on the text, step time mostly on kernels and context.
 - Publish raw results, failed runs and regressions.

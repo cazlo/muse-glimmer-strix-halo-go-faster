@@ -1,0 +1,96 @@
+{
+  "preregistered_utc": "2026-12-25T10:39:22Z",
+  "purpose": "Pre-registered follow-up prose experiment for proto-21774e30edc6 after v2 FAIL on ub=9 prose p99_kl (0.2503 > 0.1772).",
+  "v2_verdict_retained": "FAIL (1 metric: ub=9 sec[prose] p99_kl = 0.2503 vs 0.1772)",
+  "no_second_attempt_rule": "Texts and rule frozen before any GPU run; no second attempt with other text.",
+  "target_build": {
+    "name": "proto-21774e30edc6",
+    "libggml_vulkan_sha256": "09eb341f59c207a91dfdc2e51938e17faa5d1c46c8c990517e6abe820991d5cb",
+    "env": "GGML_VK_Q4K_WIDE16=1"
+  },
+  "stock_build": {
+    "tag": "b13489",
+    "commit": "b4db4ebf88c515e9d525c4065748741e0912e829",
+    "libggml_vulkan_sha256": "4a2c947704db6e38fbf0d53bd32879b10f29338648c19db24178712334f01585"
+  },
+  "pieces": [
+    {
+      "id": "p1",
+      "file": "p1_printing_history.txt",
+      "sha256": "4f43951aa25449d22fb51c7744b5e06d19ab0937b3befbf019bbb1e95bf40728",
+      "bytes": 15330,
+      "words": 2478,
+      "target_tokens": 2040
+    },
+    {
+      "id": "p2",
+      "file": "p2_alpine_ecology.txt",
+      "sha256": "f329a9f5b91e8c16a4fb0374894fb90bfcb7011eb4eedeff4457cd93f26d4dfc",
+      "bytes": 14896,
+      "words": 2300,
+      "target_tokens": 2040
+    },
+    {
+      "id": "p3",
+      "file": "p3_civic_infrastructure.txt",
+      "sha256": "0f562d6fe4516f25e8eab2b65b7138a0e7ec332c9fd1024dd14401ac1bda7d08",
+      "bytes": 15077,
+      "words": 2193,
+      "target_tokens": 2040
+    },
+    {
+      "id": "p4",
+      "file": "p4_winter_watchmaker.txt",
+      "sha256": "3e881335302727eca2544bfc31956b2d60e3673b4481fb6386d04f4e0488bed1",
+      "bytes": 15403,
+      "words": 2594,
+      "target_tokens": 2040
+    },
+    {
+      "id": "p5",
+      "file": "p5_concert_acoustics.txt",
+      "sha256": "8751ca9451d48ef03b24288655926915dcff098737b8b9926c78458c165edfc3",
+      "bytes": 15400,
+      "words": 2255,
+      "target_tokens": 2040
+    }
+  ],
+  "combined_texts_sha256": "1a92b919ec86d7694ac5185bd204f7dca2230a4ad5b28be27c2950f4940b8874",
+  "total_target_tokens": 10200,
+  "runs_per_piece": {
+    "fp32_reference": {
+      "ub": 8,
+      "env": "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_COOPMAT2=1 GGML_VK_DISABLE_F16=1"
+    },
+    "stock_ubs": [
+      7,
+      8,
+      9,
+      12,
+      16,
+      17
+    ],
+    "proto_ubs": [
+      9,
+      12,
+      16,
+      17
+    ]
+  },
+  "pass_rule": {
+    "scope": "Pooled across all 5 pieces (~10,160 to 10,200 positions per ub; each piece evaluated in its own 2,040-token context).",
+    "multiplier": 1.25,
+    "p99_definition": "Exact vk_logits_check.cpp percentile_sorted(kls, 0.99) = sorted_kls[floor(0.99 * (n - 1))].",
+    "conditions_for_each_proto_ub_in_9_12_16_17": [
+      "proto_p99_kl(ub) <= 1.25 * max_{u in {7,8,9,12,16,17}} stock_p99_kl(u)",
+      "proto_mean_kl(ub) <= 1.25 * max_{u in {7,8,9,12,16,17}} stock_mean_kl(u)",
+      "proto_flips(ub) <= 1.25 * max_{u in {7,8,9,12,16,17}} stock_flips(u)"
+    ],
+    "verdict": "PASS iff all 12 inequalities (3 metrics x 4 prototype row counts) hold; otherwise FAIL."
+  },
+  "secondary_analyses": [
+    "Paired bootstrap (10,000 resamples, seed=42) over pieces (cluster bootstrap) and over paired positions for proto(ub) - stock(ub) at ub in {9, 12, 16, 17}: 95% CI on delta mean_kl and delta p99_kl.",
+    "Prototype ub=9 vs prototype ub=12 and ub=16 (--compare-files) plus code-level source of width differences despite 0 ULP per-product width invariance.",
+    "Top 10 worst positions of the failed v2 proto-21774e30edc6 ub=9 run with stock's KL at each row count (1, 4, 7, 8, 9, 12, 16, 17)."
+  ]
+}

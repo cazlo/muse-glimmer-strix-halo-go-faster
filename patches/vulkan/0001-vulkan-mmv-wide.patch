@@ -1,0 +1,217 @@
+vulkan: GGML_VK_MMV_WIDE, mat-vec shaders up to 17 columns (experiment)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT.
+Compiled and run on Gorgon Halo, Radeon 8065S, 192 GB, Mesa RADV 26.3.2.
+Off unless GGML_VK_MMV_WIDE=N[:R] is set (N 9 to 17, R 1, 2 or 4).
+
+Changes after review:
+- the width is limited to what fits maxComputeSharedMemorySize outside the
+  subgroup-only reduction (ggml_vk_mmv_wide_cols).
+- strict parsing; a sign, an empty field, other characters or a value out
+  of range are refused with a warning. N above 17 is refused, not clamped.
+- R is 1, 2 or 4; 8 is no longer accepted.
+- pipeline slots above 8 columns are filled only when the variable is set.
+- The log line says where the setting applies.
+
+Origin of adapted parts:
+  Repository: halo-box/strix-llama.cpp
+  Commit:     0d74e79f9a7c06806e15ae029ca9e3b841b21031
+  Paths:      ggml/src/ggml-vulkan/ggml-vulkan-types.h:374-376 and :893-897
+              (the constant mul_mat_vec_pipeline_cols, its comment, and the
+              three pipeline arrays sized by it)
+              ggml/src/ggml-vulkan/ggml-vulkan.cpp:7212 (the assert bound)
+  Licence:    MIT. No file header; the repository LICENSE applies. It is
+              identical to the LICENSE of the base tree:
+
+    MIT License
+
+    Copyright (c) 2023-2026 The ggml authors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Written for this patch: the variable and its parser, the R override, the
+shared-memory limit, the hook in ggml_vk_mul_mat_vec_max_cols and the loop
+bound. strix-llama.cpp selects its wide path differently (ggml_vk_mmv_wide,
+by device id and measured shapes); none of that is used here.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2c04a2797..37a5b283f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -406,6 +406,9 @@ struct vk_queue {
+ };
+ 
+ static constexpr uint32_t mul_mat_vec_max_cols = 8;
++// mat-vec pipeline slots exist up to this many columns; above mul_mat_vec_max_cols only GGML_VK_MMV_WIDE fills and uses them.
++// The separate constant and the wider pipeline arrays follow halo-box/strix-llama.cpp (MIT), commit 0d74e79f9a7c.
++static constexpr uint32_t mul_mat_vec_pipeline_cols = 17;
+ 
+ static constexpr uint32_t p021_max_gqa_ratio = 8;
+ 
+@@ -921,11 +924,11 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
+     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
+     vk_pipeline pipeline_fa_kv_rows_copy;
+-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+-    vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
++    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_pipeline_cols];
++    vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_pipeline_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+ 
+-    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
++    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_pipeline_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+ 
+     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 494a12532..0012320ce 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1807,9 +1807,87 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
+     return params;
+ }
+ 
++// GGML_VK_MMV_WIDE=N[:R] (experiment, off by default): Q4_K and BF16 weights with 9..N activation columns
++// (N <= mul_mat_vec_pipeline_cols) take the mat-vec shaders in one pass instead of the matmul path.
++// R (1, 2 or 4) sets the weight rows per workgroup of the Q8_1 integer-dot pipelines at these widths;
++// without it they follow the rule used at 5 to 8 columns. Unset, or N <= 8: the stock path choice.
++// A value that is not plain digits in this form, or out of range, is refused with a warning.
++struct vk_mmv_wide_config {
++    uint32_t cols;
++    uint32_t rows;
++};
++
++static const vk_mmv_wide_config & ggml_vk_mmv_wide_config() {
++    static const vk_mmv_wide_config config = [] {
++        vk_mmv_wide_config c = { 0, 0 };
++        const char * env = getenv("GGML_VK_MMV_WIDE");
++        if (env == nullptr) {
++            return c;
++        }
++        // Unsigned decimal, digits only: no sign, no blanks, no empty field.
++        const auto parse_uint = [](const char *& s, uint32_t & value) {
++            if (*s < '0' || *s > '9') {
++                return false;
++            }
++            value = 0;
++            for (; *s >= '0' && *s <= '9'; ++s) {
++                if (value > 99999) {
++                    return false;
++                }
++                value = value * 10 + uint32_t(*s - '0');
++            }
++            return true;
++        };
++        const char * s = env;
++        uint32_t cols = 0;
++        uint32_t rows = 0;
++        bool ok = parse_uint(s, cols);
++        if (ok && *s == ':') {
++            ++s;
++            ok = parse_uint(s, rows) && (rows == 1 || rows == 2 || rows == 4);
++        }
++        ok = ok && *s == '\0' && cols <= mul_mat_vec_pipeline_cols;
++        if (!ok) {
++            GGML_LOG_WARN("ggml_vulkan: GGML_VK_MMV_WIDE=%s ignored: want N[:R] with N up to %u and R 1, 2 or 4\n", env, mul_mat_vec_pipeline_cols);
++            return c;
++        }
++        if (cols > mul_mat_vec_max_cols) {
++            c.cols = cols;
++            c.rows = rows;
++            GGML_LOG_INFO("ggml_vulkan: GGML_VK_MMV_WIDE: mat-vec for Q4_K and BF16 weights up to %u columns where the stock limit is %u, Q8_1 rows per workgroup: %u (0 = stock rule)\n",
++                          c.cols, mul_mat_vec_max_cols, c.rows);
++        }
++        return c;
++    }();
++    return config;
++}
++
++// The widest mat-vec GGML_VK_MMV_WIDE may use on this device, 0 if none. Outside the subgroup-only reduction the
++// shaders keep shared float tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE] (mul_mat_vec_base.glsl). The width is limited to
++// what fits maxComputeSharedMemorySize with the most rows per workgroup (4) and the largest workgroup that Q4_K
++// and BF16 weights can get: four subgroups where ggml_vk_get_dequantize_mul_mat_vec may pick DMMV_WG_SIZE_LARGE.
++static uint32_t ggml_vk_mmv_wide_cols(const vk_device & device) {
++    const uint32_t wide = ggml_vk_mmv_wide_config().cols;
++    if (wide <= mul_mat_vec_max_cols) {
++        return 0;
++    }
++    const bool large_wg = device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_INTEL;
++    const uint64_t wg_size = uint64_t(std::max<uint32_t>(device->subgroup_size, 16)) * (large_wg ? 4 : 1);
++    const uint64_t fit = device->properties.limits.maxComputeSharedMemorySize / (4 * wg_size * sizeof(float));
++    return (uint32_t) std::min<uint64_t>(wide, fit);
++}
++
+ // CM2 uses narrow tiles for 5 <= N <= 32; CM1 uses them for 9 <= N <= 32.
+-static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
+-    return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
++static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device, const ggml_tensor * dst = nullptr) {
++    const uint32_t stock = device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
++    if (dst != nullptr && stock == mul_mat_vec_max_cols) {
++        const uint32_t wide = ggml_vk_mmv_wide_cols(device);
++        const ggml_type type = dst->src[0]->type;
++        if (wide > stock && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_BF16)) {
++            return wide;
++        }
++    }
++    return stock;
+ }
+ 
+ static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
+@@ -3771,7 +3849,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                               (use_subgroups16 && w == DMMV_WG_SIZE_LARGE) ? SHADER_REDUCTION_MODE_HYBRID :
+                                               SHADER_REDUCTION_MODE_SHMEM;
+ 
+-        for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
++        // Stock fills 8 columns; GGML_VK_MMV_WIDE=N adds the slots up to N. They compile only when requested.
++        const uint32_t mmv_cols = std::max<uint32_t>(mul_mat_vec_max_cols, ggml_vk_mmv_wide_config().cols);
++        for (uint32_t i = 0; i < mmv_cols; ++i) {
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F32 ][i], "mul_mat_vec_f32_f32_f32",  arr_dmmv_f32_f32_f32_len[reduc],  arr_dmmv_f32_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i], "mul_mat_vec_f16_f32_f32",  arr_dmmv_f16_f32_f32_len[reduc],  arr_dmmv_f16_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, 1, false, use_subgroups, force_subgroup_size);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_BF16][i], "mul_mat_vec_bf16_f32_f32", arr_dmmv_bf16_f32_f32_len[reduc], arr_dmmv_bf16_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, 1, false, use_subgroups, force_subgroup_size);
+@@ -3866,7 +3946,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     // Four rows can be slower for these quants on the AMD proprietary driver.
+                     const bool use_default_rows = rdna4_amd_prop &&
+                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
+-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
++                    uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
++                    if (i >= mul_mat_vec_max_cols && ggml_vk_mmv_wide_config().rows != 0) {
++                        // GGML_VK_MMV_WIDE=N:R, only for the widths stock never dispatches
++                        rows = ggml_vk_mmv_wide_config().rows;
++                    }
+ 
+                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
+                                             shader.name, shader.shader_size, shader.shader_data, "main", mul_mat_vec_num_bindings,
+@@ -6921,7 +7005,7 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
+ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
+     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
+     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
+-    GGML_ASSERT(num_cols >= 1 && num_cols <= mul_mat_vec_max_cols);
++    GGML_ASSERT(num_cols >= 1 && num_cols <= mul_mat_vec_pipeline_cols);
+ 
+     if (b_type == GGML_TYPE_Q8_1) {
+         switch (a_type) {
+@@ -9292,7 +9376,7 @@ static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor
+         return true;
+     }
+     const ggml_tensor * src1 = dst->src[1];
+-    if (n > ggml_vk_mul_mat_vec_max_cols(device) || src1->ne[2] != 1 || src1->ne[3] != 1) {
++    if (n > ggml_vk_mul_mat_vec_max_cols(device, dst) || src1->ne[2] != 1 || src1->ne[3] != 1) {
+         return false;
+     }
+     return !(allow_native_fp8 && device->architecture == AMD_RDNA4 && device->coopmat_fp8_support &&

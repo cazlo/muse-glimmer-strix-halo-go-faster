@@ -9,7 +9,8 @@ All sources were opened on 2026-12-24 or 2026-12-25 unless listed under [sources
 - **Initial research:** Google Gemini.
 - **Audits of that research, and an independent design:** Claude models (Anthropic) and a GPT model (OpenAI).
 - **These documents:** written by a Claude model from the audits, the sources below and this project's measurements.
-- **Prior work this project learns from:** above all Francesco Moca's Muse Glimmer extension for Gufo, whose published experiments answer many questions this project would otherwise have to ask, and the people behind llama.cpp issue 34078 and pull request 34507.
+- **Vulkan prototype:** patches, build, benchmark scripts and measurements by Claude models. The correctness harness and its test texts are by Google Gemini (Gemini 4 Neon).
+- **Prior work this project learns from:** above all Francesco Moca's Muse Glimmer extension for Gufo, whose published experiments answer many questions this project would otherwise have to ask, the people behind llama.cpp issue 34078 and pull request 34507, and halo-box, whose strix-llama.cpp supplied a constant and three array sizes for the first Vulkan patch.
 
 ## Sources
 
@@ -18,6 +19,7 @@ All sources were opened on 2026-12-24 or 2026-12-25 unless listed under [sources
 | No. | Source | Author or project | Date | Licence | Used for |
 | ---: | --- | --- | --- | --- | --- |
 | <a id="r1"></a>1 | [Draft length on stock Vulkan](../results/2026-12-24-draft-length/README.md); [summary and earlier baseline](design/muse-glimmer-1.5-gfx1151.md#measurements) | This project | 2026-12-24 | MIT | Raw data, prompts and script. The earlier baseline is published as a table only |
+| <a id="r60"></a>60 | [Vulkan prototype](../results/2026-12-25-vulkan-prototype/README.md) | This project | 2026-12-25 | MIT | Step times, speed on 21 prompts, single products, what was tried |
 
 ### Model
 
@@ -39,9 +41,10 @@ All sources were opened on 2026-12-24 or 2026-12-25 unless listed under [sources
 | <a id="r10"></a>10 | [`ggml-vulkan.cpp`, lines 1810 to 1813](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L1810-L1813), [9289 to 9300](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L9289-L9300), tag b13489 | ggml-org | 2026-12-18 | MIT | Which row counts take which path |
 | <a id="r11"></a>11 | [`mmq-few.cu`, lines 968 to 974](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-cuda/mmq-few.cu#L968-L974), tag b13489 | ggml-org | 2026-12-18 | MIT | The stock HIP kernel for 3 to 16 rows |
 | <a id="r12"></a>12 | [Issue 34078: batches of 9-20 rows are slower than a batch of 8 on RX 7900 XTX](https://github.com/ggml-org/llama.cpp/issues/34078) | illien-dev; diagnosis by sbmthakur, prototype by AccursedGalaxy | 2026-12-08 | None stated | The same jump on another GPU, and its diagnosis |
-| <a id="r13"></a>13 | [Pull request 34507: add narrow-N tile configs for RDNA 3/4 int8 MMQ](https://github.com/ggml-org/llama.cpp/pull/34507), commit [1467ed50](https://github.com/ggml-org/llama.cpp/commit/1467ed50f12bb7954be059ef66e311f03605c43d) | vnassar | 2026-12-19 | MIT | The upstream change; first in b13508 |
+| <a id="r13"></a>13 | [Pull request 34507: add narrow-N tile configs for RDNA 3/4 int8 MMQ](https://github.com/ggml-org/llama.cpp/pull/34507), commit [1467ed50](https://github.com/ggml-org/llama.cpp/commit/1467ed50f12bb7954be059ef66e311f03605c43d) | vnassar | 2026-12-19 | MIT | The upstream change; first in b13508. We tried our own version of its narrow tile on b13489 and dropped it; it is not in the patches |
 | <a id="r14"></a>14 | [Pull request 26696: make -funsafe-math-optimizations opt-in](https://github.com/ggml-org/llama.cpp/pull/26696) | ggml-org/llama.cpp | 2026-08-13 | MIT | Numerics on RDNA 3.5 |
 | <a id="r15"></a>15 | [Issue 27544: Performance Drop with MTP n-max > 1 and -np > 1](https://github.com/ggml-org/llama.cpp/issues/27544) | ggml-org/llama.cpp | 2026-08-22 | None stated | What the initial research cited for the 8-column limit |
+| <a id="r61"></a>61 | Tag b13489: [`ggml-vulkan.cpp`, lines 7272 to 7317](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/ggml-vulkan.cpp#L7272-L7317), [`types.glsl`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl), [`quantize_q8_1.comp`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/vulkan-shaders/quantize_q8_1.comp), [`ggml-quants.c`, lines 889 to 896](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-quants.c#L889-L896), [`release.yml`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/.github/workflows/release.yml#L246-L311) | ggml-org | 2026-12-18 | MIT | The K-split rule; block layouts and scale codes used by the new shader and the harness; the release build our script follows |
 | <a id="r16"></a>16 | [Issue 34242: wider MMVQ block for few-row mat-vec on RDNA3.5](https://github.com/ggml-org/llama.cpp/issues/34242) | ggml-org/llama.cpp | 2026-12-09 | None stated | What the initial research cited for silent corruption |
 
 ### Other engines
@@ -59,8 +62,8 @@ All sources were opened on 2026-12-24 or 2026-12-25 unless listed under [sources
 | <a id="r25"></a>25 | [Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom](https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom/blob/f9c2605dc4ebf74df66d73342575b9e2718769b8/README.md); runtime [ROCm/hrx-system](https://github.com/ROCm/hrx-system/tree/ca2bea57ff07ab64cc8ec3b6ce21e08dd39e349b) | loom-fun; AMD | 2026-12-22 | Package MIT, runtime Apache-2.0 with LLVM exceptions | Published speeds and method, features |
 | <a id="r26"></a>26 | [hipEngine](https://github.com/shisa-ai/hipEngine/tree/9306d234493de30e291e44f3f785370e46df2194) | Shisa AI | 2026-12-24 | AGPL-3.0 | Published speeds only. **Do not copy** |
 | <a id="r27"></a>27 | [muse-inference: ROCm guide](https://github.com/meta-models/muse-inference/blob/2593f4f4ffe11e0786decd688aa620b3f4abf5c8/docs/rocm.md) | Meta | 2026-12-22 | Apache-2.0 | Published speeds when drafting 7 and 15 |
-| <a id="r28"></a>28 | [strix-llama.cpp](https://github.com/halo-box/strix-llama.cpp/tree/0d74e79f9a7c06806e15ae029ca9e3b841b21031) | halo-box | 2026-12-16 | MIT | Row splitting on Vulkan, adaptive drafts, the HIP batching bug |
-| <a id="r29"></a>29 | [llama.cpp fork, branch strix-halo-vulkan](https://github.com/Nathanw1014/llama.cpp/tree/629d2f7b45285e3f7556648c50c167159c532476) | Nathanw1014 | 2026-10-25 | MIT | Vulkan tuning for this chip |
+| <a id="r28"></a>28 | [strix-llama.cpp](https://github.com/halo-box/strix-llama.cpp/tree/0d74e79f9a7c06806e15ae029ca9e3b841b21031) | halo-box | 2026-12-16 | MIT | Row splitting on Vulkan, adaptive drafts, the HIP batching bug. **Code used:** the constant `mul_mat_vec_pipeline_cols`, three array sizes and an assert bound, in patch 0001 |
+| <a id="r29"></a>29 | [llama.cpp fork, branch strix-halo-vulkan](https://github.com/Nathanw1014/llama.cpp/tree/629d2f7b45285e3f7556648c50c167159c532476) | Nathanw1014 | 2026-10-25 | MIT | Vulkan tuning for this chip; splits columns into groups of 8, as patch 0002 does. No code used |
 | <a id="r30"></a>30 | [I ran Meta's Muse Glimmer 1.5 on an NVIDIA DGX Spark and compared it with 1.0](https://dev.classmethod.jp/en/articles/dgx-spark-muse-glimmer-1-5-first-touch/) | Classmethod | 2026-12-19 | None stated | Independent test of tokens per step with 15 drafts |
 
 ### Hardware

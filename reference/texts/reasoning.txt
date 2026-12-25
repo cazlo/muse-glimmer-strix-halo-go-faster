@@ -1,0 +1,40 @@
+Problem: A memory-bound matrix-matrix product computes Y = W * X where W has M output rows and K inner elements stored in quantized 256-element superblocks, and X has N activation columns stored in 32-bit floating point. Each superblock of W occupies 144 bytes: two 16-bit floating-point values for the superblock scale and minimum offset, twelve bytes packing eight 6-bit sub-block scales and eight 6-bit sub-block minimums, and 128 bytes packing 256 four-bit unsigned codes.
+
+Let us analyze the arithmetic intensity and memory traffic as N varies from 1 to 17.
+
+Step 1: Compute the weight footprint and activation footprint.
+For a single projection of shape M = 19968, K = 6656:
+- Number of superblocks per row is K / 256 = 6656 / 256 = 26.
+- Bytes per row of W is 26 * 144 = 3744 bytes.
+- Total weight size is 19968 * 3744 = 74,760,192 bytes, or approximately 74.76 MB.
+- For N activation columns, the FP32 input X has size N * 6656 * 4 = 26624 * N bytes.
+  Even at N = 17, X is only 452,608 bytes (0.45 MB), which fits comfortably inside a 2 MiB L2 cache and is less than 0.61% of the weight bytes.
+- When X is quantized into Q8_1 blocks of 32 elements (36 bytes per 32 elements: 32 int8 codes plus two FP16 values a_j and t_j), each column occupies (6656 / 32) * 36 = 7488 bytes. At N = 17, the quantized activations occupy 127,296 bytes (124 KiB), fitting entirely inside L1/L2 cache.
+
+Step 2: Compare theoretical compute time with memory transfer time.
+Assume sustained memory bandwidth of 220 GB/s and INT8 dot-product throughput of 50 TOP/s.
+- Reading W once at 220 GB/s takes 74.76e6 / 220e9 = 0.340 ms (340 microseconds).
+- The number of multiply-accumulate operations for N columns is M * K * N = 19968 * 6656 * N = 1.329e8 * N MACs, or 2.658e8 * N integer operations.
+- At 50e12 ops/s, even at N = 16, raw compute is (2.658e8 * 16) / 50e12 = 85 microseconds, which is four times smaller than the 340 microsecond memory read time.
+- Therefore, an ideal kernel remains memory-bandwidth-bound across the entire range N = 1 through N = 16, meaning step latency should increase only slightly from N = 1 to N = 16 as long as every weight byte is fetched from main memory only once per forward pass.
+
+Step 3: Identify why a naive tiled matrix shader stalls between N = 8 and N = 9.
+Suppose a backend switches from a matrix-vector kernel at N <= 8 to a cooperative-matrix kernel at N >= 9 whose smallest N-tile is BN = 32.
+1. Occupancy and tile utilization: At N = 9, the 32-column tile performs work for 32 output columns while discarding 23 of them, wasting 71.9% of the tile arithmetic and shared-memory writes.
+2. Weight reuse vs. register pressure: If each workgroup computes a 32x32 tile and unpacks Q4_K blocks through shared memory or spills registers under heavy unrolling, effective memory bandwidth drops sharply below peak.
+3. K-splitting overhead: For small M shapes such as M = 256, K = 6656 (only 8 tiles of BM = 32 across 40 compute units), the scheduler splits K into 7 chunks to occupy more compute units, introducing a second reduction pass over scratch memory.
+
+Step 4: Analyze the numerical error of factoring scales out of the inner dot product.
+Inside a 256-element superblock with eight 32-element sub-blocks j = 0..7:
+Each weight is w_{j,l} = (d * sc_j) * q_{j,l} - (dmin * m_j), where q_{j,l} is in {0..15}.
+Each quantized activation sub-block stores 32 signed 8-bit integers u_{j,l} in {-127..127} plus two independently rounded FP16 scalars:
+  a_j = fp16(d_act_j)
+  t_j = fp16(d_act_j * sum_{l=0..31} u_{j,l}).
+Notice that sum_{l=0..31} u_{j,l} is an exact integer bounded by 32 * 127 = 4064, which is representable exactly in FP32, so the product (sum_u * d_act_j) is rounded to FP16 once. If a kernel instead reconstructed t_j as a_j * sum_u, the intermediate rounding of d_act_j to FP16 would be amplified by up to 4064, introducing an unnecessary discrepancy of up to 0.5 ULP of a_j times sum_u.
+
+Now check the inner product over one sub-block:
+  dot_j = sum_{l=0..31} q_{j,l} * u_{j,l}.
+Since 0 <= q_{j,l} <= 15 and |u_{j,l}| <= 127, each product satisfies |q_{j,l} * u_{j,l}| <= 1905, and the sum over 32 elements satisfies |dot_j| <= 60960, which fits comfortably in a signed 32-bit integer with zero overflow and exact associativity regardless of lane order.
+Consequently, the only source of numerical difference between two valid integer-dot kernels that share the exact same Q8_1 quantizer is the floating-point accumulation order of the sub-block terms:
+  term_j = (d * sc_j) * a_j * dot_j - (dmin * m_j) * t_j.
+Over K = 6656 (208 sub-blocks) or K = 19968 (624 sub-blocks), reassociating 208 to 624 FP32 additions changes the result by at most a few ULPs relative to the L1 norm of the partial sums. Any discrepancy orders of magnitude larger signals a real bug: a wrong scale nibble unpack, a missed sub-block minimum, a swapped stride, or an out-of-bounds lane read.

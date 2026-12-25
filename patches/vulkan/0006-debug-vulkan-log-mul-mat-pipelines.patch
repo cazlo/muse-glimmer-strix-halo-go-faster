@@ -1,0 +1,164 @@
+debug: vulkan: log what each MUL_MAT runs (GGML_VK_LOG_MUL_MAT)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT, with
+0001-vulkan-mmv-wide.patch, 0002-vulkan-mmv-split.patch and 0003-vulkan-q4k-wide16.patch applied.
+Debug only, not part of the kernel series. With GGML_VK_LOG_MUL_MAT=1 the backend prints, for each
+distinct matrix product, the path, pipeline, tile, workgroups, subgroup size and K-split, and totals at
+exit. It only reads state and never changes a choice. Unset: no output.
+
+The path names follow vk_mul_mat_path after 0002 and 0003: the eighth is vec_split, the ninth q4k_wide.
+
+Origin: written against b13489 for this series.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 760443e78..2752f81f3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -329,6 +329,8 @@ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t
+ uint32_t ggml_vk_concat_unit_size(ggml_type type);
+ bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+ 
++void ggml_vk_log_mul_mat_dispatch(ggml_backend_vk_context * ctx, const vk_pipeline & pipeline, uint32_t wg0, uint32_t wg1, uint32_t wg2);
++
+ inline void ggml_vk_dispatch_pipeline_impl(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> descriptor_buffer_infos, const void * push_constants, size_t push_constants_size, std::array<uint32_t, 3> elements) {
+     // The pipeline of a generated epilogue takes the epilogue's buffers and push constants after the anchor's.
+     if (ctx->epilogue && pipeline == ctx->epilogue->pipeline) {
+@@ -341,6 +343,9 @@ inline void ggml_vk_dispatch_pipeline_impl(ggml_backend_vk_context* ctx, vk_cont
+     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
+     const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
+     const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);
++    if (ctx->mul_mat_log && ctx->mul_mat_log->active) {
++        ggml_vk_log_mul_mat_dispatch(ctx, pipeline, wg0, wg1, wg2);
++    }
+     VK_LOG_DEBUG("ggml_vk_dispatch_pipeline(" << pipeline->name << ", {";
+     for (auto& buffer : descriptor_buffer_infos) {
+         std::cerr << "(" << buffer.buffer << ", " << buffer.offset << ", " << buffer.range << "), ";
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 40eb87d85..09ffd2e88 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1409,8 +1409,19 @@ struct vk_epilogue_dispatch_args {
+     std::vector<size_t>                   misalign; // per epilogue buffer, the bytes from the descriptor offset to the tensor
+ };
+ 
++// GGML_VK_LOG_MUL_MAT: what each distinct matrix product runs. Only reads state, never changes a choice.
++struct vk_mul_mat_log {
++    int id {};                              // counts contexts, to tell a target from its drafter
++    bool active {};                         // inside ggml_vk_mul_mat
++    uint32_t split_k {};                    // as passed to ggml_vk_matmul, 0 for other paths
++    uint32_t stream_k_groups {};
++    std::string dispatches;                 // of the current product
++    std::map<std::string, uint64_t> counts; // by description
++};
++
+ struct ggml_backend_vk_context {
+     std::string name;
++    std::unique_ptr<vk_mul_mat_log> mul_mat_log; // null when off
+ 
+     vk_device device;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 7d2398d52..6f516e568 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -7023,6 +7023,12 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
+ 
+     ctx->device = ggml_vk_get_device(idx);
+ 
++    if (getenv("GGML_VK_LOG_MUL_MAT") != nullptr) {
++        static std::atomic<int> next_id {0};
++        ctx->mul_mat_log = std::make_unique<vk_mul_mat_log>();
++        ctx->mul_mat_log->id = next_id++;
++    }
++
+     ctx->semaphore_idx = 0;
+     ctx->event_idx = 0;
+ 
+@@ -7561,6 +7567,10 @@ void ggml_vk_matmul(
+         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
+         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
+         uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, const vk_matmul_fp8_args & fp8) {
++        if (ctx->mul_mat_log) {
++            ctx->mul_mat_log->split_k = split_k;
++            ctx->mul_mat_log->stream_k_groups = stream_k_groups;
++        }
+         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
+     auto dispatch = [&](const vk_subbuffer & b_buf, const vk_subbuffer & d_buf, const vk_subbuffer & scratch,
+                         vk_mat_mat_push_constants & pc, const std::array<uint32_t, 3> & elements) {
+@@ -9899,7 +9909,52 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
+     return VK_MUL_MAT_MAT;
+ }
+ 
++void ggml_vk_log_mul_mat_dispatch(ggml_backend_vk_context * ctx, const vk_pipeline & pipeline, uint32_t wg0, uint32_t wg1, uint32_t wg2) {
++    std::ostringstream s;
++    s << "\t| " << pipeline->name << " wg=" << wg0 << "x" << wg1 << "x" << wg2
++      << " tile=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1] << "x" << pipeline->wg_denoms[2]
++      << " sg=" << pipeline->required_subgroup_size << (pipeline->require_full_subgroups ? "full" : "") << " spec=";
++    const char * sep = "";
++    for (uint32_t c : pipeline->specialization_constants) {
++        s << sep << c;
++        sep = ",";
++    }
++    ctx->mul_mat_log->dispatches += s.str();
++}
++
++// Books the product under its description and prints the description the first time it is seen.
++static void ggml_vk_log_mul_mat(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    static const char * const paths[] = { "split_m", "fwht", "vec_p021", "vec_nc", "vec_transposed", "vec", "mat", "vec_split", "q4k_wide" };
++    static_assert(VK_MUL_MAT_SPLIT_M == 0 && VK_MUL_MAT_MAT == 6 && VK_MUL_MAT_Q4K_WIDE == 8, "keep the names in step with vk_mul_mat_path");
++    vk_mul_mat_log & log = *ctx->mul_mat_log;
++    const ggml_tensor * dst = cgraph->nodes[node_idx];
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++
++    // One entry for all layers.
++    std::string role = src0->name;
++    if (role.compare(0, 4, "blk.") == 0) {
++        const size_t end = role.find('.', 4);
++        if (end != std::string::npos) {
++            role.replace(4, end - 4, "*");
++        }
++    }
++    std::ostringstream s;
++    s << "ctx=" << log.id << "\t" << role << "\t" << ggml_type_name(src0->type) << "*" << ggml_type_name(src1->type)
++      << "\tM=" << dst->ne[0] << " N=" << dst->ne[1] << " K=" << src1->ne[0] << " batch=" << dst->ne[2] * dst->ne[3]
++      << "\tpath=" << paths[ggml_vk_mul_mat_path(ctx, dst)] << " split_k=" << log.split_k << " stream_k=" << log.stream_k_groups
++      << " fused=" << ctx->num_additional_fused_ops << log.dispatches;
++    if (log.counts[s.str()]++ == 0) {
++        std::cerr << "vk_mul_mat\t" << s.str() << std::endl;
++    }
++}
++
+ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    if (ctx->mul_mat_log) {
++        ctx->mul_mat_log->active = true;
++        ctx->mul_mat_log->split_k = ctx->mul_mat_log->stream_k_groups = 0;
++        ctx->mul_mat_log->dispatches.clear();
++    }
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+     ggml_tensor * src1 = dst->src[1];
+@@ -9982,6 +10037,11 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+     if (dst->src[2] != nullptr && !folded) {
+         ggml_vk_mul_mat_scale(ctx, subctx, dst);
+     }
++
++    if (ctx->mul_mat_log) {
++        ctx->mul_mat_log->active = false;
++        ggml_vk_log_mul_mat(ctx, cgraph, node_idx);
++    }
+ }
+ 
+ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+@@ -16513,6 +16573,11 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     if (vk_perf_logger_enabled) {
+         ctx->perf_logger->print_timings(true);
+     }
++    if (ctx->mul_mat_log) {
++        for (const auto & [desc, count] : ctx->mul_mat_log->counts) {
++            std::cerr << "vk_mul_mat_total\tcount=" << count << "\t" << desc << std::endl;
++        }
++    }
+ }
+ 
+ int ggml_vk_get_device_count() {

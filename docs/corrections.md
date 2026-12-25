@@ -23,3 +23,9 @@ This project started from a research draft written with an AI model. Checking it
 | The chat template puts the date at token 0 and must be patched to keep prompt caches valid after midnight | **Right in part** | The date does change the prompt every day [[53]](references.md#r53). No patch is needed: the template accepts `current_date` as a variable [[2]](references.md#r2). |
 
 Some claims could not be checked because the source did not open or was never found; they are listed under [sources that could not be opened](references.md#sources-that-could-not-be-opened) and are not used.
+
+## Corrections to our own documents
+
+| Claim | Corrected on | What is right |
+| --- | --- | --- |
+| A changed greedy token is acceptable if stock's margin is at most twice the permitted logit error (first version of the correctness list) | 2026-12-25 | That rule accepts every change, because stock's own worst logit error is already 12 on a scale from -20 to +20. The [new rule](design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness) limits the number of changed tokens and their margins by what stock itself does. |

@@ -1,0 +1,6 @@
+4c43a82da0d88c7fe2d768ed388b91d8a5fb9e79487f99ddafae0124ca63d4f5  0001-vulkan-mmv-wide.patch
+50c5e9f9827e50ef6edc105f642394af733ae0d0139c6bed346bad1076d6b426  0002-vulkan-mmv-split.patch
+db6c59d84c186a9c8a94a7fe7ffc2e7d0710b25372bab3489f376ea45fa037dd  0003-vulkan-q4k-wide16.patch
+3118c2f112945629b57858e1921612b116034ba31125a5692e850c4275e0d728  0004-tests-time-cycled-mul-mat.patch
+3b3008749c20830d45125d6cfb72ad0c7da017cecef24959e2124eb2195187ff  0005-tests-uniform-q4k-blocks.patch
+b9cdadf9b88904976de0b400ab5660523f870bc88f5a4d8228fdf30de1c9540e  0006-debug-vulkan-log-mul-mat-pipelines.patch

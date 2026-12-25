@@ -1,0 +1,109 @@
+{
+ "old": {
+  "file": "prompts.py",
+  "sha256": "c72d6f616c492226184479465fb23ad9bb7c347dcb2e333ca9d70af4f962dbd0",
+  "prompts": {
+   "code-py": {
+    "effort": "low",
+    "text": "Write a Python class LRUCache with a time limit per entry, get, put, delete and len, using only the standard library, with type hints, docstrings and unittest tests. Reply with one code block."
+   },
+   "code-js": {
+    "effort": "low",
+    "text": "Write a dependency-free JavaScript function that parses CSV text with quoted fields, escaped quotes and embedded newlines into an array of objects, plus ten assertions. Reply with one code block."
+   },
+   "code-edit": {
+    "effort": "low",
+    "text": "Rewrite this Python function to be iterative, add input checks and return the path as well as the cost, and reply with the full function only:\n\ndef cost(g, a, b, seen=()):\n    if a == b:\n        return 0\n    best = float('inf')\n    for n, w in g[a].items():\n        if n not in seen:\n            best = min(best, w + cost(g, n, b, seen + (a,)))\n    return best"
+   },
+   "agent-json": {
+    "effort": "low",
+    "text": "Return only JSON: an array of 25 fictional servers with the keys name, cpu_cores, memory_gib, disks (array of size_gb and type) and tags."
+   },
+   "prose-explain": {
+    "effort": "low",
+    "text": "Explain how tides work to a curious twelve-year-old in about 350 words of plain prose."
+   },
+   "prose-story": {
+    "effort": "low",
+    "text": "Write a short story of about 400 words about a clockmaker who finds a letter inside an old clock."
+   },
+   "reason-math": {
+    "effort": "high",
+    "text": "How many positive integers below 1000 are divisible by neither 6 nor 10 but by 4? Show the reasoning and check it a second way."
+   },
+   "reason-debug": {
+    "effort": "high",
+    "text": "A web service answers in 40 ms alone and in 900 ms at 20 requests per second, while CPU is at 15 percent and the database shows 5 active connections. List the likely causes in order, and for each the one measurement that confirms or rules it out."
+   },
+   "prose-letter": {
+    "effort": "low",
+    "text": "Write a polite letter of about 250 words asking a landlord to repair a broken heating system."
+   }
+  },
+  "note": "Used while choosing draft lengths, so gains on these prompts may be flattered"
+ },
+ "new": {
+  "file": "prompts_new.py",
+  "sha256": "434a5f90fcfc30d29f8842da9314c16a3c10c35f0fff7ccfd821c19053ff3f09",
+  "prompts": {
+   "new-code-go": {
+    "effort": "low",
+    "text": "Write a Go package named ratelimit with a token bucket limiter: a constructor that takes rate and burst, the methods Allow and Wait with context support, and safety for concurrent use. Use only the standard library and add doc comments. Reply with one code block."
+   },
+   "new-code-rust-fix": {
+    "effort": "low",
+    "text": "This Rust function should return the index of the first element that is not smaller than the target, but it panics on some inputs and is wrong on others. Find the bugs, then give the corrected function and five unit tests in one code block.\n\npub fn lower_bound(v: &[i64], target: i64) -> usize {\n    let mut lo = 0;\n    let mut hi = v.len() - 1;\n    while lo < hi {\n        let mid = (lo + hi) / 2;\n        if v[mid] <= target {\n            lo = mid + 1;\n        } else {\n            hi = mid - 1;\n        }\n    }\n    lo\n}"
+   },
+   "new-code-sql": {
+    "effort": "low",
+    "text": "Design a PostgreSQL schema for a small library with books, copies, members and loans, including keys, checks and useful indexes. Then write four queries: copies on loan now, overdue loans with member names, the ten most borrowed books of the last year, and members without a loan in six months. Reply with one SQL code block with short comments."
+   },
+   "new-code-ts-edit": {
+    "effort": "low",
+    "text": "Rewrite this TypeScript function with async and await, add a timeout per attempt and up to three retries with growing delays, and keep the types strict. Reply with the full code only.\n\nfunction loadUser(id: string, done: (err: Error | null, user?: any) => void) {\n  fetch(\"/api/users/\" + id).then(function (res) {\n    if (res.status != 200) {\n      done(new Error(\"status \" + res.status));\n    } else {\n      res.json().then(function (data) { done(null, data); });\n    }\n  }).catch(function (e) { done(e); });\n}"
+   },
+   "new-code-py-tests": {
+    "effort": "low",
+    "text": "Write pytest tests for this Python function. Cover normal use, limits, invalid input and at least one parametrized test. Reply with one code block that contains only the tests.\n\ndef parse_duration(text):\n    \"\"\"Turn strings such as '1h30m', '45s' or '2d' into seconds. Raises ValueError on anything else.\"\"\"\n    units = {\"d\": 86400, \"h\": 3600, \"m\": 60, \"s\": 1}\n    total, number = 0, \"\"\n    if not text:\n        raise ValueError(\"empty\")\n    for ch in text:\n        if ch.isdigit():\n            number += ch\n        elif ch in units and number:\n            total += int(number) * units[ch]\n            number = \"\"\n        else:\n            raise ValueError(text)\n    if number:\n        raise ValueError(text)\n    return total"
+   },
+   "new-code-c-fix": {
+    "effort": "low",
+    "text": "This C code crashes sometimes. Explain each bug in one sentence, then give the corrected code with a short main function that exercises it.\n\nstruct node { int value; struct node *next; };\n\nvoid list_free(struct node *head) {\n    for (struct node *n = head; n; n = n->next)\n        free(n);\n}\n\nvoid list_remove(struct node *head, int value) {\n    struct node *prev = NULL;\n    for (struct node *n = head; n; prev = n, n = n->next) {\n        if (n->value == value) {\n            prev->next = n->next;\n            free(n);\n        }\n    }\n}"
+   },
+   "new-json-tools": {
+    "effort": "low",
+    "text": "Return only JSON: an array of 15 tool calls that an assistant makes to plan a three-day conference for 80 people. Each has the keys id, tool (one of search_venue, book_room, send_email, create_event, set_reminder), arguments (an object with fields that suit the tool) and depends_on (an array of ids)."
+   },
+   "new-reason-logic": {
+    "effort": "high",
+    "text": "Five colleagues, Ana, Ben, Cem, Dora and Eli, each present on a different weekday from Monday to Friday. Ana presents before Ben but not on Monday. Cem presents the day after Dora. Eli does not present on Friday. Ben presents on Thursday or Friday. Find every schedule that fits and show that there are no others."
+   },
+   "new-reason-capacity": {
+    "effort": "high",
+    "text": "A photo service stores 3 million uploads per day at 4 MB each, keeps three copies, and deletes 20 percent of the photos after 30 days. Reads are 50 times as many as uploads, and 85 percent of them are served from a cache. Estimate the storage needed after one year and the average network traffic for uploads and for uncached reads. State your assumptions and check the result with a second calculation."
+   },
+   "new-prose-email": {
+    "effort": "low",
+    "text": "Write an email of about 250 words to a team explaining that a product launch moves by three weeks, why, what happens until then, and what each person should do this week. Plain prose, no lists."
+   },
+   "new-prose-bread": {
+    "effort": "low",
+    "text": "Explain in about 350 words of plain prose why bread rises and what goes wrong when it does not, for someone who has never baked."
+   },
+   "new-prose-harbour": {
+    "effort": "low",
+    "text": "Describe a small fishing harbour on a winter morning in about 350 words, from the point of view of someone who returns after twenty years."
+   }
+  },
+  "fixed_at": "2026-12-25 10:50 UTC, before the first run"
+ },
+ "steps": {
+  "file": "parity.py",
+  "prompts": {
+   "json-8-servers": {
+    "effort": "low",
+    "text": "Return only JSON: an array of 8 fictional servers with the keys name, cpu_cores, memory_gib, disks (array of size_gb and type) and tags."
+   }
+  }
+ }
+}
