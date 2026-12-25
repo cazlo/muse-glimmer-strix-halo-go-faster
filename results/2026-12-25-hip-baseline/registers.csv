@@ -1,0 +1,6 @@
+kernel,used_for,vgprs,sgpr_spills,vgpr_spills,scratch_bytes_per_lane,occupancy_waves_per_simd
+"mul_mat_q_few_wmma, Q4_K",3 to 8 columns,114,0,0,0,12
+"mul_mat_q_few_wmma, Q4_K",9 to 16 columns,109,0,0,0,12
+quantize_mmq_few_q8_1,3 to 16 columns,16,0,0,0,16
+"mul_mat_vec_q, Q4_K",1 column,25,0,0,0,16
+"mul_mat_vec_q, Q4_K",2 columns,34,0,0,0,16

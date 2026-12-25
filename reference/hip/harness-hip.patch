@@ -1,0 +1,239 @@
+--- a/provenance.h
++++ b/provenance.h
+@@ -18,6 +18,16 @@
+ 
+ extern char ** environ;
+ 
++#ifdef CHECK_HIP
++#define CHECK_REG "ROCm"
++#define CHECK_LIB "libggml-hip.so"
++#define CHECK_LIB_KEY "libggml_hip_sha256"
++#else
++#define CHECK_REG "Vulkan"
++#define CHECK_LIB "libggml-vulkan.so"
++#define CHECK_LIB_KEY "libggml_vulkan_sha256"
++#endif
++
+ namespace prov {
+ 
+ class Sha256 {
+@@ -180,7 +190,11 @@
+     if (!environ) return out;
+     for (char ** ep = environ; *ep != nullptr; ++ep) {
+         std::string entry(*ep);
+-        if (entry.compare(0, 8, "GGML_VK_") == 0) {
++        bool want = false;
++        for (const char * p : {"GGML_VK_", "GGML_CUDA_", "GGML_HIP_", "HIP_", "HSA_", "AMD_", "ROC_", "GPU_", "DEBUG_"}) {
++            want = want || entry.compare(0, std::strlen(p), p) == 0;
++        }
++        if (want) {
+             size_t eq = entry.find('=');
+             if (eq != std::string::npos) {
+                 out.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+--- a/vk_logits_check.cpp
++++ b/vk_logits_check.cpp
+@@ -787,7 +787,7 @@
+         if (ubs.empty()) { std::fprintf(stderr, "ERROR: empty --ubs\n"); return 2; }
+     }
+ 
+-    std::string vk_so_sha    = backend_dir.empty() ? "" : prov::sha256_file(backend_dir + "/libggml-vulkan.so");
++    std::string vk_so_sha    = backend_dir.empty() ? "" : prov::sha256_file(backend_dir + "/" CHECK_LIB);
+     std::string llama_so_sha = backend_dir.empty() ? "" : prov::sha256_file(backend_dir + "/libllama.so");
+     std::string model_fp     = prov::gguf_fingerprint_sha256(model_path);
+     std::string vk_env_str   = prov::vk_env_json(prov::collect_vk_env());
+@@ -797,9 +797,9 @@
+     llama_backend_init();
+ 
+     // Explicitly require and pin the Vulkan device so CPU fallback is impossible
+-    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
++    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name(CHECK_REG);
+     if (!vk_reg || ggml_backend_reg_dev_count(vk_reg) == 0) {
+-        std::fprintf(stderr, "ERROR: Vulkan device not found; refusing CPU fallback\n");
++        std::fprintf(stderr, "ERROR: " CHECK_REG " device not found; refusing CPU fallback\n");
+         llama_backend_free();
+         return 1;
+     }
+@@ -812,7 +812,7 @@
+     mp.n_gpu_layers = 999;
+     llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
+     if (!model) {
+-        std::fprintf(stderr, "ERROR: failed to load model %s on Vulkan\n", model_path.c_str());
++        std::fprintf(stderr, "ERROR: failed to load model %s on " CHECK_REG "\n", model_path.c_str());
+         llama_backend_free();
+         return 1;
+     }
+@@ -822,7 +822,7 @@
+     auto make_meta_json = [&](const std::vector<std::pair<std::string, std::string>> & text_hashes) {
+         std::ostringstream ms;
+         ms << "{\"device\": \"" << prov::json_escape(dev_name)
+-           << "\", \"libggml_vulkan_sha256\": \"" << vk_so_sha
++           << "\", \"" CHECK_LIB_KEY "\": \"" << vk_so_sha
+            << "\", \"libllama_sha256\": \"" << llama_so_sha
+            << "\", \"model_gguf_fingerprint\": \"" << model_fp
+            << "\", \"model_gguf_sha256\": \"" << model_sha256
+--- a/vk_mulmat_check.cpp
++++ b/vk_mulmat_check.cpp
+@@ -162,6 +162,43 @@
+     }
+ }
+ 
++// ggml-hip rounds activations in two ways (llama.cpp b4db4ebf88c515e9d525c4065748741e0912e829, ggml/src/ggml-cuda/quantize.cu, MIT):
++//   0: quantize_q8_1 (:158-206), for matrix-vector products: d = amax/127, u = roundf(x/d)
++//   1: quantize_mmq_q8_1 (:630-660) and quantize_mmq_few_store (:766-798): 1/d = 127/amax, u = roundf(x*(1/d)), d = 1/(1/d)
++void quantize_row_hip_q8_1_scalar(const float * x, int64_t K, int variant, std::vector<Q8Subblock> & out) {
++    out.resize((size_t)(K / 32));
++    for (int64_t sb = 0; sb < K / 32; ++sb) {
++        const float * xp = x + sb * 32;
++        Q8Subblock & o = out[(size_t)sb];
++        float amax = 0.0f;
++        for (int l = 0; l < 32; ++l) amax = std::max(amax, std::fabs(xp[l]));
++        const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
++        const float d = variant == 0 ? amax / 127.0f : (amax == 0.0f ? 0.0f : 1.0f / d_inv);
++        int32_t sum = 0;
++        for (int l = 0; l < 32; ++l) {
++            o.u[l] = amax == 0.0f ? (int8_t)0 : (int8_t)std::round(variant == 0 ? xp[l] / d : xp[l] * d_inv);
++            sum += o.u[l];
++        }
++        o.a = ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
++        // the matrix-vector kernel does not read the stored sum, it multiplies the rounded d again (vecdotq.cuh:528-532)
++        o.t = variant == 0 ? o.a * (float)sum : ggml_fp16_to_fp32(ggml_fp32_to_fp16(d * (float)sum));
++    }
++}
++
++#ifdef CHECK_HIP
++static constexpr int N_QUANT = 2;
++#else
++static constexpr int N_QUANT = 1;
++#endif
++
++// Where the Q4_K reference for a product of N columns starts. mm.cu:440-521: matrix-vector kernel at 1 and 2 columns,
++// and up to 8 where the few-column kernel is refused (K < 2048 or activations not aligned to 16 bytes).
++static size_t quant_ref_offset(size_t ref_size, int64_t M, int64_t K, int64_t N, int64_t N_max, bool aligned) {
++    if (ref_size != (size_t)(2 * M * N_max)) return 0;
++    const bool vec = N <= 2 || (N <= 8 && (K < 2048 || !aligned));
++    return vec ? 0 : (size_t)(M * N_max);
++}
++
+ void compute_q4k_references(
+     const block_q4_K_local * W,
+     const float * B,
+@@ -171,11 +208,16 @@
+ {
+     const int64_t nb_k = K / QK_K;
+     ref_f64.assign((size_t)(M * N_max), 0.0);
+-    ref_q8_f64.assign((size_t)(M * N_max), 0.0);
++    ref_q8_f64.assign((size_t)(N_QUANT * M * N_max), 0.0);
+ 
+-    std::vector<std::vector<Q8Subblock>> B_q8((size_t)N_max);
+-    for (int64_t n = 0; n < N_max; ++n) {
++    const int64_t N_q8 = N_QUANT * N_max;
++    std::vector<std::vector<Q8Subblock>> B_q8((size_t)N_q8);
++    for (int64_t n = 0; n < N_q8; ++n) {
++#ifdef CHECK_HIP
++        quantize_row_hip_q8_1_scalar(B + (n % N_max) * K, K, (int)(n / N_max), B_q8[(size_t)n]);
++#else
+         quantize_row_vk_q8_1_scalar(B + n * K, K, B_q8[(size_t)n]);
++#endif
+     }
+ 
+     unsigned n_threads = std::thread::hardware_concurrency();
+@@ -187,7 +229,7 @@
+         int64_t m0 = (M * tid) / n_threads;
+         int64_t m1 = (M * (tid + 1)) / n_threads;
+         std::vector<double> acc_f64((size_t)N_max);
+-        std::vector<double> acc_q8((size_t)N_max);
++        std::vector<double> acc_q8((size_t)N_q8);
+ 
+         for (int64_t m = m0; m < m1; ++m) {
+             std::fill(acc_f64.begin(), acc_f64.end(), 0.0);
+@@ -233,6 +275,8 @@
+                         s_f64 += wv[l] * (double)bx[l];
+                     }
+                     acc_f64[(size_t)n] += s_f64;
++                }
++                for (int64_t n = 0; n < N_q8; ++n) {
+ 
+                     const Q8Subblock * sb_ptr = B_q8[(size_t)n].data() + sb_base;
+                     double s_q8 = 0.0;
+@@ -251,7 +295,9 @@
+             }
+ 
+             for (int64_t n = 0; n < N_max; ++n) {
+-                ref_f64[(size_t)(n * M + m)]    = acc_f64[(size_t)n];
++                ref_f64[(size_t)(n * M + m)] = acc_f64[(size_t)n];
++            }
++            for (int64_t n = 0; n < N_q8; ++n) {
+                 ref_q8_f64[(size_t)(n * M + m)] = acc_q8[(size_t)n];
+             }
+         }
+@@ -854,12 +900,13 @@
+ 
+         double sum_sq_q8 = 0.0, sum_sq_f64 = 0.0, sum_sq_ref = 0.0;
+         const size_t total = (size_t)(M * N);
++        const size_t q8_off = quant_ref_offset(ref_q8_f64.size(), M, K, N, N_max, b_off % 16 == 0);
+         for (size_t idx = 0; idx < total; ++idx) {
+             float gv = gpu_out[idx];
+             if (std::isnan(gv)) { rr.nan_count++; continue; }
+             if (std::isinf(gv)) { rr.inf_count++; continue; }
+             double r_f64 = ref_f64[idx];
+-            double r_q8  = ref_q8_f64[idx];
++            double r_q8  = ref_q8_f64[q8_off + idx];
+             double e_f64 = std::fabs((double)gv - r_f64);
+             double e_q8  = std::fabs((double)gv - r_q8);
+             if (e_f64 > rr.max_abs_err_f64) rr.max_abs_err_f64 = e_f64;
+@@ -1034,7 +1081,7 @@
+                 if (std::isnan(gv)) { rr.nan_count++; continue; }
+                 if (std::isinf(gv)) { rr.inf_count++; continue; }
+                 double ef = std::fabs((double)gv - (*rf[k])[i]);
+-                double eq = std::fabs((double)gv - (*rq[k])[i]);
++                double eq = std::fabs((double)gv - (*rq[k])[quant_ref_offset(rq[k]->size(), (int64_t)(rq[k]->size() / (size_t)(N_QUANT * N_max)), K, N, N_max, true) + i]);
+                 if (ef > rr.max_abs_err_f64) rr.max_abs_err_f64 = ef;
+                 if (eq > rr.max_abs_err_q8)  rr.max_abs_err_q8  = eq;
+                 sum_sq_f64 += ef * ef;
+@@ -1184,7 +1231,7 @@
+                 if (std::isnan(gv)) { rr.nan_count++; continue; }
+                 if (std::isinf(gv)) { rr.inf_count++; continue; }
+                 double ef = std::fabs((double)gv - (*rf[k])[i]);
+-                double eq = std::fabs((double)gv - (*rq[k])[i]);
++                double eq = std::fabs((double)gv - (*rq[k])[quant_ref_offset(rq[k]->size(), (int64_t)(rq[k]->size() / (size_t)(N_QUANT * N_max)), K, N, N_max, true) + i]);
+                 if (ef > rr.max_abs_err_f64) rr.max_abs_err_f64 = ef;
+                 if (eq > rr.max_abs_err_q8)  rr.max_abs_err_q8  = eq;
+                 sum_sq_f64 += ef * ef;
+@@ -1266,7 +1313,7 @@
+     os << "  \"run_id\": \"" << prov::json_escape(run_id) << "\",\n";
+     os << "  \"device\": \"" << prov::json_escape(device_name) << "\",\n";
+     os << "  \"provenance\": {\n";
+-    os << "    \"libggml_vulkan_sha256\": \"" << vk_so_sha << "\",\n";
++    os << "    \"" CHECK_LIB_KEY "\": \"" << vk_so_sha << "\",\n";
+     os << "    \"libllama_sha256\": \"" << llama_so_sha << "\",\n";
+     os << "    \"model_gguf_fingerprint\": \"" << model_fp << "\",\n";
+     os << "    \"model_gguf_sha256\": \"" << model_sha << "\",\n";
+@@ -1373,7 +1420,7 @@
+     }
+     if (fault_mode == "drop_tj") fault_mode = "drop_row_dmin";
+ 
+-    std::string vk_so_sha    = backend_dir.empty() ? "" : prov::sha256_file(backend_dir + "/libggml-vulkan.so");
++    std::string vk_so_sha    = backend_dir.empty() ? "" : prov::sha256_file(backend_dir + "/" CHECK_LIB);
+     std::string llama_so_sha = backend_dir.empty() ? "" : prov::sha256_file(backend_dir + "/libllama.so");
+     std::string model_fp     = model_gguf.empty() ? "" : prov::gguf_fingerprint_sha256(model_gguf);
+     std::string draft_fp     = drafter_gguf.empty() ? "" : prov::gguf_fingerprint_sha256(drafter_gguf);
+@@ -1382,16 +1429,16 @@
+     if (!backend_dir.empty()) ggml_backend_load_all_from_path(backend_dir.c_str());
+     else ggml_backend_load_all();
+ 
+-    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
++    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name(CHECK_REG);
+     if (!vk_reg || ggml_backend_reg_dev_count(vk_reg) == 0) {
+-        std::fprintf(stderr, "ERROR: Vulkan backend/device not found\n");
++        std::fprintf(stderr, "ERROR: " CHECK_REG " backend/device not found\n");
+         return 1;
+     }
+     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(vk_reg, 0);
+     std::string dev_name = ggml_backend_dev_description(dev);
+     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+     if (!backend) {
+-        std::fprintf(stderr, "ERROR: failed to init Vulkan backend\n");
++        std::fprintf(stderr, "ERROR: failed to init " CHECK_REG " backend\n");
+         return 1;
+     }
+ 

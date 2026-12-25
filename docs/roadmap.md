@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: 2026-12-25. M0, the first set of documents, is done. V1 has a [prototype](../results/2026-12-25-vulkan-prototype/README.md) but no release. M1 is still open: stock Vulkan lacks its repeats and longer contexts, and stock HIP has not been measured. The [second item of M1](#m1-measurement), which shader runs above 8 rows, is [answered](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
+Status: 2026-12-25. M0, the first set of documents, is done. V1 has a [prototype](../results/2026-12-25-vulkan-prototype/README.md) but no release. M1 is still open: stock Vulkan lacks its repeats and longer contexts, and [stock HIP](../results/2026-12-25-hip-baseline/README.md) was measured once, up to 30K. The [second item of M1](#m1-measurement), which shader runs above 8 rows, is [answered](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
 
 Two tracks are planned, and both are meant to ship:
 
@@ -41,7 +41,7 @@ In hand, from single runs: on b13489 Vulkan, steps get 2.7 times slower from 8 t
 
 1. **Stock Vulkan**, a current build, with draft lengths 0 to 9, 11 and 15, and the repeats that the single runs lack. b13507 and b13508 differ only by the change described in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows) [[13]](references.md#r13) and show its effect.
 2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. That needs a debug build or the driver's pipeline statistics. Such runs are not used for speed. **Done** for Vulkan on 2026-12-25: [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
-3. **Stock HIP**, same tag, same draft lengths. Log every BLAS call.
+3. **Stock HIP**, same tag, same draft lengths. Log every BLAS call. **First pass done** on 2026-12-25: [results](../results/2026-12-25-hip-baseline/README.md). The drafter calls rocBLAS once per draft. Five repeats from two sessions and 108K are open.
 4. **Other engines (reported numbers and source study):** running Gufo, Loom, libosmos and other engines is outside the scope of this project's measurements. Use their published numbers, marked as reported with their hardware, and read their MIT source (including Gufo, libosmos and the two llama.cpp forks for this chip [[28]](references.md#r28) [[29]](references.md#r29)) as examples of designs that probably work.
 5. **Optional:** a Strix Halo.
 
@@ -105,7 +105,7 @@ General improvements, so upstream is the preferred home. Each needs its own base
 
 It starts from stock HIP, which already has a matrix kernel for 3 to 16 rows [[11]](references.md#r11), the [design notes](design/muse-glimmer-1.5-gfx1151.md#design-notes-for-a-new-or-ported-kernel), and the [HIP 16-row FFN kernel note](design/hip-16-row-ffn-kernel.md).
 
-**Pass:** a gain of 10% over the control, without a regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). Whether current stock is affected is not known.
+**Pass:** a gain of 10% over the control, without a regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). With b13489 and ROCm 10.2.0 it did [not occur in our checks](../results/2026-12-25-hip-baseline/README.md#launch-blocking-and-hip-graphs), which did not include several server slots.
 
 **Pause** as in V1.
 

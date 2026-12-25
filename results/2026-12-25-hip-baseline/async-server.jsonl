@@ -1,0 +1,4 @@
+{"setting": "hip", "n_max": 15, "repeat": 1, "date": "2026-12-25", "ms_per_step": 116.845, "steps": 62, "tokens": 558, "tok_s": 76.887, "prompt_tok_s": 305.3, "drafted": 915, "accepted": 496, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "hip-block", "n_max": 15, "repeat": 1, "date": "2026-12-25", "ms_per_step": 116.474, "steps": 62, "tokens": 558, "tok_s": 77.132, "prompt_tok_s": 286.4, "drafted": 915, "accepted": 496, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "hip-nograph", "n_max": 15, "repeat": 1, "date": "2026-12-25", "ms_per_step": 115.604, "steps": 62, "tokens": 558, "tok_s": 77.713, "prompt_tok_s": 305.3, "drafted": 915, "accepted": 496, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "hip-block-nograph", "n_max": 15, "repeat": 1, "date": "2026-12-25", "ms_per_step": 133.247, "steps": 62, "tokens": 558, "tok_s": 67.423, "prompt_tok_s": 283.9, "drafted": 915, "accepted": 496, "finish": "stop", "reply": "88170b48379a"}

@@ -1,0 +1,18 @@
+tests: add 32 columns to the cycled MUL_MAT timing
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT, with
+patches/vulkan/0004-tests-time-cycled-mul-mat.patch applied. Test only.
+
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index e005d71d4..5bbf9626c 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -2085,7 +2085,7 @@ static void add_perf_cases_glimmer(std::vector<std::unique_ptr<test_case>> & tes
+         const size_t bytes = ggml_row_size(s.type, s.k) * s.m;
+         const int cycle = (int) std::min<size_t>(std::max<size_t>(1, (total + bytes - 1) / bytes), 600);
+         for (int mats : { cycle, 1 }) {
+-            for (int n = 1; n <= 17; n++) {
++            for (int n : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32 }) {
+                 test_cases.emplace_back(new test_mul_mat_cycle(s.type, s.m, n, s.k, mats));
+             }
+             if (cycle == 1) {
