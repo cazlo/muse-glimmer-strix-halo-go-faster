@@ -5,17 +5,17 @@ Status: 2026-12-24. This set of documents is M0.
 Two tracks are planned, and both are meant to ship:
 
 - **Vulkan, first.** It needs no ROCm install. Upstream has already removed part of the known problem.
-- **HIP, second.** It is planned whatever the Vulkan track achieves, and gives the most control over the chip. Work on it starts once Gufo and Loom have been measured, alongside the Vulkan work. It does not wait for V1 to close or pause.
+- **HIP, second.** It is planned whatever the Vulkan track achieves, and gives the most control over the chip. Work on it may start now with a source study, alongside the Vulkan work. It does not wait for V1 to close or pause.
 
 Open for each track is how it gets its speed: a contribution upstream, a port with attribution, or our own code. [M1](#m1-measurement) supplies the evidence.
 
 | Milestone | Track | Starts after |
 | --- | --- | --- |
 | [M1: measurement](#m1-measurement) | both | |
-| [V1: first Vulkan release](#v1-first-vulkan-release) | Vulkan | M1 steps 1 and 2 for prototypes; all of M1 for a port, a new kernel or a release |
+| [V1: first Vulkan release](#v1-first-vulkan-release) | Vulkan | M1 steps 1 and 2 for prototypes; the stock Vulkan baseline (M1 steps 1 and 2) and the reported numbers and source study (M1 step 4) for a port, a new kernel or a release |
 | [V2: the rest of Vulkan](#v2-the-rest-of-vulkan) | Vulkan | V1 |
-| [H1: one fast HIP width](#h1-one-fast-hip-width) | HIP | the comparison with Gufo and Loom (M1 step 4) |
-| [H2: first HIP release](#h2-first-hip-release) | HIP | the same, and the [decision on supervision](architecture.md#supervision). It ships after H1 has passed |
+| [H1: one fast HIP width](#h1-one-fast-hip-width) | HIP | now for a source study; stock HIP baseline (M1 step 3) for a port, a new kernel or speed gates |
+| [H2: first HIP release](#h2-first-hip-release) | HIP | M1 step 3 and the [decision on supervision](architecture.md#supervision). It ships after H1 has passed |
 | [L1: container and Lemonade backend](#l1-container-and-lemonade-backend) | both | a release with users |
 
 All thresholds are choices of this project, not measurements.
@@ -35,34 +35,34 @@ These rules apply to every speed gate below.
 
 ## M1: Measurement
 
-**Question:** with the same prompts on this chip, what is the fastest way to run the model today, and what limits it?
+**Question:** with the same prompts on this chip, what is the fastest way to run the model in stock llama.cpp today, and what limits it?
 
 In hand, from single runs: on b13489 Vulkan, steps get 2.7 times slower from 8 to 9 rows, and on b13508 still 2 times. The best draft length depends on the text [[1]](references.md#r1).
 
 1. **Stock Vulkan**, a current build, with draft lengths 0 to 9, 11 and 15, and the repeats that the single runs lack. b13507 and b13508 differ only by the change described in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows) [[13]](references.md#r13) and show its effect.
 2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. That needs a debug build or the driver's pipeline statistics. A first timing log is in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows). Such runs are not used for speed.
 3. **Stock HIP**, same tag, same draft lengths. Log every BLAS call.
-4. **Other engines:** Gufo with the Muse Glimmer extension, Loom, libosmos, and the two llama.cpp forks for this chip [[28]](references.md#r28) [[29]](references.md#r29), as far as they run the model. Each with its own weights and recommended settings.
+4. **Other engines (reported numbers and source study):** running Gufo, Loom, libosmos and other engines is outside the scope of this project's measurements. Use their published numbers, marked as reported with their hardware, and read their MIT source (including Gufo, libosmos and the two llama.cpp forks for this chip [[28]](references.md#r28) [[29]](references.md#r29)) as examples of designs that probably work.
 5. **Optional:** a Strix Halo.
 
-**Method.** Fixed public prompts, at least three each for code, reasoning and prose, one set for choosing settings and another for the result. Contexts of 2K and 32K, and 108K for the best setting of each engine. Temperature 0, seed 1; the winners again with the recommended sampling. Record file hashes, the date in the prompt, KV types, power profile, clocks and package power. Time drafting and verification separately, from the start of one draft to the start of the next.
+**Method.** Fixed public prompts, at least three each for code, reasoning and prose, one set for choosing settings and another for the result. Contexts of 2K and 32K, and 108K for the best setting of each backend. Temperature 0, seed 1; the winners again with the recommended sampling. Record file hashes, the date in the prompt, KV types, power profile, clocks and package power. Time drafting and verification separately, from the start of one draft to the start of the next.
 
 **Pass:**
 
 - Medians of five repeats per setting, from two sessions, agree within 3%. Today's single runs do not (4% at 8 rows). If they still differ, fix the method first.
-- Every engine is measured, or the reason why not is recorded.
+- Both stock backends (Vulkan and HIP) are measured, or the reason why not is recorded; published numbers from other engines are recorded as reported, with their hardware.
 - Prompts, runner, raw results and a report are published, including settings that lost. A draft length is recommended only if it meets a gain of 10% over the default of 3, without a regression.
 
 ### The decision, once per track
 
-"Gap" is best other engine / best stock setting on that backend - 1, over the same code and reasoning prompts. Those engines use other weight files and write other text, so the gap shows where to look. It does not justify a port by itself.
+"Gap" is a reported number from another engine (with its hardware) / our own measured stock baseline on that backend (at its best draft length) - 1, or the headroom shown by our own kernel and step timings. Reported numbers come from other hardware, prompts, weight files and output lengths, so the gap is only a reference for where to look. It does not justify a port by itself.
 
 | Decision | Evidence that would lead to it |
 | --- | --- |
 | **Use upstream as it is** | A stock build passes the track's gates against the build before the fix. A gap below 10% justifies recommending stock, but does not close the track |
 | **Contribute upstream** | A profile shows a cause in stock code that affects other models too, such as tile size, K-split or the choice of path, and a small patch closes at least half of the gap |
-| **Port with attribution** | A gap of 15% or more that comes from matrix products, not from drafting or the server; and a kernel under a compatible licence that fits the [boundary](architecture.md#boundary-to-llamacpp-and-ggml). Gufo's kernels are HIP; the two forks carry Vulkan tuning |
-| **Build our own** | A gap of 15% or more, or a small benchmark that shows as much headroom, and written reasons why the options above cannot close it |
+| **Port with attribution** | A gap of 15% or more (from a reported number against our measured stock baseline) that our own profile traces to matrix products, not drafting or the server; and MIT source (or another compatible licence) read as an example of a design that probably works and fits the [boundary](architecture.md#boundary-to-llamacpp-and-ggml). Gufo's kernels are HIP; the two forks carry Vulkan tuning |
+| **Build our own** | A gap of 15% or more (from a reported number against our measured stock baseline), or a small benchmark of our own that shows as much headroom, and written reasons why the options above cannot close it |
 
 A gap of 10 to 15%, or unclear evidence, means the smallest step first: a small upstream change.
 
