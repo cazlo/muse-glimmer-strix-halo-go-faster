@@ -2,11 +2,11 @@
 
 Work towards running Meta's Muse Glimmer 1.5 30B faster on AMD Strix Halo and Gorgon Halo (`gfx1151`) in llama.cpp's `llama-server`, with [Lemonade](https://github.com/lemonade-sdk/lemonade) as the first supported way to use it.
 
-**Status, 2026-12-24: design and first measurements.** There is no kernel, patch or release yet. Two tracks are planned: a fix for the Vulkan backend first, then a HIP path. Whether each builds its own code, ports existing code or contributes upstream depends on [measurements](docs/roadmap.md#m1-measurement).
+**Status, 2026-12-24: design and first measurements.** There is no kernel, patch or release yet. Two tracks are planned: a fix for the Vulkan backend, which ships first, and a HIP path, which starts once other engines have been measured on the same machine. Whether each builds its own code, ports existing code or contributes upstream depends on [measurements](docs/roadmap.md#m1-measurement).
 
 It is for people with a Ryzen AI Max+ 395 (Radeon 8060S) or Ryzen AI Max+ PRO 495 (Radeon 8065S) on Linux who run this model with its DFlash-2 drafter, one request at a time, and want an ordinary llama.cpp server with vision and tool calls.
 
-## A setting worth trying today
+## Settings to try today
 
 llama.cpp drafts at most 3 tokens per step by default [[7]](docs/references.md#r7). Longer drafts helped code and reasoning here, but not all prose:
 
@@ -18,11 +18,11 @@ llama.cpp drafts at most 3 tokens per step by default [[7]](docs/references.md#r
 | Prose 2 | 27.2 | 25.7 | 26.3 | 26.2 |
 | Prose 3 | 23.3 | 25.2 | 24.6 | 22.9 |
 
-Single runs on one Gorgon Halo (Radeon 8065S), llama.cpp b13489 Vulkan, temperature 0 [[1]](docs/references.md#r1). Differences of a few percent mean nothing.
+Single runs on one Gorgon Halo (Radeon 8065S), llama.cpp b13489 Vulkan, temperature 0 [[1]](docs/references.md#r1). Differences of a few percent mean nothing. All four reasoning runs and several prose runs reached their token limit before the answer began. These are exploratory settings; a tested recommendation is part of [milestone 1](docs/roadmap.md#m1-measurement).
 
 - **Mostly code or reasoning:** try 7.
 - **Mixed use:** 5 or 6 is the safer choice.
-- **Not above 7:** from 8 drafts on, each step takes 2.7 times as long, and code falls to 22 to 33 tok/s. A change in llama.cpp b13508 [[13]](docs/references.md#r13) cuts this to about 2 times and 33 to 46 tok/s, so [7 is still faster](docs/design/muse-glimmer-1.5-gfx1151.md#b13508).
+- **Not above 7:** from 8 drafts on, each step takes 2.7 times as long, and code falls to 22 to 33 tok/s. With b13508, which contains a change aimed at this [[13]](docs/references.md#r13), it was about 2 times and 33 to 46 tok/s, so [7 was still faster](docs/design/muse-glimmer-1.5-gfx1151.md#b13508).
 
 With plain `llama-server`, from the folder that holds the two files from [Meta's GGUF repository](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF):
 
@@ -63,14 +63,14 @@ Lemonade also offers two llama.cpp forks tuned for this chip, `llamacpp:halobox`
 Fast HIP kernels for this model on `gfx1151` are not new. What we found missing:
 
 - **Measurements on Gorgon Halo**, and one comparison of stock Vulkan, stock HIP and the engines above with the same prompts on the same machine.
-- **Fast checking of long drafts on Vulkan**, without a ROCm install. Upstream has improved it, but not enough on this chip.
+- **Fast checking of long drafts on Vulkan**, without a ROCm install. Upstream is working on it; b13508 was faster here, but not enough.
 - **The speed inside `llama-server`**, from Meta's own GGUF files, with vision, tool calls and other models still working.
 
 Changes that help more than this one model go upstream.
 
 ## Planned use
 
-A Linux `llama-server` build as a GitHub release asset, for Vulkan first and HIP later. You unpack it and point Lemonade at the folder, or start it directly. A container image and a Lemonade backend may follow. The goal is that you need no converted weights and no boot parameters. See [architecture](docs/architecture.md#delivery).
+A Linux `llama-server` build as a GitHub release asset, for Vulkan first and then for HIP. If an unchanged upstream build passes our tests, we link that build with our test record and settings instead. You unpack it and point Lemonade at the folder, or start it directly. A container image and a Lemonade backend may follow. The goal is that you need no converted weights and no boot parameters. See [architecture](docs/architecture.md#delivery).
 
 ## Documents
 

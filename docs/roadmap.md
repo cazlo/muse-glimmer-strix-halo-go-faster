@@ -5,7 +5,7 @@ Status: 2026-12-24. This set of documents is M0.
 Two tracks are planned, and both are meant to ship:
 
 - **Vulkan, first.** It needs no ROCm install. Upstream has already removed part of the known problem.
-- **HIP, second.** It is planned whatever the Vulkan track achieves. It gives the most control over the chip.
+- **HIP, second.** It is planned whatever the Vulkan track achieves, and gives the most control over the chip. Work on it starts once Gufo and Loom have been measured, alongside the Vulkan work. It does not wait for V1 to close or pause.
 
 Open for each track is how it gets its speed: a contribution upstream, a port with attribution, or our own code. [M1](#m1-measurement) supplies the evidence.
 
@@ -14,8 +14,8 @@ Open for each track is how it gets its speed: a contribution upstream, a port wi
 | [M1: measurement](#m1-measurement) | both | |
 | [V1: first Vulkan release](#v1-first-vulkan-release) | Vulkan | M1 steps 1 and 2 for prototypes; all of M1 for a port, a new kernel or a release |
 | [V2: the rest of Vulkan](#v2-the-rest-of-vulkan) | Vulkan | V1 |
-| [H1: one fast HIP width](#h1-one-fast-hip-width) | HIP | M1 |
-| [H2: first HIP release](#h2-first-hip-release) | HIP | H1, and V1 closed |
+| [H1: one fast HIP width](#h1-one-fast-hip-width) | HIP | the comparison with Gufo and Loom (M1 step 4) |
+| [H2: first HIP release](#h2-first-hip-release) | HIP | the same, and the [decision on supervision](architecture.md#supervision). It ships after H1 has passed |
 | [L1: container and Lemonade backend](#l1-container-and-lemonade-backend) | both | a release with users |
 
 All thresholds are choices of this project, not measurements.
@@ -25,9 +25,11 @@ All thresholds are choices of this project, not measurements.
 These rules apply to every speed gate below.
 
 - **Kernels first.** Changes are compared with `test-backend-ops perf -o MUL_MAT` on the model's own matrix shapes at 1 to 17 rows. This separates kernel time from drafting luck, and small differences can be resolved.
-- **Then the server.** For each prompt, the median of ten candidate/control ratios in alternating order. The result is the median over prompts, with a 95% interval from resampling prompts and pairs.
-- **A gain counts** if it reaches the stated size and the interval excludes zero. If the interval straddles the limit, the result is "inconclusive", not "passed".
-- **"No regression"** means: within 2% in the kernel test at 1 to 8 rows and for prompt reading, and an interval in the server that excludes a 5% loss for every group of prompts.
+- **Then the server.** Gain = candidate / control - 1. Each prompt gives the median of ten such values, run in alternating order. The result is the median over **held-out** prompts, with 95% bounds from resampling prompts and pairs. Settings of both sides are locked on separate tuning prompts first.
+- **A stated gain is met** if the lower 95% bound is at or above it. Unless a gate says otherwise, the gain is taken over the code and reasoning prompts together.
+- **"No regression"** means that the lower 95% bound is above -5% in the server for every group of prompts, prose included, and above -2% in the kernel test at 1 to 8 rows and for prompt reading.
+- **An inconclusive result**, where the bounds lie on both sides of the limit, does not pass: more prompts or pairs are run, up to a number fixed beforehand, and after that it counts as not met.
+- All contexts and groups are reported, whether they are part of the gate or not.
 - **Control.** Stock llama.cpp of the same tag and backend, at its own best draft length. For a fix that is already upstream, the build just before it.
 - Claims about kernels use ms per step at a fixed number of rows. Claims in tok/s use the whole prompt set, because a changed kernel can change the text and with it the accepted drafts.
 
@@ -38,7 +40,7 @@ These rules apply to every speed gate below.
 In hand, from single runs: on b13489 Vulkan, steps get 2.7 times slower from 8 to 9 rows, and on b13508 still 2 times. The best draft length depends on the text [[1]](references.md#r1).
 
 1. **Stock Vulkan**, a current build, with draft lengths 0 to 9, 11 and 15, and the repeats that the single runs lack. b13507 and b13508 differ only by the change described in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows) [[13]](references.md#r13) and show its effect.
-2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. A first log is in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows). That needs a debug build or the driver's pipeline statistics. Such runs are not used for speed.
+2. **Which shader runs.** llama.cpp's timing log shows operation and shape, but not the shader or tile. That needs a debug build or the driver's pipeline statistics. A first timing log is in the [design](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows). Such runs are not used for speed.
 3. **Stock HIP**, same tag, same draft lengths. Log every BLAS call.
 4. **Other engines:** Gufo with the Muse Glimmer extension, Loom, libosmos, and the two llama.cpp forks for this chip [[28]](references.md#r28) [[29]](references.md#r29), as far as they run the model. Each with its own weights and recommended settings.
 5. **Optional:** a Strix Halo.
@@ -49,15 +51,15 @@ In hand, from single runs: on b13489 Vulkan, steps get 2.7 times slower from 8 t
 
 - Medians of five repeats per setting, from two sessions, agree within 3%. Today's single runs do not (4% at 8 rows). If they still differ, fix the method first.
 - Every engine is measured, or the reason why not is recorded.
-- Prompts, runner, raw results and a report are published, including settings that lost. A draft length is recommended only if it gains at least 10% over the default of 3 without a regression in any group.
+- Prompts, runner, raw results and a report are published, including settings that lost. A draft length is recommended only if it meets a gain of 10% over the default of 3, without a regression.
 
 ### The decision, once per track
 
-"Gap" is the ratio between the best other engine and the best stock setting on that backend, over the same code and reasoning prompts. Those engines use other weight files and write other text, so the gap shows where to look. It does not justify a port by itself.
+"Gap" is best other engine / best stock setting on that backend - 1, over the same code and reasoning prompts. Those engines use other weight files and write other text, so the gap shows where to look. It does not justify a port by itself.
 
 | Decision | Evidence that would lead to it |
 | --- | --- |
-| **Use upstream as it is** | A stock build passes the track's gates against the build before the fix, or the gap is below 10% |
+| **Use upstream as it is** | A stock build passes the track's gates against the build before the fix. A gap below 10% justifies recommending stock, but does not close the track |
 | **Contribute upstream** | A profile shows a cause in stock code that affects other models too, such as tile size, K-split or the choice of path, and a small patch closes at least half of the gap |
 | **Port with attribution** | A gap of 15% or more that comes from matrix products, not from drafting or the server; and a kernel under a compatible licence that fits the [boundary](architecture.md#boundary-to-llamacpp-and-ggml). Gufo's kernels are HIP; the two forks carry Vulkan tuning |
 | **Build our own** | A gap of 15% or more, or a small benchmark that shows as much headroom, and written reasons why the options above cannot close it |
@@ -70,12 +72,11 @@ A gap of 10 to 15%, or unclear evidence, means the smallest step first: a small 
 
 **Pass:**
 
-- at least 10% faster than the control on code and reasoning together;
-- no regression;
+- a gain of 10% over the control, without a regression;
 - the [correctness list](design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness);
-- the [release gate](architecture.md#release-gate).
+- the full [release gate](architecture.md#release-gate), including Lemonade, on the exact file that users download.
 
-**Release:** a `llama-server` archive with our patch, which is also offered upstream. If an unchanged upstream build passes the first three points, we do not repackage it. We publish the tested build number and settings, credit upstream, and close V1.
+**Release:** a `llama-server` archive with our patch, which is also offered upstream. An unchanged upstream build may be the release file instead; then we link it with its digest and publish our test record and settings. V1 closes only when all points above have passed. A recommendation alone leaves it open.
 
 **Pause** an approach if two designs each gain less than 10% at 16 rows for the largest FFN matrix and less than 5% in the server. Publish what was tried. The track stays open for another approach.
 
@@ -85,8 +86,8 @@ General improvements, so upstream is the preferred home. Each needs its own base
 
 | Item | Why | Keep if |
 | --- | --- | --- |
-| Prompt reading | 372 tok/s measured at 2K; other engines report 578 to 912 on Strix Halo, in other setups | At least 25% faster at 2K and 32K |
-| Other models with long drafts | The jump was first reported with other models [[12]](references.md#r12) | At least 10% faster at 9 to 16 rows on two other models, no regression |
+| Prompt reading | 372 tok/s measured at 2K; other engines report 578 to 912 on Strix Halo, in other setups | A gain of 25% at 2K and 32K |
+| Other models with long drafts | The jump was first reported with other models [[12]](references.md#r12) | A gain of 10% at 9 to 16 rows on two other models, no regression |
 | Other RDNA 3 and 3.5 chips, if easy | Shared code | The same patch passes correctness on that chip, tested by someone who has it. No tuning per chip |
 
 ## H1: One fast HIP width
@@ -95,9 +96,11 @@ General improvements, so upstream is the preferred home. Each needs its own base
 
 It starts from stock HIP, which already has a matrix kernel for 3 to 16 rows [[11]](references.md#r11), and from the [design notes](design/muse-glimmer-1.5-gfx1151.md#design-notes-for-a-new-or-ported-kernel).
 
-**Pass:** at least 10% faster than the control on code and reasoning together, no regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). Whether current stock is affected is not known.
+**Pass:** a gain of 10% over the control, without a regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). Whether current stock is affected is not known.
 
 **Pause** as in V1.
+
+Vulkan ships first. HIP work up to a finished release candidate does not wait for it.
 
 ## H2: First HIP release
 
@@ -105,11 +108,11 @@ Build and packaging are described in the [architecture](architecture.md#hip-buil
 
 **Pass:**
 
-- the [release gate](architecture.md#release-gate), including the HIP stall test;
+- the full [release gate](architecture.md#release-gate), including Lemonade, the BLAS fallback, the soak test and the injected stall;
 - a published comparison with our best Vulkan result. If HIP is slower, the release says so and is not the recommended default;
 - someone who did not write it installs it from the README and reproduces the gain with the self-test.
 
-**Hold** the release, and try another packaging, if the build does not reliably load its own ROCm libraries under Lemonade. **Hold** it also while the open queue-stall bug can hit users without the watchdog catching it.
+**Hold** the release, and try another packaging, if the build does not reliably load its own ROCm libraries under Lemonade. **Hold** it also if the soak test shows a single real stall. The stall is an open bug below llama.cpp, so this can hold HIP until AMD fixes it or a way to avoid it is found.
 
 ## L1: Container and Lemonade backend
 
@@ -123,9 +126,10 @@ Each needs a release first and its own baseline.
 
 | Experiment | Worth doing if | Keep if |
 | --- | --- | --- |
-| Denser weights: 133 or 136 instead of 144 bytes per block | Time still follows bytes | At least 3% faster, and loading takes less than twice as long |
-| Draft length that follows the text | M1 confirms different best lengths; strix-llama.cpp has one version [[28]](references.md#r28) | At least 5% faster on the mixed set, no regression |
-| Draft tree in 16 rows | Replayed drafts show at least 10% more accepted tokens than a chain | At least 8% faster than the best chain |
-| Attention at long context | More than 25% of a step at 108K | At least 5% faster at 108K, no regression at 2K |
+| Denser weights: 133 or 136 instead of 144 bytes per block | Time still follows bytes | A gain of 3%, and loading takes less than twice as long |
+| HIP archive without BLAS | A log shows that no supported model calls it, or a tested replacement exists for each operation | The BLAS fallback test still passes, and the archive shrinks by at least 100 MiB unpacked |
+| Draft length that follows the text | M1 confirms different best lengths; strix-llama.cpp has one version [[28]](references.md#r28) | A gain of 5% on the mixed set, no regression |
+| Draft tree in 16 rows | Replayed drafts show at least 10% more accepted tokens than a chain | A gain of 8% over the best chain |
+| Attention at long context | More than 25% of a step at 108K | A gain of 5% at 108K, no regression at 2K |
 
 Trees of 32 rows wait until replays show that they pay: in Gufo's E25, 32 rows cost 23% more than 16 [[18]](references.md#r18).

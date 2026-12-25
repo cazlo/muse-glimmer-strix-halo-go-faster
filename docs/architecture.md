@@ -19,7 +19,7 @@ Status: plan, 2026-12-24. Only the documents and the first results exist. The or
 
 ## Boundary to llama.cpp and ggml
 
-llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, HTTP server, vision and tool calls. A patch may touch one ggml backend: its matrix kernels, the choice between them, and a private copy of the weights in GPU memory.
+llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, HTTP server, vision and tool calls. A patch may touch one ggml backend: its matrix kernels, the choice between them, and a private copy of the weights in GPU memory. The one planned addition outside this boundary is the [supervision](#supervision) of the HIP build.
 
 **Two kinds of change.** A better tile size or choice of path works on ordinary `Q4_K` and needs no special checks beyond llama.cpp's own. A specialised kernel that relies on this model's uniform blocks needs these:
 
@@ -44,12 +44,13 @@ A complete Linux `llama-server` build, tied to one llama.cpp tag, one archive pe
 - **Plain `llama-server`:** start the binary. llama-swap and other launchers work the same way.
 - **Lemonade:** `llamacpp.vulkan_bin` and `llamacpp.rocm_bin` accept an absolute folder [[47]](references.md#r47). This affects every model on that backend. **Untested:**
 
+  Verify the checksum and attestation first, unpack, note the current value of the setting, then:
+
   ```bash
   lemonade config set llamacpp.vulkan_bin=/opt/glimmer-vulkan
-  lemonade config set llamacpp.vulkan_bin=builtin   # back to Lemonade's own build
   ```
 
-  Users check the checksum and attestation before unpacking. The folder must be readable by the service; the packaged one cannot see `/home`.
+  To go back, set the value you noted. That is `builtin` only if it was `builtin` before. The folder must be readable by the service; the packaged one cannot see `/home`.
 
 Lemonade updates do not update this build and may pass options that an older build does not know.
 
@@ -68,21 +69,31 @@ A plan from published files and documentation. Nothing has been built yet.
 | Decision | Reason |
 | --- | --- |
 | Compile only llama.cpp, for `gfx1151` only; take ROCm from AMD | ROCm from source brings nothing unless its runtime needs a patch. A comparable public build took 23 minutes on a GitHub runner [[43]](references.md#r43) |
-| ROCm 10.2.0 from AMD's signed apt repository, exact versions and hashes pinned | It has separate `gfx1151` packages: 475 MiB for 16 packages, 3.8 GiB installed [[40]](references.md#r40), against 9.0 GiB compressed for AMD's image for all GPUs [[41]](references.md#r41). AMD's matrix lists the Ryzen AI Max+ 395 and the PRO 495 [[42]](references.md#r42) |
+| ROCm 10.2.0 from AMD's signed apt repository, exact versions and hashes pinned | It has separate `gfx1151` packages: 475 MiB for 16 packages, 3.8 GiB installed [[40]](references.md#r40), against 8.81 GiB (9,020 MiB) compressed for AMD's image for all GPUs [[41]](references.md#r41). AMD's matrix lists the Ryzen AI Max+ 395 and the PRO 495 [[42]](references.md#r42) |
 | Builder: plain `ubuntu:22.04`, pinned by digest | Its older glibc lets one build run on Ubuntu 24.04 and Fedora 45 (expected, to be tested) |
-| ROCm libraries beside `llama-server` | No ROCm install for the user, and one tested version |
+| ROCm libraries beside `llama-server`, in AMD's own folder layout | No ROCm install for the user, and one tested version. The libraries find each other and their kernel files by relative paths |
 | Set `RPATH`, not `RUNPATH`, on our files | On its stable ROCm channel Lemonade puts its own ROCm folders first in `LD_LIBRARY_PATH` [[48]](references.md#r48), which beats `RUNPATH`. AMD's HIP library uses `RPATH`. The self-test prints which libraries were loaded |
 | Keep `libamd_comgr`, 161 MiB unpacked | The HIP runtime lists it as a required library, even with kernels compiled in advance |
-| Remove the link to hipBLAS and rocBLAS, **if** a log shows that target, drafter and vision never call them | b13489 requires both at build time ([`CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-hip/CMakeLists.txt#L47-L48)), and they pull in several hundred MiB; one library alone is 223 MiB unpacked. An operation that needs BLAS must then be refused, not computed wrongly. If any part does call them, they stay |
+| Keep hipBLAS, rocBLAS and their `gfx1151` data, including the `.kpack` files and hipBLASLt's kernel files | llama.cpp uses BLAS as its fallback for some operations and requires it at build time ([`CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-hip/CMakeLists.txt#L47-L48)). Lemonade uses one ROCm build for all models, so a build without it could break others. An operation known to use BLAS is tested directly and through Lemonade. Leaving BLAS out is a [later experiment](roadmap.md#later-experiments) |
 
-The archive carries the licence texts of all ROCm parts. Two of them, libelf and libnuma, are LGPL: they stay separate shared files, with a pointer to their source.
+**Licences.** The archive carries the notices of all ROCm parts. Two bundled libraries, libelf (from elfutils, LGPL-3.0+ or GPL-2.0+) and libnuma ([LGPL-2.1](https://github.com/numactl/numactl/blob/3bc85e37d5a30da6790cb7e8bb488bb8f679170f/libnuma.c#L1-L16)), need more. AMD [changes them](https://github.com/ROCm/TheRock/blob/dbdf1fa4dfab0db7cf5515e63b94c45fc5baf9d9/third-party/sysdeps/linux/elfutils/patch_source.sh) before building. We publish their corresponding source next to the binaries: the exact upstream source, AMD's changes and the build scripts. They stay separate shared files that a user can replace. Terms are checked file by file before a release.
 
-**The queue stall.** An open report says that `gfx1151` compute queues can stop with work pending: no log entry, the GPU shows 100% busy, and the host waits forever [[44]](references.md#r44). Its reproducer runs 4-bit WMMA matrix products with short pauses and stalls about every 10 seconds. A second report shows the same symptom while reading a 128K prompt [[45]](references.md#r45). AMD had not answered the first by 2026-12-24, and no ROCm version is known to be free of it. So a HIP release needs:
+**The queue stall.** An open report says that `gfx1151` compute queues can stop with work pending: no log entry, the GPU shows 100% busy, and the host waits forever [[44]](references.md#r44). Its reproducer runs 4-bit WMMA matrix products with short pauses and stalls about every 10 seconds. A second report shows the same symptom while reading a 128K prompt [[45]](references.md#r45). AMD had not answered the first by 2026-12-24, and no ROCm version is known to be free of it. The report also says that remapping a mostly healthy queue left it stopped in 2 of about 900 attempts, and that killing a stalled process can wedge the GPU.
 
-- **A watchdog** that notices a queue without progress, fails the request with a clear message and logs it. The report says that remapping the queue frees it without root; that is a candidate for recovery, to be tested. Killing a stalled process can wedge the GPU, so the watchdog must not do that.
-- **A soak test** of at least 8 hours on real hardware, with short generations, random pauses of 0 to 100 ms, and prompts of 100K tokens and more. Pass: no wrong output, and no stall that the watchdog misses. Every stall is counted and published.
+### Supervision
 
-The reproducer is in an AGPL project. We write our own test.
+**To be decided before H2 starts:** which component watches for lost progress, and what it may do. A kernel that hangs cannot report its own failure, and a blocked `llama-server` may not be able to answer. The candidates are a small process beside the server, a supported hook in llama.cpp, or Lemonade.
+
+Fixed already: it may detect, log, report the server as unhealthy and fail the affected request. It may **not** remap queues or force a kill on its own.
+
+### Soak test and injected stall
+
+Two separate tests, both on real hardware and on the release file:
+
+- **Soak:** eight hours of short generations with random pauses of 0 to 100 ms, and prompts of 100K tokens and more. Pass: zero real stalls, hangs, wrong answers or lost requests.
+- **Injected loss of progress:** a test hook holds up the work. Pass: detection within a time fixed beforehand, a clear failure of the request, and a healthy service afterwards.
+
+The report's reproducer is in an AGPL project. We write our own test.
 
 ## Testing without the hardware
 
@@ -92,15 +103,15 @@ They cannot show that a kernel is correct on the GPU, or fast, or how the user's
 
 ## Release gate
 
-Everything below passes on real hardware, for both backends. Strix Halo and Gorgon Halo are claimed separately; one that was not tested is marked "untested".
+Everything below passes on real hardware, on the exact file that users download, for both backends. This also holds if that file is an unchanged upstream build. Strix Halo and Gorgon Halo are claimed separately; one that was not tested is marked "untested".
 
 1. The hardware-free checks.
 2. The [correctness list](design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness).
-3. At least 10% faster than the control, without a regression, by the [roadmap's rules](roadmap.md#how-speed-is-judged). The report also gives the speed against b13489.
+3. A gain of 10% over the control, without a regression, by the [roadmap's rules](roadmap.md#how-speed-is-judged). The report also gives the speed against b13489.
 4. The same request through Lemonade and through plain `llama-server`, with executable, version, libraries and options verified; and a second model that runs through stock code.
-5. 15 minutes under load without errors, with clocks and package power recorded. For HIP, also the watchdog and soak test above.
+5. 15 minutes under load without errors, with clocks and package power recorded. For HIP, also the BLAS fallback, the soak test and the injected stall above.
 
-A release contains the archive, `SHA256SUMS`, [build provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), a manifest with all versions and patch hashes, licences, and the test record as JSON. A self-test lets users check their GPU, libraries, a few products against the CPU, and the speed with the new code on and off. Its report holds no host name, user name or path.
+A release contains the archive (or a link to the upstream file with its digest), `SHA256SUMS`, [build provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), a manifest with all versions and patch hashes, licences, and the test record as JSON. A self-test lets users check their GPU, libraries, a few products against the CPU, and the speed with the new code on and off. Its report holds no host name, user name or path.
 
 ## Out of scope for the first releases
 

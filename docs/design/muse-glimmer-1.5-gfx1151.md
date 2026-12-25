@@ -7,7 +7,7 @@ Status: design, 2026-12-24. No kernel has been written. **Measured** means by th
 - Without a drafter, stock Vulkan writes 14.7 tok/s. That already means about 219 GB/s of weights, 80% of the memory's specification. A better kernel can gain little there.
 - With a drafter, speed is tokens per step divided by time per step. On code, tokens per step keep rising up to 15 drafts. But on stock Vulkan b13489 a step takes 2.7 times as long at 9 rows as at 8. That jump is the obstacle.
 - **The target is a 16-row step that costs about what an 8-row step costs today**, at most 110 ms from draft to draft at short context. A dedicated HIP kernel on Strix Halo comes close (reported). Nothing yet shows that Vulkan can.
-- llama.cpp b13508 contains a change for this jump. Here it cut a 16-row step from 292 to about 216 ms. That is still twice the 8-row step, so 7 drafts remain faster than 15 on code.
+- llama.cpp b13508 contains a change aimed at this jump. With it, a 16-row step took about 216 ms instead of 292. That is still twice the 8-row step, and 7 drafts remained faster than 15 on all five prompts.
 
 ## 2. The model
 
@@ -76,11 +76,11 @@ Up to 1,500 output tokens. Ranges are repeats. A full draft of N is verified in 
 
 ### Other texts
 
-The [README](../../README.md#a-setting-worth-trying-today) has the table for five prompts at 3, 5, 6 and 7 drafts. Seven drafts help code and reasoning. On the three prose prompts seven are level with three or slightly worse. Several prose runs and all reasoning runs reached their token limit before the answer began.
+The [README](../../README.md#settings-to-try-today) has the table for five prompts at 3, 5, 6 and 7 drafts. Seven drafts help code and reasoning. On the three prose prompts seven are level with three or slightly worse. Several prose runs and all reasoning runs reached their token limit before the answer began.
 
 ### Earlier baseline
 
-Same machine and build, default sampling and single runs unless noted. The counters show 3 drafts per step.
+Same machine and build, default sampling and single runs unless noted. The counters average about three proposals per estimated round. The maximum width was not logged.
 
 | Test | Result |
 | --- | --- |
@@ -140,7 +140,7 @@ Four measurements here fit that diagnosis:
 | Turning narrow tiles off changes nothing: 290.5 and 294.7 ms at 10 and 16 rows | They are not used on this path |
 | Turning integer dot products off slows 8 rows from about 105 to 235 ms, but leaves 10 and 16 rows at 286 and 294 ms | The fast path up to 8 rows needs them; the path above 8 is a different one, as in the issue |
 
-The third switch does not reach the INT8 cooperative-matrix path, so it does not test that path. The result with b13508 below is a fifth. The name and tile of the shader have still not been logged.
+The integer-dot toggle does not reach the INT8 cooperative-matrix path, so it does not test that path, and no toggle identifies the shader by itself. The runs with b13508 below also fit. The name and tile of the shader have not been logged.
 
 **Where the time goes.** llama.cpp's timing log for b13489 with 15 drafts, target model only, mean time per matrix product in microseconds ([extract](../../results/2026-12-24-draft-length/timings-b13489-15-drafts.txt)):
 
@@ -158,7 +158,7 @@ The third switch does not reach the INT8 cooperative-matrix path, so it does not
 - The FFN takes 209 of the 264 ms, 79%, about its share of the weights. All large matrices slow down, FFN down the most.
 - **The drafter is slow too.** It also runs at 16 columns, and its matrix products take about 39 ms per draft. A fix must cover its shapes as well.
 
-The log slows the run by 11%. The values for 16 columns are means over 109 passes. Those for 7 and 48 columns come from one pass each while reading the prompt, so they are rough; K and V at 7 columns are left out because of an outlier.
+The log slows the run by 11%. The values for 16 columns are means over 109 passes. Seven and 48 columns each appear in one pass only. The seven-column pass computed seven rows of logits, which fits a shortened last verification; the 48-column pass fits prompt reading. Take both as illustrations. K and V at 7 columns are left out because of an outlier.
 
 **The upstream change.** Pull request 34507, by vnassar after a prototype by AccursedGalaxy, adds 16- and 32-column tiles to that path. b13508 is the first build with it, and b13507 the last without [[13]](../references.md#r13). Reported for Gemma 4 E4B in `Q4_K_M` on an RX 7900 XTX:
 
@@ -180,9 +180,9 @@ There the jump shrank but did not disappear.
 | 11 | 12 | 287.9 | 214.1 | 8.00 | 37.3 |
 | 15 | 16 | 292.2 to 292.3 | 214.8 | 9.26 | 43.1 |
 
-The b13489 column is from section 3, mostly with 1,500 tokens. With 1,500 tokens, 15 drafts gave 217.9 ms and 45.6 tok/s. On the other prompts 15 drafts with b13508 gave 13.8, 12.3 and 11.5 tok/s on prose and 24.3 on reasoning, about half of what 7 drafts gave with b13489.
+The b13489 column is from section 3, mostly with 1,500 tokens. With 1,500 tokens, b13508 gave 45.6 tok/s at 15 drafts and 61.8 at 7. On the other prompts 15 drafts with b13508 gave 13.8, 12.3 and 11.5 tok/s on prose and 24.3 on reasoning, against 24.2, 26.1, 23.1 and 45.4 with 7.
 
-So the change helps on this chip: steps of 9 to 16 rows are 26 to 29% shorter. The change touches only that path, so these rows very likely use it. (b13489 and b13508 are 19 tags apart; b13507 against b13508 would isolate it.) But the step still doubles at 9 rows. So the missing narrow tiles were not the whole cause, and upstream's change alone does not make long drafts pay on `gfx1151`. Whether better tiles, a K-split or the matrix-vector path closes the rest is the question for the Vulkan track.
+The b13508 runs were 26 to 29% shorter at 9 to 16 rows than those with b13489. Output lengths differed in most of these comparisons, and the builds are 19 tags apart; a matched pair of b13507 and b13508 would isolate the change. The step still doubles at 9 rows, so with narrow tiles in place something else remains, and long drafts do not yet pay on `gfx1151`. Whether better tiles, a K-split or the matrix-vector path closes the rest is the question for the Vulkan track.
 
 ## 6. The hardware
 
@@ -198,7 +198,7 @@ We found no kernel measurement on a Radeon 8065S in the projects we looked at.
 
 Before writing a HIP kernel, read sections 4.1.1 (cache hints) and 7.9 (lane layout and scheduling of matrix instructions) of the ISA guide [[31]](../references.md#r31). We found no published gain from cache hints on this chip.
 
-**For users:** our baseline used no boot parameters, and the model needs 23 to 26 GiB of GPU memory. Leave BIOS and IOMMU settings alone; the Strix Halo guide [[38]](../references.md#r38) discusses the trade-offs. ROCm on `gfx1151` needs Linux 6.18.4 or a kernel with the same fix [[49]](../references.md#r49).
+**For users:** our baseline used no boot parameters. With drafter and vision it used about 23 GiB of GPU memory at 262K context and 26 GiB at 512K. Leave BIOS and IOMMU settings alone; the Strix Halo guide [[38]](../references.md#r38) discusses the trade-offs. ROCm on `gfx1151` needs Linux 6.18.4 or a kernel with the same fix [[49]](../references.md#r49).
 
 ## 7. Options for faster kernels
 
@@ -206,8 +206,8 @@ Before writing a HIP kernel, read sections 4.1.1 (cache hints) and 7.9 (lane lay
 
 | Option | For | Against |
 | --- | --- | --- |
-| Newer stock build | Steps above 8 rows are 26 to 29% shorter; upstream maintains it | Still twice the 8-row step; no gain over 7 drafts on code |
-| Allow matrix-vector shaders above 8 rows | Tried by sbmthakur on an RX 7900 XT with `Q4_0`: faster than the old path up to 13 rows, slower at 16 [[12]](../references.md#r12). | A global limit; must not slow other shapes |
+| Newer stock build | Steps above 8 rows were 26 to 29% shorter with b13508; upstream maintains it | Still twice the 8-row step; no gain over 7 drafts |
+| Allow matrix-vector shaders above 8 rows | Tried by sbmthakur on an RX 7900 XT with `Q4_0`: faster than the old path up to 13 rows, slower at 16 [[12]](../references.md#r12) | A global limit; must not slow other shapes |
 | Tune tiles, K-split or rows per wave, and send it upstream | Small, helps other models | Gain unknown |
 | Port from a fork | strix-llama.cpp splits batches into row counts that scale on this chip [[28]](../references.md#r28); NathanW's fork has its own tiles [[29]](../references.md#r29). Both MIT | Both differ from upstream in many other ways |
 | New 16-row shader for uniform `Q4_K` | Can use the notes below | Most work; the driver decides layout and registers |
@@ -225,11 +225,11 @@ A draft tree, denser weights and attention kernels do not remove the jump. They 
 
 ### Design notes for a new or ported kernel
 
-1. **Take scale and minimum out of the inner loop.** For a uniform `Q4_K` block let `S = d * scale_code` and `B = -dmin * min_code`, both in FP32, so that a weight is `S * q + B`. llama.cpp rounds activations to INT8 in sub-blocks of 32, each with a scale `a_j`, codes `u_j` and a stored sum `t_j = a_j * sum(u_j)`. The block then adds
+1. **Take scale and minimum out of the inner loop.** For a uniform `Q4_K` block let `S = d * scale_code` and `B = -dmin * min_code`, both in FP32, so that a weight is `S * q + B`. llama.cpp rounds activations to INT8 in sub-blocks of 32, each with an FP32 scale `d_j` and codes `u_j`. It stores two values, each rounded to FP16 on its own: `a_j = FP16(d_j)` and `t_j = FP16(d_j * sum(u_j))` ([HIP](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-cuda/quantize.cu#L770-L800), [Vulkan](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-vulkan/vulkan-shaders/quantize_q8_1.comp#L80-L116)). The block then adds
 
    `S * sum over j of a_j * dot(q_j, u_j) + B * sum over j of t_j`
 
-   Only the integer products inside a sub-block are independent of order. A single integer sum over all 256 weights, as with Meta's one scale per token, would change the model's numerics; that would be a separate experiment.
+   Use both stored values. `t_j` computed again from `a_j` can differ. Only the integer products inside a sub-block are independent of order. A single integer sum over all 256 weights, as with Meta's one scale per token, would change the model's numerics; that would be a separate experiment.
 2. **Load the shared inputs once.** In Gufo's profile, 16 rows took twice as long as 4 because each row loaded the activations again. Keeping them in local memory and storing 128 weight rows together brought 16 rows down to 70 ms [[18]](../references.md#r18) (E8).
 3. **Start with the FFN**, 78% of the weight bytes.
 4. **Watch spills and occupancy.** In stock HIP a second group of 16 columns spills with ROCm 7.2 [[11]](../references.md#r11). Check the compiled code before trusting a timing.
@@ -240,7 +240,7 @@ What a backend may and may not do is in the [architecture](../architecture.md#bo
 
 **Reference.** Speed and behaviour are compared with the same llama.cpp tag unpatched, and with the patched build with the new code off. We do not claim to match Meta's safetensors.
 
-**Activations.** Meta trained with one INT8 scale per token. llama.cpp does not do that; its integer paths use one per 32 values, on Vulkan also below 9 rows. On one Python text, perplexity was 1.563 with Meta's rounding, 1.521 without, and 1.520 in llama.cpp (reported [[20]](../references.md#r20)). We keep llama.cpp's behaviour.
+**Activations.** Meta trained with one INT8 scale per token. llama.cpp does not do that; its integer paths use one per 32 values. On Vulkan that includes 2 to 8 rows if the driver has fast signed integer dot products. On one Python text, perplexity was 1.563 with Meta's rounding, 1.521 without, and 1.520 in llama.cpp (reported [[20]](../references.md#r20)). We keep llama.cpp's behaviour.
 
 **Text can change with the number of rows.** Our greedy code answers had 4,266 to 4,348 characters for 1,500 tokens, depending on the draft length, while repeats at the same length agreed in token counts and characters. Different summation order in different shaders is a likely reason; we did not trace it. Gufo's kernels give a row the same bits at any width [[18]](../references.md#r18) (E8, E25). That is a goal here, not a promise.
 
@@ -248,8 +248,8 @@ A change must pass this list. Tolerances are measured on stock and fixed **befor
 
 1. **Unpacking** (for a private layout). Every value read back equals ggml's own decoding. Tests with one uneven block, odd tails, views, reload and failed allocation must end in the stock path.
 2. **The path really ran.** Counters are above zero for every supported shape and zero for every refused one. A change that silently falls back must not pass.
-3. **One matrix product**, at 1 to 17 rows, with zeros, extreme codes, uneven sub-block scales and misaligned tensors. Integer dot products equal the scalar reference. The FP32 result stays within a fixed multiple of stock's error against an FP64 sum over the same inputs, plus a small absolute allowance. No NaN or infinity.
-4. **The whole model**, token by token over fixed texts at 2K and 32K. The reference is the GGUF decoded to FP32 and run without activation rounding. (llama.cpp's CPU path is no such reference: for `Q4_K` it rounds activations too.) Mean *and worst* KL divergence, and the largest logit error, stay within the spread that stock shows between row counts. A changed greedy token is accepted only if stock had it as a near-tie.
+3. **One matrix product**, at 1 to 17 rows, with zeros, extreme codes, uneven sub-block scales and misaligned tensors. Activation codes, `a_j` and `t_j` equal a scalar version of that backend's own quantizer, with `a_j` and `t_j` rounded separately; the two backends compute `d_j` differently. Integer dot products equal the scalar reference. The FP32 result stays within a fixed multiple of stock's error against an FP64 sum over the same inputs, plus a small absolute allowance. No NaN or infinity.
+4. **The whole model**, token by token over fixed texts at 2K and 32K. The reference is Hugging Face Transformers [[5]](../references.md#r5) in FP32 on the CPU, with the GGUF's weights as decoded by ggml and no activation rounding. (llama.cpp's own CPU path [rounds activations for `Q4_K`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-cpu/ggml-cpu.c#L320-L325).) Mean KL divergence, worst KL divergence and largest logit error against that reference are each bounded by the worst stock error over all row counts plus an allowance fixed beforehand. A changed greedy token is accepted only if stock's margin between its top two tokens is at most twice the permitted logit error.
 5. **In the server.** Each reply in a batch is compared with the same request alone: two and more slots, cancellation, a rejected first draft, prompt-cache reuse, an image followed by text, tool calls. For HIP, repeatedly, in normal asynchronous mode, with graph capture on and off.
 
 If stock itself fails a test, the release waits until that is understood. Attention is compiled without unsafe floating-point options, which changed greedy output on RDNA 3.5 [[14]](../references.md#r14).
