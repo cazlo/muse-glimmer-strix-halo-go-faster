@@ -1,0 +1,45 @@
+# Build environment for llama.cpp with the HIP backend for gfx1151. Same base image, Ubuntu snapshot and
+# GCC as ../vulkan/Containerfile, plus ROCm from AMD's signed apt repository.
+#
+# Pinned inputs and when they were published:
+#   ubuntu:22.04 (jammy-20261214.1)     2026-12-16
+#   Ubuntu package snapshot             2026-12-16 00:00 UTC
+#   ROCm 10.2.0-2, 16 packages          index signed 2026-11-12, files dated 2026-11-18, release 2026-11-18
+# AMD publishes separate BLAS, SPARSE and SOLVER kernel packages for gfx1151; the other packages are the
+# same for every GPU. 475 MiB to download.
+FROM docker.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+
+ARG SNAPSHOT=20261216T000000Z
+ARG ROCM=10.2.0-2
+
+# AMD's key, primary fingerprint D0F0 04A0 025A 1145 C780 7FCD 0701 EAC4 D5E0 2107
+ADD --checksum=sha256:090a4bf906822c5eb450ae8024b728b9281f2fccb0304641eb75018e4ec6a6dd --chmod=644 \
+    https://stable.repo.amd.com/rocm/gpg/packages.gpg /etc/apt/keyrings/amdrocm.asc
+
+# The base image has no CA certificates, so the first install skips the TLS check.
+# Packages stay verified: apt checks the signed InRelease file and every package hash.
+RUN set -eu; export DEBIAN_FRONTEND=noninteractive; \
+    for suite in jammy jammy-updates jammy-security; do \
+        echo "deb https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT $suite main universe"; \
+    done > /etc/apt/sources.list; \
+    apt-get -o Acquire::https::Verify-Peer=false update; \
+    apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates; \
+    gcc=11.4.0-1ubuntu1~22.04.3; \
+    apt-get install -y --no-install-recommends \
+        g++-11=$gcc gcc-11=$gcc cpp-11=$gcc gcc-11-base=$gcc \
+        libgcc-11-dev=$gcc libstdc++-11-dev=$gcc libasan6=$gcc libtsan0=$gcc \
+        build-essential=12.9ubuntu3 cmake=3.22.1-1ubuntu1.22.04.2 ninja-build=1.10.1-1 \
+        ccache=4.5.1-1 git=1:2.34.1-1ubuntu1.20 libssl-dev=3.0.2-0ubuntu1.31 python3; \
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.asc] https://stable.repo.amd.com/rocm/core/packages/ubuntu2204 stable main" \
+        > /etc/apt/sources.list.d/amdrocm.list; \
+    apt-get update; \
+    set --; for p in base10.2 blas-dev10.2 blas-host10.2 blas10.2-gfx1151 hipblas-common-dev10.2 llvm-dev10.2 llvm10.2 \
+        math-common10.2 profiler-base10.2 runtime-dev10.2 runtime10.2 solver-host10.2 solver10.2-gfx1151 \
+        sparse-host10.2 sparse10.2-gfx1151 sysdeps10.2; do set -- "$@" "amdrocm-$p=$ROCM"; done; \
+    apt-get install -y --no-install-recommends "$@"; \
+    dpkg-query -W -f '${Package} ${Version}\n' > /toolchain.txt; \
+    { grep '^Date:' /var/lib/apt/lists/*amd.com*InRelease; \
+      apt-cache show "$@" | awk '/^Package:/{p=$2} /^Version:/{v=$2} /^SHA256:/{print $2, p, v}'; } > /rocm-packages.txt; \
+    rm -rf /var/lib/apt/lists/*
+
+ENV ROCM_PATH=/opt/rocm/core-10.2 HIP_PLATFORM=amd HIPCXX=/opt/rocm/core-10.2/lib/llvm/bin/clang++

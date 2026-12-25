@@ -20,6 +20,7 @@ All sources were opened on 2026-12-24 or 2026-12-25 unless listed under [sources
 | ---: | --- | --- | --- | --- | --- |
 | <a id="r1"></a>1 | [Draft length on stock Vulkan](../results/2026-12-24-draft-length/README.md); [summary and earlier baseline](design/muse-glimmer-1.5-gfx1151.md#measurements) | This project | 2026-12-24 | MIT | Raw data, prompts and script. The earlier baseline is published as a table only |
 | <a id="r60"></a>60 | [Vulkan prototype](../results/2026-12-25-vulkan-prototype/README.md) | This project | 2026-12-25 | MIT | Step times, speed on 21 prompts, single products, what was tried |
+| <a id="r62"></a>62 | [Stock HIP baseline](../results/2026-12-25-hip-baseline/README.md) | This project | 2026-12-25 | MIT | Stock HIP against both Vulkan builds, the split of a step, HIP limits |
 
 ### Model
 

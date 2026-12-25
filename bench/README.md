@@ -8,6 +8,9 @@ Python 3 standard library only. Each script explains its arguments at the top. T
 | `text.py`, then `text_table.py`, `gain_ci.py` or `gain_table.py` (old prompts only) | Fixed prompts to the end of the answer: tok/s per prompt, paired gains per pass, or gains with a bootstrap interval over prompts. `prompts.py` is the set for choosing settings, `prompts_new.py` the set for the result |
 | `long.py`, then `long_table.py` | Two tasks over a source file of llama.cpp b13489, about 2K or 32K tokens: ms per step, tok/s and reading speed behind long prompts. The source tree can be `work/src` from our [build](../packaging/vulkan/README.md) |
 | `variants.py` | Settings against each other on single matrix products, with the paths taken and a comparison of the values. Needs patches 0004 and 0006 of the [series](../patches/vulkan/README.md) |
+| `pair_ci.py` | Any two settings from `text.py` against each other: gain per prompt with a bootstrap interval, and all tokens divided by all time |
+| `watch.py` | Runs a HIP job, looks for progress and for GPU messages in the kernel log, and freezes the runner instead of killing a hung server |
+| `step_split.py` | Splits a drafted step on HIP into its parts, from a rocprofv3 kernel trace |
 | `perf_table.py` | Median and spread of repeated `test-backend-ops perf` runs as CSV |
 | `draftlog.py`, then `pipeline_table.py` or `inmodel_table.py` | One logged run: with `GGML_VK_LOG_MUL_MAT=1` the pipelines (needs patch 0006), with `GGML_VK_PERF_LOGGER=1` the times inside the model |
 
