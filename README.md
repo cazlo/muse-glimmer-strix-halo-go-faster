@@ -2,7 +2,7 @@
 
 Work towards running Meta's Muse Glimmer 1.5 30B faster on AMD Strix Halo and Gorgon Halo (`gfx1151`) in llama.cpp's `llama-server`, with [Lemonade](https://github.com/lemonade-sdk/lemonade) as the first supported way to use it.
 
-**Status, 2026-12-24: design and first measurements.** There is no kernel, patch or release yet. Two tracks are planned: a fix for the Vulkan backend, which ships first, and a HIP path, which starts once other engines have been measured on the same machine. Whether each builds its own code, ports existing code or contributes upstream depends on [measurements](docs/roadmap.md#m1-measurement).
+**Status, 2026-12-24: design and first measurements.** There is no kernel, patch or release yet. Two tracks are planned: a fix for the Vulkan backend, which ships first, and a HIP path, which may start now with a source study. Whether each builds its own code, ports existing code or contributes upstream depends on [measurements](docs/roadmap.md#m1-measurement) of stock llama.cpp, reported numbers from other engines and reading their MIT source.
 
 It is for people with a Ryzen AI Max+ 395 (Radeon 8060S) or Ryzen AI Max+ PRO 495 (Radeon 8065S) on Linux who run this model with its DFlash-2 drafter, one request at a time, and want an ordinary llama.cpp server with vision and tool calls.
 
@@ -62,7 +62,7 @@ Lemonade also offers two llama.cpp forks tuned for this chip, `llamacpp:halobox`
 
 Fast HIP kernels for this model on `gfx1151` are not new. What we found missing:
 
-- **Measurements on Gorgon Halo**, and one comparison of stock Vulkan, stock HIP and the engines above with the same prompts on the same machine.
+- **Measurements on Gorgon Halo**, comparing stock Vulkan and stock HIP with the same prompts on the same machine. Running the other engines above is outside the scope of this project's measurements; we use their published numbers (marked as reported, with their hardware) and read their MIT source.
 - **Fast checking of long drafts on Vulkan**, without a ROCm install. Upstream is working on it; b13508 was faster here, but not enough.
 - **The speed inside `llama-server`**, from Meta's own GGUF files, with vision, tool calls and other models still working.
 
