@@ -1,118 +1,113 @@
 # Architecture
 
-Status: plan, 2026-12-24. Only the documents exist. Two tracks are planned, Vulkan first and then HIP ([roadmap](roadmap.md)). Parts marked *with code* are needed only once a track ships its own code and not just settings for an upstream build.
-
-## Principles
+Status: plan, 2026-12-24. Only the documents and the first results exist. The order of work is in the [roadmap](roadmap.md).
 
 - llama.cpp stays the engine. This project adds as little as possible to it.
-- Users need no converted weights, no boot parameters and no launcher.
-- Anything that is not covered or not sure falls back to stock code and says so in the log.
+- Whatever is not covered, or not certain, runs through stock code and says so in the log.
 - One person must be able to maintain it.
 
 ## Components
 
 | Component | Purpose | When |
 | --- | --- | --- |
-| `bench/` | Fixed public prompts, a runner for any OpenAI-compatible server, result format, comparison report | M1 |
-| `results/` | Raw results as JSON, one file per run | M1 |
-| `profiles/` | Tested settings per backend and build, for `llama-server` and Lemonade | M1 |
-| `patches/` | A short patch series on one pinned llama.cpp tag | *with code* |
-| `reference/` | CPU code for unpacking and one matrix product, used by tests | *with code* |
-| `packaging/` | Release archive, manifest, self-test, container image | *with code* |
+| `results/` | Prompts, runner and raw results per session | now |
+| `bench/` | Runner for any OpenAI-compatible server, comparison report | M1 |
+| `profiles/` | Tested settings per backend and build | M1 |
+| `patches/vulkan/`, `patches/hip/` | Two short patch series on one pinned llama.cpp tag | V1, H1 |
+| `reference/` | CPU code for unpacking and one matrix product, one set of test vectors for both backends | V1 |
+| `packaging/` | Archive, manifest, self-test, later a container | V1 |
 
 ## Boundary to llama.cpp and ggml
 
-llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, HTTP server, vision and tool calls. A patch may touch one ggml backend only: its matrix kernels, the choice between them, and the private layout of weights in GPU memory.
+llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, HTTP server, vision and tool calls. A patch may touch one ggml backend: its matrix kernels, the choice between them, and a private copy of the weights in GPU memory.
 
-A fast path runs only if all of these hold, and is checked before the work is submitted:
+**Two kinds of change.** A better tile size or choice of path works on ordinary `Q4_K` and needs no special checks beyond llama.cpp's own. A specialised kernel that relies on this model's uniform blocks needs these:
 
-- the GPU is one the code was tested on, at first only `gfx1151`;
-- type, shape, row count, strides and alignment are supported;
-- the tensor holds model weights that do not change, and every block passed the check for equal scales and offsets.
+- It accepts a tensor only after checking *every* block of it: equal scale and minimum codes in all eight sub-blocks, and type, shape, strides, alignment, GPU and operation. One bad block rejects the whole tensor, because a kernel cannot switch layout in the middle of a matrix.
+- The original tensor stays available to everything else that reads it: other kernels, views, copies and reading back.
+- A packed copy belongs to its allocation. It is dropped when the tensor is written, reused or freed. If there is no memory for it, the stock path runs.
+- All checks happen before the work is submitted. After a GPU error the request fails and is not silently retried.
+- If something the kernel depends on cannot be seen at the backend boundary, such as the number of slots, the kernel is off for that configuration.
 
-Otherwise the stock path runs. An environment variable switches the new code off, so one binary can compare both. The log reports how often each path ran. After a GPU error the request fails; it is not retried silently.
+An environment variable turns the new code off, so one binary can compare both. Counters report how often each path ran.
 
-**Weights.** Input is Meta's GGUF, unchanged. If a kernel needs another order, the backend rearranges the weights while loading. The llama.cpp loader reads GGUF only; reading Meta's INT4 safetensors would be a project of its own.
+**Weights.** Input is Meta's GGUF, unchanged.
 
-**Two backends.** Each track has its own patch series, against the same llama.cpp tag, and either can be released without the other.
-
-- *Vulkan* needs no ROCm install, and upstream is working on this very problem [[13]](references.md#r13). Improvements there also reach other models and other RDNA 3 chips.
-- *HIP* gives direct control over instructions and local memory. The fastest published results we found for this model on this chip use it [[17]](references.md#r17).
-
-They share the benchmark, the CPU reference, the correctness list and the release gate. llama.cpp also has an experimental AMD backend, [`ggml-hrx`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-hrx), which Lemonade ships as `llamacpp-hrx`. It is not a track, but M1 may show that it deserves a look.
+**Sharing between backends.** The layout description, CPU reference, test vectors, correctness list and benchmark are shared. Kernel code is not: no single source serves both well, and the tuning differs. llama.cpp also has an experimental AMD backend, [`ggml-hrx`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-hrx), which Lemonade ships as `llamacpp-hrx`. It is not a track.
 
 ## Delivery
 
-In this order. Each step starts only when the one before works.
+### 1. Release archive
 
-### 1. Release asset
+A complete Linux `llama-server` build, tied to one llama.cpp tag, one archive per backend, for example `<name>-v0.1.0-b13709-vulkan-linux-x64.tar.gz`.
 
-A complete Linux `llama-server` build, tied to one llama.cpp tag, one archive per backend: for example `<name>-v0.1.0-b13709-vulkan-linux-x64.tar.gz`. If an upstream Vulkan build is already fast enough, the first Vulkan release is only a profile that names that build; Lemonade can be told to use a given llama.cpp tag [[42]](references.md#r42).
-
-- **Lemonade.** `llamacpp.rocm_bin` and `llamacpp.vulkan_bin` accept a folder [[42]](references.md#r42). Lemonade v2026.52.0 documents this, so no change to it is needed:
+- **Plain `llama-server`:** start the binary. llama-swap and other launchers work the same way.
+- **Lemonade:** `llamacpp.vulkan_bin` and `llamacpp.rocm_bin` accept an absolute folder [[47]](references.md#r47). This affects every model on that backend. **Untested:**
 
   ```bash
-  # untested
-  lemonade config set llamacpp.vulkan_bin=/opt/<name>   # or llamacpp.rocm_bin for the HIP build
+  lemonade config set llamacpp.vulkan_bin=/opt/glimmer-vulkan
+  lemonade config set llamacpp.vulkan_bin=builtin   # back to Lemonade's own build
   ```
 
-  Install under `/opt`: the packaged system service cannot see `/home`. The path applies to every model that uses that backend; the choice of backend is per model.
-- **Plain `llama-server`.** The same binary, started directly. llama-swap and any other tool that launches `llama-server` work the same way.
+  Users check the checksum and attestation before unpacking. The folder must be readable by the service; the packaged one cannot see `/home`.
 
-**HIP build and packaging: to be decided**, see the [roadmap](roadmap.md#h2-hip-release). One constraint is known: on its stable ROCm channel, Lemonade puts its own ROCm folders before ours in the library path, so a HIP build may run on a ROCm version we did not test [[43]](references.md#r43).
+Lemonade updates do not update this build and may pass options that an older build does not know.
 
-A risk for both backends, to be tested before the first release:
+We will not ship a lone `libggml-hip.so` or `libggml-vulkan.so`. The loader compares one version number, which stayed at 3 while structures changed ([418f905a](https://github.com/ggml-org/llama.cpp/commit/418f905a4efe910d2a75636bbe65d48eca38790a), [ea722948](https://github.com/ggml-org/llama.cpp/commit/ea722948146befb23c9529c1ec7f59fb2f34911f)). A mismatched library can load and then misbehave.
 
-- Lemonade updates do not update this build, and may pass options that an older build does not know.
+### 2. Container image, 3. Lemonade backend
 
-**We will not ship only `libggml-hip.so`.** The loader compares one version number, which has stayed at 3 while structures changed: [418f905a](https://github.com/ggml-org/llama.cpp/commit/418f905a4efe910d2a75636bbe65d48eca38790a), [ea722948](https://github.com/ggml-org/llama.cpp/commit/ea722948146befb23c9529c1ec7f59fb2f34911f). A mismatched library can load and then misbehave.
+The container holds the same files, pinned by digest. It follows the archive, and is the form Lemonade uses for contributed builds.
 
-### 2. Container image
+Lemonade accepts contributed "guest" backends after an approved proposal with a hardware test plan and a maintenance plan; most must be sandboxed [[50]](references.md#r50). The model is the `halobox` backend [[51]](references.md#r51). A person writes the proposal [[52]](references.md#r52).
 
-The same files as an image, pinned by digest. It matters most for HIP, on systems where a ROCm install is unwelcome, and it is the form Lemonade uses for contributed builds. The base image is part of the open HIP decision.
+## HIP build
 
-### 3. Lemonade backend
+A plan from published files and documentation. Nothing has been built yet.
 
-Lemonade accepts backends maintained by contributors as "guest" backends. It asks for an approved proposal with a hardware test plan and a maintenance plan; builds that are not an industry standard must be sandboxed [[45]](references.md#r45). The model to follow is the `halobox` container backend, another llama.cpp build for this chip [[46]](references.md#r46). The proposal must be written by a person [[47]](references.md#r47).
+| Decision | Reason |
+| --- | --- |
+| Compile only llama.cpp, for `gfx1151` only; take ROCm from AMD | ROCm from source brings nothing unless its runtime needs a patch. A comparable public build took 23 minutes on a GitHub runner [[43]](references.md#r43) |
+| ROCm 10.2.0 from AMD's signed apt repository, exact versions and hashes pinned | It has separate `gfx1151` packages: 475 MiB for 16 packages, 3.8 GiB installed [[40]](references.md#r40), against 9.0 GiB compressed for AMD's image for all GPUs [[41]](references.md#r41). AMD's matrix lists the Ryzen AI Max+ 395 and the PRO 495 [[42]](references.md#r42) |
+| Builder: plain `ubuntu:22.04`, pinned by digest | Its older glibc lets one build run on Ubuntu 24.04 and Fedora 45 (expected, to be tested) |
+| ROCm libraries beside `llama-server` | No ROCm install for the user, and one tested version |
+| Set `RPATH`, not `RUNPATH`, on our files | On its stable ROCm channel Lemonade puts its own ROCm folders first in `LD_LIBRARY_PATH` [[48]](references.md#r48), which beats `RUNPATH`. AMD's HIP library uses `RPATH`. The self-test prints which libraries were loaded |
+| Keep `libamd_comgr`, 161 MiB unpacked | The HIP runtime lists it as a required library, even with kernels compiled in advance |
+| Remove the link to hipBLAS and rocBLAS, **if** a log shows that target, drafter and vision never call them | b13489 requires both at build time ([`CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/b4db4ebf88c515e9d525c4065748741e0912e829/ggml/src/ggml-hip/CMakeLists.txt#L47-L48)), and they pull in several hundred MiB; one library alone is 223 MiB unpacked. An operation that needs BLAS must then be refused, not computed wrongly. If any part does call them, they stay |
 
-General improvements go to llama.cpp instead. Each one merged there makes this project smaller, which is the intention.
+The archive carries the licence texts of all ROCm parts. Two of them, libelf and libnuma, are LGPL: they stay separate shared files, with a pointer to their source.
+
+**The queue stall.** An open report says that `gfx1151` compute queues can stop with work pending: no log entry, the GPU shows 100% busy, and the host waits forever [[44]](references.md#r44). Its reproducer runs 4-bit WMMA matrix products with short pauses and stalls about every 10 seconds. A second report shows the same symptom while reading a 128K prompt [[45]](references.md#r45). AMD had not answered the first by 2026-12-24, and no ROCm version is known to be free of it. So a HIP release needs:
+
+- **A watchdog** that notices a queue without progress, fails the request with a clear message and logs it. The report says that remapping the queue frees it without root; that is a candidate for recovery, to be tested. Killing a stalled process can wedge the GPU, so the watchdog must not do that.
+- **A soak test** of at least 8 hours on real hardware, with short generations, random pauses of 0 to 100 ms, and prompts of 100K tokens and more. Pass: no wrong output, and no stall that the watchdog misses. Every stall is counted and published.
+
+The reproducer is in an AGPL project. We write our own test.
 
 ## Testing without the hardware
 
-GitHub's hosted runners have no AMD GPU. They can check:
+GitHub's hosted runners have no AMD GPU. They can check that patches apply and compile, that packing and unpacking match ggml's own decoding, that tile indexing matches a plain matrix product, that unsuitable tensors are refused, register use and spills of the HIP kernels, archive contents, licences, links, and private details in the diff.
 
-| Check | Catches |
-| --- | --- |
-| Patches apply to the pinned tag; build for `gfx1151` succeeds | Drift, compile errors |
-| CPU round trip: pack, unpack, compare with ggml's own decoding | Layout errors |
-| CPU simulation of tile and lane indexing against a plain matrix product | Off-by-one and tail errors |
-| Refusal tests: wrong type, shape, alignment, uneven block | Missing fallbacks |
-| Register count and spills in the compiled kernels | Slow or spilling code |
-| Archive contents, licences, library paths | Packaging errors |
-| Links, and a search for private details in the diff | Hygiene |
-
-They cannot show that a kernel is correct on the GPU, or fast. No release may rest on these checks alone. No personal machine is attached as a runner for pull requests from others.
+They cannot show that a kernel is correct on the GPU, or fast, or how the user's Vulkan driver compiles a shader. No release rests on them alone. No personal machine is attached as a runner for pull requests from others.
 
 ## Release gate
 
-A release is published only if all of this passes on real hardware. Strix Halo and Gorgon Halo are claimed separately; an untested one is marked "untested".
+Everything below passes on real hardware, for both backends. Strix Halo and Gorgon Halo are claimed separately; one that was not tested is marked "untested".
 
-1. The checks above.
-2. The [correctness list](design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness) of the design.
-3. Speed: at least 10% faster than the best stock setting of the same llama.cpp tag, as a paired median, on the same backend, with the 95% interval above zero and no prompt group more than 5% slower.
-4. The same request through Lemonade and through plain `llama-server`, with the executable, version and options verified in both.
-5. 15 minutes under load without errors, with clocks and package power recorded.
+1. The hardware-free checks.
+2. The [correctness list](design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness).
+3. At least 10% faster than the control, without a regression, by the [roadmap's rules](roadmap.md#how-speed-is-judged). The report also gives the speed against b13489.
+4. The same request through Lemonade and through plain `llama-server`, with executable, version, libraries and options verified; and a second model that runs through stock code.
+5. 15 minutes under load without errors, with clocks and package power recorded. For HIP, also the watchdog and soak test above.
 
-Each release contains the archive, `SHA256SUMS`, build provenance ([GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)), a manifest (llama.cpp commit, patch hashes, driver or ROCm version), all licences, and the test record as JSON. Provenance shows where a file was built, not that it works.
+A release contains the archive, `SHA256SUMS`, [build provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), a manifest with all versions and patch hashes, licences, and the test record as JSON. A self-test lets users check their GPU, libraries, a few products against the CPU, and the speed with the new code on and off. Its report holds no host name, user name or path.
 
-A self-test in the archive lets users check GPU, kernel version, loaded libraries, a few products against the CPU, and speed with the new code on and off. Its report contains no host name, user name or path.
+## Out of scope for the first releases
 
-## Out of scope for the first release
-
-- Several GPUs, Windows, and GPUs other than `gfx1151`; other RDNA 3 chips may follow on Vulkan
-- Other models, as a promise; they must keep working through stock code
-- New weight files or a new GGUF type
+- Windows, several GPUs, and GPUs other than `gfx1151`
+- Promises about other models; they must keep working through stock code
+- New weight files or GGUF types
 - Draft trees, a new KV cache, sampling on the GPU
-- Fast paths for vision or for several requests at once; both must work through stock code
+- Fast paths for vision or several requests at once; both must work through stock code
 - Changes to firmware, BIOS, boot parameters or the chat template
-- LM Studio and Ollama: neither documents a setting for a custom `llama-server` [[49]](references.md#r49) [[50]](references.md#r50). vLLM and SGLang are separate engines.
+- LM Studio and Ollama, whose documentation and code show no setting for a custom `llama-server` [[54]](references.md#r54) [[55]](references.md#r55); vLLM and SGLang, which are separate engines
