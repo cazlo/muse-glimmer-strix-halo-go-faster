@@ -1,0 +1,731 @@
+From 4844d50626dab92b663881bdd25cd7e100bf2953 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:21:50 -0800
+Subject: [PATCH] speculative: optional temperature table for sampled DFlash2
+ drafts
+
+--spec-draft-temp-table draws the draft at a multiple of the request's
+temperature, by position and by the score gap of the two best candidates, and
+takes the best candidate where the gap is large; default was fitted for
+Glimmer 1.5 at temperature 1. The walk over the lattice is a function of its
+own now, and q is always the distribution that was drawn from. Without a
+table nothing changes.
+
+The server warns at startup when a table is given but unused (greedy sampling,
+another drafter, or --spec-draft-p-min above 0).
+
+Assisted-by: Claude Opus 5.6
+Assisted-by: Gemini 4 Neon
+---
+ common/arg.cpp                      |  11 ++
+ common/common.h                     |  10 ++
+ common/speculative.cpp              | 215 +++++++++++++++++++++-------
+ common/speculative.h                |  25 ++++
+ docs/speculative.md                 |   7 +
+ tests/test-spec-draft-rejection.cpp | 197 ++++++++++++++++++++++---
+ tools/cli/README.md                 |   1 +
+ tools/server/README.md              |   1 +
+ tools/server/server-context.cpp     |  13 ++
+ 9 files changed, 409 insertions(+), 71 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 15c6fd6d9..b29a54ed0 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4407,6 +4407,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             }
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
++    add_opt(common_arg(
++        {"--spec-draft-temp-table"}, "{default,TABLE}",
++        "with --spec-draft-sampling probabilistic and draft-dflash2: temperature of the draft, as a multiple of the request's, by position and by "
++        "the score gap between the two best candidates (over the request's temperature). TABLE has rows POSITION:TEMP@GAP,TEMP@GAP,... separated by ';', "
++        "each for this draft position and later ones: TEMP while the gap is below GAP, the best candidate from the last GAP on; "
++        "default was fitted for Glimmer 1.5 at temperature 1. "
++        "The output has the same distribution with any table (default: unused, the draft is sampled at the request's temperature)",
++        [](common_params & params, const std::string & value) {
++            params.speculative.draft.temp_table = common_speculative_parse_temp_table(value);
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_TEMP_TABLE"));
+     add_opt(common_arg(
+         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
+         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
+diff --git a/common/common.h b/common/common.h
+index 57c1e6f95..2253bd144 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -346,6 +346,13 @@ struct common_params_model {
+     }
+ };
+ 
++// one row of the temperature table for sampled drafts, see --spec-draft-temp-table
++struct common_spec_draft_temp {
++    int32_t pos = 1; // from this draft position on, 1 is the first drafted token
++
++    std::vector<std::pair<float, float>> steps; // { gap, temp }, gaps ascending: temp while the score gap is below, greedy from the last gap on
++};
++
+ // draft-model-based speculative decoding parameters
+ struct common_params_speculative_draft {
+     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+@@ -358,6 +365,9 @@ struct common_params_speculative_draft {
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+ 
++    // probabilistic, draft-dflash2: draft temperature by position and by the lead of the best candidate, relative to the request's (empty = the request's)
++    std::vector<common_spec_draft_temp> temp_table;
++
+     common_params_model mparams;
+ 
+     llama_context * ctx_tgt = nullptr;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 0f416ca7c..937918cef 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -18,6 +18,7 @@
+ #include <fstream>
+ #include <iomanip>
+ #include <map>
++#include <numeric>
+ #include <random>
+ #include <cinttypes>
+ 
+@@ -31,6 +32,9 @@
+ #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
+ #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
+ 
++// fitted for the DFlash2 drafter of Glimmer 1.5 at temperature 1: later positions need sharper drafts, and the best candidate is right where the gap is large
++#define SPEC_DRAFT_TEMP_TABLE_DEFAULT "1:0.8@0.5,0.9@2.5,0.8@5;2:0.7@0.5,0.8@2.5;4:0.6@0.5,0.7@2.5;7:0.5@1.2,0.3@2.5"
++
+ // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
+ // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+ static void spec_retune(
+@@ -1704,6 +1708,151 @@ public:
+     }
+ };
+ 
++std::vector<common_spec_draft_temp> common_speculative_parse_temp_table(const std::string & value) {
++    auto number = [](const std::string & text) {
++        size_t pos = 0;
++        const float x = std::stof(text, &pos);
++        if (pos != text.size() || !std::isfinite(x) || x <= 0.0f) {
++            throw std::invalid_argument("invalid number: " + text);
++        }
++        return x;
++    };
++
++    std::vector<common_spec_draft_temp> table;
++    for (const auto & text : string_split<std::string>(value == "default" ? SPEC_DRAFT_TEMP_TABLE_DEFAULT : value, ';')) {
++        const size_t colon = text.find(':');
++        if (colon == std::string::npos) {
++            throw std::invalid_argument("expected POSITION:TEMP@GAP,...");
++        }
++
++        common_spec_draft_temp row;
++        const float pos = number(text.substr(0, colon));
++        if (pos > 65536.0f) {
++            throw std::invalid_argument("position is too high");
++        }
++        row.pos = (int32_t) pos;
++        if ((float) row.pos != pos || row.pos != (table.empty() ? 1 : std::max(row.pos, table.back().pos + 1))) {
++            throw std::invalid_argument("positions have to start at 1 and to rise");
++        }
++
++        for (const auto & step : string_split<std::string>(text.substr(colon + 1), ',')) {
++            const size_t at = step.find('@');
++            if (at == std::string::npos) {
++                throw std::invalid_argument("expected TEMP@GAP");
++            }
++            const float temp = number(step.substr(0, at));
++            const float gap  = number(step.substr(at + 1));
++            if (!row.steps.empty() && gap <= row.steps.back().first) {
++                throw std::invalid_argument("gaps have to rise");
++            }
++            row.steps.emplace_back(gap, temp);
++        }
++        table.push_back(std::move(row));
++    }
++    return table;
++}
++
++// draft temperature at a position (1 is the first drafted token), 0 = greedy
++static float spec_draft_temp(const std::vector<common_spec_draft_temp> & table, int32_t pos, float gap) {
++    size_t i = table.size() - 1;
++    while (i > 0 && table[i].pos > pos) {
++        --i;
++    }
++    for (const auto & [below, temp] : table[i].steps) {
++        if (gap < below) {
++            return temp;
++        }
++    }
++    return 0.0f;
++}
++
++void common_speculative_walk_lattice(
++        const float * lattice,
++        size_t        stride,
++        int32_t       n,
++        int32_t       top_k,
++        float         p_min,
++        float         temp,
++        const std::vector<common_spec_draft_temp> & temp_table,
++        std::mt19937                              * rng,
++        llama_tokens                              & result,
++        std::vector<std::vector<llama_token_data>> * result_q) {
++    GGML_ASSERT(!rng || result_q);
++
++    std::vector<float>   probs(top_k);
++    std::vector<int32_t> sorted_idx(top_k);
++
++    int32_t predecessor = 0;
++    for (int32_t i = 0; i < n; ++i) {
++        const float * row    = lattice + (size_t) i * stride;
++        const float * scores = row + top_k + (size_t) predecessor * top_k;
++
++        const int32_t best = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
++
++        // probs = softmax(scores / t), returns 1 / sum(exp((s_k - s_max) / t)), the probability of the best candidate
++        auto softmax = [&](float t) {
++            float sum = 0.0f;
++            for (int32_t k = 0; k < top_k; ++k) {
++                probs[k] = std::exp((scores[k] - scores[best]) / t);
++                sum += probs[k];
++            }
++            for (int32_t k = 0; k < top_k; ++k) {
++                probs[k] /= sum;
++            }
++            return 1.0f / sum;
++        };
++
++        predecessor = best;
++
++        // p_min judges the draft as it is without the table
++        if ((p_min > 0.0f || rng) && softmax(temp) < p_min) {
++            break;
++        }
++
++        if (rng) {
++            if (!temp_table.empty()) {
++                float second = -INFINITY;
++                for (int32_t k = 0; k < top_k; ++k) {
++                    if (k != best) {
++                        second = std::max(second, scores[k]);
++                    }
++                }
++
++                // relative to the request's temperature: another temperature is the same as other scores
++                const float t = spec_draft_temp(temp_table, i + 1, (scores[best] - second) / temp) * temp;
++                if (t > 0.0f) { // also 0 if the product is too small for a float
++                    softmax(t);
++                } else {
++                    // greedy: the draft is certain, so is q
++                    std::fill(probs.begin(), probs.end(), 0.0f);
++                    probs[best] = 1.0f;
++                }
++            }
++
++            // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
++            std::iota(sorted_idx.begin(), sorted_idx.end(), 0);
++            std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
++
++            // a round-off overshoot keeps the argmax, which has q > 0
++            double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng);
++            for (const int32_t k : sorted_idx) {
++                u -= probs[k];
++                if (u < 0.0) {
++                    predecessor = k;
++                    break;
++                }
++            }
++
++            auto & q = result_q->emplace_back();
++            q.reserve(top_k);
++            for (int32_t k = 0; k < top_k; ++k) {
++                q.push_back({ (llama_token) row[k], scores[k], probs[k] });
++            }
++        }
++        result.push_back((llama_token) row[predecessor]);
++    }
++}
++
+ // DFlash2: walks the lattice of the selector over the top-k candidates of the block
+ struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+     int32_t selector_top_k = 0;
+@@ -1803,58 +1952,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+             }
+ 
+-            std::vector<float>   probs;
+-            std::vector<int32_t> sorted_idx;
+-
+-            int32_t predecessor = 0;
+-            for (int32_t i = 1; i < n_block_tokens; ++i) {
+-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+-                const int32_t top_k = selector_top_k;
+-                const float * scores = row + top_k + (size_t) predecessor * top_k;
+-
+-                predecessor = (int32_t) std::distance(scores,
+-                        std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
+-                    // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+-                    probs.resize(top_k);
+-                    float sum = 0.0f;
+-                    for (int32_t k = 0; k < top_k; ++k) {
+-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+-                        sum += probs[k];
+-                    }
+-                    if (1.0f / sum < params.p_min) {
+-                        break;
+-                    }
+-                    for (int32_t k = 0; k < top_k; ++k) {
+-                        probs[k] /= sum;
+-                    }
+-                }
+-                if (sample) {
+-                    // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
+-                    sorted_idx.resize(top_k);
+-                    for (int32_t k = 0; k < top_k; ++k) {
+-                        sorted_idx[k] = k;
+-                    }
+-                    std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+-
+-                    // a round-off overshoot keeps the argmax, which has q > 0
+-                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
+-                    for (const int32_t k : sorted_idx) {
+-                        u -= probs[k];
+-                        if (u < 0.0) {
+-                            predecessor = k;
+-                            break;
+-                        }
+-                    }
+-
+-                    auto & q = dp.result_q->emplace_back();
+-                    q.reserve(top_k);
+-                    for (int32_t k = 0; k < top_k; ++k) {
+-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+-                    }
+-                }
+-                result.push_back((llama_token) row[predecessor]);
+-            }
++            common_speculative_walk_lattice(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_block_tokens - 1, selector_top_k,
++                    params.p_min, temp, params.temp_table, sample ? &dflash2_rng[seq_id] : nullptr, result, dp.result_q);
+ 
+             if (result.size() < (size_t) params.n_min) {
+                 result.clear();
+@@ -3152,6 +3251,16 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
+     return n_max;
+ }
+ 
++bool common_speculative_has_type(const common_speculative * spec, enum common_speculative_type type) {
++    if (spec == nullptr) {
++        return false;
++    }
++
++    return std::any_of(spec->impls.begin(), spec->impls.end(), [type](const auto & impl) {
++        return impl->type == type;
++    });
++}
++
+ std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {
+     const bool has_length = spec->synth_len != -1.0;
+     const bool has_rates  = !spec->synth_rates.empty();
+@@ -3559,7 +3668,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+     });
+ 
+     if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
+-        LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
++        LOG_WRN("%s: --spec-draft-p-min %.2f is set with --spec-draft-sampling probabilistic: the server falls back to greedy drafts (set it to 0 to sample drafts)\n",
+                 __func__, (double) params.draft.p_min);
+     }
+ 
+diff --git a/common/speculative.h b/common/speculative.h
+index ab2aeae61..93f15ef90 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -3,6 +3,10 @@
+ #include "llama.h"
+ #include "common.h"
+ 
++#include <random>
++#include <string>
++#include <vector>
++
+ struct common_speculative;
+ 
+ // comma separated list the provided types
+@@ -29,6 +33,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
+ // return the max number of draft tokens from the initialized implementations
+ int32_t common_speculative_n_max(const common_speculative * spec);
+ 
++// true if an implementation of the given type is active in spec
++bool common_speculative_has_type(const common_speculative * spec, enum common_speculative_type type);
++
+ // validate and resolve the unconditional synthetic acceptance rates
+ std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
+ 
+@@ -49,6 +56,24 @@ common_speculative_output_limits common_speculative_get_output_limits(
+ // return true if the target and draft models have compatible vocabs
+ bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
+ 
++// "default", or rows separated by ';', each POSITION:TEMP@GAP,TEMP@GAP,... - see --spec-draft-temp-table; throws std::invalid_argument
++std::vector<common_spec_draft_temp> common_speculative_parse_temp_table(const std::string & value);
++
++// walks a DFlash2 lattice of n rows, each with the ids of top_k candidates and top_k x top_k scores (candidate b after candidate a of the row before)
++// without rng: the best candidate of every row; with rng: draws at temp, or by the table if it is not empty, and
++// result_q gets exactly the distribution each token was drawn from
++void common_speculative_walk_lattice(
++        const float * lattice,
++        size_t        stride,
++        int32_t       n,
++        int32_t       top_k,
++        float         p_min,
++        float         temp,
++        const std::vector<common_spec_draft_temp> & temp_table,
++        std::mt19937                              * rng,
++        llama_tokens                              & result,
++        std::vector<std::vector<llama_token_data>> * result_q);
++
+ common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
+ 
+ void common_speculative_free(common_speculative * spec);
+diff --git a/docs/speculative.md b/docs/speculative.md
+index 10dda86e8..b2e66fffd 100644
+--- a/docs/speculative.md
++++ b/docs/speculative.md
+@@ -104,6 +104,13 @@ and the target verifies it by rejection sampling. The server does this only with
+ logit biases are fine), without `--spec-draft-p-min`, and with a target that can take back a draft without a checkpoint. Other
+ requests get greedy drafts, and the log says why.
+ 
++The selector's scores are not calibrated for that temperature. `--spec-draft-temp-table default` (fitted for Glimmer 1.5 at temperature 1) draws sharper drafts, more so at
++later positions, and takes the best candidate where its score is far ahead of the second. The target verifies against the
++distribution that was really drawn from, so the output keeps its distribution with any table. A table has one row per range of
++draft positions, `POSITION:TEMP@GAP,TEMP@GAP,...`, separated by `;`: `1:0.8@3.5;4:0.5@2,0.3@4` draws the first three tokens at 0.8
++times the request's temperature while the gap is below 3.5, the later ones at 0.5 below a gap of 2 and at 0.3 below 4, and takes
++the best candidate everywhere else.
++
+ See:
+ 
+ - #27816, #30663
+diff --git a/tests/test-spec-draft-rejection.cpp b/tests/test-spec-draft-rejection.cpp
+index 55f8fe175..8a9776fd4 100644
+--- a/tests/test-spec-draft-rejection.cpp
++++ b/tests/test-spec-draft-rejection.cpp
+@@ -24,6 +24,7 @@
+ #include <memory>
+ #include <numeric>
+ #include <random>
++#include <stdexcept>
+ #include <string>
+ #include <vector>
+ 
+@@ -136,8 +137,10 @@ static double compare(const std::map<seq_t, std::pair<int, int>> & counts) {
+ struct test_case {
+     std::string            name;
+     common_params_sampling sampling;
+-    std::vector<dist_t>    q;          // what the drafts are drawn from
+-    std::vector<dist_t>    q_reported; // what the check is told, empty = the same
++    size_t                 n_draft = 0;
++
++    // makes a draft and tells what it was drawn from
++    std::function<void(std::mt19937 & rng, llama_tokens & draft, std::vector<dist_t> & q)> make_draft;
+ };
+ 
+ struct fixture {
+@@ -154,8 +157,7 @@ struct fixture {
+     }
+ 
+     double run(const test_case & c, int n_trials, double & n_accepted, int & n_after_eog) const {
+-        const size_t n_draft = c.q.size();
+-        const auto & q_told  = c.q_reported.empty() ? c.q : c.q_reported;
++        const size_t n_draft = c.n_draft;
+ 
+         std::vector<int> idxs(n_draft + 1);
+         std::iota(idxs.begin(), idxs.end(), 0);
+@@ -180,10 +182,10 @@ struct fixture {
+             {
+                 common_sampler_ptr smpl(common_sampler_init(model, sampling));
+                 llama_tokens draft;
+-                for (const auto & q : c.q) {
+-                    draft.push_back(draw(q, rng_draft));
+-                }
+-                seq_t result = common_sampler_sample_and_accept_n_rejection(smpl.get(), ctx, idxs, draft, q_told);
++                std::vector<dist_t> q;
++                c.make_draft(rng_draft, draft, q);
++                assert(draft.size() == n_draft && q.size() == n_draft);
++                seq_t result = common_sampler_sample_and_accept_n_rejection(smpl.get(), ctx, idxs, draft, q);
+                 n_accepted += (double) (result.size() - 1)/n_trials;
+ 
+                 // nothing may follow an EOG, also not if it was the last draft token
+@@ -274,7 +276,150 @@ static dist_t random_q(int kind, const dist_t & p, std::mt19937 & rng) {
+     return q;
+ }
+ 
+-static test_case random_case(const fixture & f, int i, std::mt19937 & rng) {
++static const char * TABLES[] = { "", "default", "1:0.7@3.5", "1:0.8@3.5;2:0.75@3.5;3:0.45@3.5", "1:0.3@1e9" };
++
++static const int TOP_K = 16;
++
++// rows of a DFlash2 lattice: candidates in any order, scores more or less near the target's
++static std::vector<float> random_lattice(size_t n, const std::vector<dist_t> & p, std::mt19937 & rng) {
++    std::vector<float> lattice;
++    for (size_t i = 0; i < n; ++i) {
++        std::vector<llama_token> ids = { TOK_EOG };
++        for (int k = 0; k < N_LETTERS; ++k) {
++            ids.push_back(TOK_A + k);
++        }
++        std::shuffle(ids.begin(), ids.end(), rng);
++        std::stable_sort(ids.begin(), ids.end(), [&](llama_token a, llama_token b) {
++            auto likely = [&](llama_token id) { return std::any_of(p[i].begin(), p[i].end(), [id](const auto & e) { return e.id == id && e.p > 0.1f; }); };
++            return likely(a) > likely(b);
++        });
++        ids.resize(TOP_K);
++        std::shuffle(ids.begin(), ids.end(), rng);
++        for (const auto id : ids) {
++            lattice.push_back((float) id);
++        }
++        const float noise = uniform(rng, 0.0f, 2.0f);
++        for (int a = 0; a < TOP_K; ++a) {
++            for (const auto id : ids) {
++                float x = -4.0f;
++                for (const auto & e : p[i]) {
++                    if (e.id == id && e.p > 0.0f) {
++                        x = std::max(x, std::log(e.p));
++                    }
++                }
++                lattice.push_back(x + noise*uniform(rng, -1.0f, 1.0f));
++            }
++        }
++    }
++    return lattice;
++}
++
++// drafts as DFlash2 makes them, with and without a table
++static std::function<void(std::mt19937 &, llama_tokens &, std::vector<dist_t> &)> random_walk(const fixture & f, int i, const test_case & c, std::mt19937 & rng) {
++    std::vector<dist_t> p;
++    for (size_t k = 0; k < c.n_draft; ++k) {
++        p.push_back(f.target(c.sampling, k));
++    }
++    const auto  lattice = random_lattice(c.n_draft, p, rng);
++    const char * text   = TABLES[i % 5];
++    const auto  table   = *text ? common_speculative_parse_temp_table(text) : std::vector<common_spec_draft_temp>();
++    const float temp    = c.sampling.temp;
++    const int   n       = (int) c.n_draft;
++    return [=](std::mt19937 & rng, llama_tokens & draft, std::vector<dist_t> & q) {
++        common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), n, TOP_K, 0.0f, temp, table, &rng, draft, &q);
++    };
++}
++
++// the walk itself: q is what the table says and what was drawn from
++static void test_walk() {
++    std::mt19937 rng(5);
++    const auto table = common_speculative_parse_temp_table("1:0.9@0.5,0.7@2;3:0.4@1");
++    assert(table.size() == 2 && table[1].pos == 3 && table[0].steps.size() == 2);
++
++    int n_greedy = 0;
++    int n_drawn  = 0;
++    for (int trial = 0; trial < 5000; ++trial) {
++        const int n = 5;
++        std::vector<float> lattice;
++        for (int i = 0; i < n; ++i) {
++            std::vector<float> ids(TOP_K);
++            std::iota(ids.begin(), ids.end(), 0.0f);
++            std::shuffle(ids.begin(), ids.end(), rng);
++            lattice.insert(lattice.end(), ids.begin(), ids.end());
++            for (int k = 0; k < TOP_K*TOP_K; ++k) {
++                lattice.push_back(uniform(rng, -8.0f, 8.0f));
++            }
++        }
++        const float temp = uniform(rng, 0.5f, 1.5f);
++
++        llama_tokens draft;
++        std::vector<dist_t> q;
++        common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), n, TOP_K, 0.0f, temp, table, &rng, draft, &q);
++        assert((int) draft.size() == n && (int) q.size() == n);
++
++        int prev = 0;
++        for (int i = 0; i < n; ++i) {
++            const float * row = lattice.data() + i*TOP_K*(TOP_K + 1);
++            const float * s   = row + TOP_K + prev*TOP_K;
++            std::vector<float> sorted(s, s + TOP_K);
++            std::sort(sorted.rbegin(), sorted.rend());
++            const float gap = (sorted[0] - sorted[1])/temp;
++            const float t   = i < 2 ? (gap < 0.5f ? 0.9f : gap < 2.0f ? 0.7f : 0.0f) : (gap < 1.0f ? 0.4f : 0.0f);
++
++            double sum = 0.0;
++            for (int k = 0; k < TOP_K; ++k) {
++                sum += t > 0.0f ? std::exp((s[k] - sorted[0])/(t*temp)) : s[k] == sorted[0];
++            }
++            int drawn = -1;
++            for (int k = 0; k < TOP_K; ++k) {
++                const double want = (t > 0.0f ? std::exp((s[k] - sorted[0])/(t*temp)) : s[k] == sorted[0])/sum;
++                assert(q[i][k].id == (llama_token) row[k] && std::fabs(q[i][k].p - want) < 1e-5);
++                if (q[i][k].id == draft[i]) {
++                    drawn = k;
++                }
++            }
++            assert(drawn >= 0 && q[i][drawn].p > 0.0f);
++            assert(t > 0.0f || q[i][drawn].p == 1.0f);
++            (t > 0.0f ? n_drawn : n_greedy)++;
++            prev = drawn;
++        }
++
++        // greedy walk against a table that never draws
++        llama_tokens best;
++        llama_tokens never;
++        q.clear();
++        common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), n, TOP_K, 0.0f, 1.0f, {}, nullptr, best, nullptr);
++        common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), n, TOP_K, 0.0f, temp, common_speculative_parse_temp_table("1:1@1e-30"), &rng, never, &q);
++        assert(best == never);
++    }
++    assert(n_greedy > 1000 && n_drawn > 1000);
++
++    // the product of both temperatures is 0 as a float: greedy, also with two best candidates
++    {
++        std::vector<float> lattice(TOP_K*(TOP_K + 1), 1.0f);
++        std::iota(lattice.begin(), lattice.begin() + TOP_K, 0.0f);
++        llama_tokens draft;
++        std::vector<dist_t> q;
++        common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), 1, TOP_K, 0.0f, 1e-30f, common_speculative_parse_temp_table("1:1e-30@1"), &rng, draft, &q);
++        assert(draft == llama_tokens({ 0 }) && q[0][0].p == 1.0f && q[0][1].p == 0.0f);
++    }
++
++    for (const char * bad : { "", "1", "2:0.7@3", "1:0.7", "1:0@3", "1:-1@3", "1:0.7@3;1:0.6@3", "1:0.7@3,0.8@2", "1:nan@3", "1:0.7@x", "1.5:0.7@3", "1:0.7@3;1e20:0.6@3", "1:0.7@3;4294967298:0.6@3" }) {
++        bool thrown = false;
++        try {
++            common_speculative_parse_temp_table(bad);
++        } catch (const std::invalid_argument &) {
++            thrown = true;
++        }
++        if (!thrown) {
++            printf("table '%s' was taken\n", bad);
++        }
++        assert(thrown);
++    }
++    printf("walk: %d positions drawn, %d greedy, ok\n", n_drawn, n_greedy);
++}
++
++static test_case random_case(const fixture & f, int i, bool use_lattice, std::mt19937 & rng) {
+     test_case c;
+     auto & s = c.sampling;
+ 
+@@ -307,9 +452,20 @@ static test_case random_case(const fixture & f, int i, std::mt19937 & rng) {
+     }
+     if (kind == 5) { s.top_k = 4; s.top_p = 0.9f; }
+ 
+-    const int n_draft = 1 + i/7 % 3;
+-    for (int k = 0; k < n_draft; ++k) {
+-        c.q.push_back(random_q((i + k*(1 + i/42)) % 6, f.target(s, k), rng));
++    c.n_draft = 1 + i/7 % 3;
++    if (use_lattice) {
++        c.make_draft = random_walk(f, i, c, rng);
++    } else {
++        std::vector<dist_t> qs;
++        for (size_t k = 0; k < c.n_draft; ++k) {
++            qs.push_back(random_q((i + k*(1 + i/42)) % 6, f.target(s, k), rng));
++        }
++        c.make_draft = [qs](std::mt19937 & rng, llama_tokens & draft, std::vector<dist_t> & q) {
++            for (const auto & e : qs) {
++                draft.push_back(draw(e, rng));
++            }
++            q = qs;
++        };
+     }
+     if (kind == 4 || kind == 5) {
+         // the letters allowed depend on the one before: 0 1, then 1 2 3 after 0 and 0 4 after 1, then the end
+@@ -322,7 +478,7 @@ static test_case random_case(const fixture & f, int i, std::mt19937 & rng) {
+             }
+         }
+     }
+-    c.name = string_format("case %3d, %-19s %d drafts", i, names[kind], n_draft);
++    c.name = string_format("%s %3d, %-19s %d drafts", use_lattice ? "lattice" : "random q", i, names[kind], (int) c.n_draft);
+     return c;
+ }
+ 
+@@ -393,8 +549,10 @@ int main(int argc, char ** argv) {
+     int    n_failed  = 0;
+     int    n_eog     = 0;
+     double score_max = -INFINITY;
+-    for (int i = 0; i < n_cases; ++i) {
+-        const test_case c = random_case(f, i, rng);
++    test_walk();
++
++    for (int i = 0; i < 2*n_cases; ++i) {
++        const test_case c = random_case(f, i % n_cases, i >= n_cases, rng);
+         double n_accepted;
+         int    n_after_eog;
+         const double score = f.run(c, n_trials, n_accepted, n_after_eog);
+@@ -416,8 +574,11 @@ int main(int argc, char ** argv) {
+         dist_t r = p;
+         for (auto & e : q) { e.p = std::pow(e.p, 1.0f/0.7f); }
+         normalize(q);
+-        c.q          = { q };
+-        c.q_reported = { r };
++        c.n_draft = 1;
++        c.make_draft = [q, r](std::mt19937 & rng, llama_tokens & draft, std::vector<dist_t> & told) {
++            draft = { draw(q, rng) };
++            told  = { r };
++        };
+         double n_accepted;
+         int    n_after_eog;
+         const double score = f.run(c, n_trials, n_accepted, n_after_eog);
+@@ -428,7 +589,7 @@ int main(int argc, char ** argv) {
+         }
+     }
+ 
+-    printf("%d cases, highest score %.2f, tokens after the end %d, failed %d\n", n_cases, score_max, n_eog, n_failed);
++    printf("%d cases, highest score %.2f, tokens after the end %d, failed %d\n", 2*n_cases, score_max, n_eog, n_failed);
+ 
+     llama_backend_free();
+     return n_failed == 0 ? 0 : 1;
+diff --git a/tools/cli/README.md b/tools/cli/README.md
+index 8627ef378..f3ff91dc4 100644
+--- a/tools/cli/README.md
++++ b/tools/cli/README.md
+@@ -209,6 +209,7 @@
+ | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
+ | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
+ | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
++| `--spec-draft-temp-table {default,TABLE}` | with --spec-draft-sampling probabilistic and draft-dflash2: temperature of the draft, as a multiple of the request's, by position and by the score gap between the two best candidates (over the request's temperature). TABLE has rows POSITION:TEMP@GAP,TEMP@GAP,... separated by ';', each for this draft position and later ones: TEMP while the gap is below GAP, the best candidate from the last GAP on; default was fitted for Glimmer 1.5 at temperature 1. The output has the same distribution with any table (default: unused, the draft is sampled at the request's temperature)<br/>(env: LLAMA_ARG_SPEC_DRAFT_TEMP_TABLE) |
+ | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
+ | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
+ | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
+diff --git a/tools/server/README.md b/tools/server/README.md
+index bac8417d1..53f50322c 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -283,6 +283,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
+ | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
+ | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
++| `--spec-draft-temp-table {default,TABLE}` | with --spec-draft-sampling probabilistic and draft-dflash2: temperature of the draft, as a multiple of the request's, by position and by the score gap between the two best candidates (over the request's temperature). TABLE has rows POSITION:TEMP@GAP,TEMP@GAP,... separated by ';', each for this draft position and later ones: TEMP while the gap is below GAP, the best candidate from the last GAP on; default was fitted for Glimmer 1.5 at temperature 1. The output has the same distribution with any table (default: unused, the draft is sampled at the request's temperature)<br/>(env: LLAMA_ARG_SPEC_DRAFT_TEMP_TABLE) |
+ | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
+ | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
+ | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 81cafef70..bce54a259 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1647,6 +1647,19 @@ private:
+             model_dft = nullptr;
+         }
+ 
++        if (!params_base.speculative.draft.temp_table.empty()) {
++            const bool has_dflash2 = common_speculative_has_type(spec.get(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
++            if (!params_base.speculative.draft.probabilistic && !has_dflash2) {
++                SRV_WRN("%s", "--spec-draft-temp-table is unused: requires --spec-draft-sampling probabilistic and draft-dflash2\n");
++            } else if (!params_base.speculative.draft.probabilistic) {
++                SRV_WRN("%s", "--spec-draft-temp-table is unused with greedy draft sampling: requires --spec-draft-sampling probabilistic\n");
++            } else if (!has_dflash2) {
++                SRV_WRN("%s", "--spec-draft-temp-table is unused: only draft-dflash2 uses it\n");
++            } else if (params_base.speculative.draft.p_min > 0.0f) {
++                SRV_WRN("%s", "--spec-draft-temp-table is unused: --spec-draft-p-min above 0 forces greedy drafts\n");
++            }
++        }
++
+         if (!spec && params_base.speculative.has_synth()) {
+             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
+             return false;
+-- 
+2.56.1
+

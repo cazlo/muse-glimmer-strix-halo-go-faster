@@ -1,0 +1,7 @@
+run,gpu,setting,agents,repeat,slots,context_per_slot,drafts_by_busy_slots,minutes,seconds,tasks_passed,hidden_tests_passed,failed_edits,total_edits,think_tokens,code_tokens,prompt_tokens_read,think_tok_per_step,code_tok_per_step,pure_think_tok_s,pure_code_tok_s,pure_step_ms,peak_gpu_memory_gib
+w4-plain-1,8060S,plain,4,1,4,131072,"15,7,7,7",10.92,655.4,4,40,0,91,17904,36542,142912,3.43,7.64,109.2,247.1,120.44,40.07
+w4-sampled-1,8060S,sampled,4,1,4,131072,"15,7,7,7",11.01,660.7,4,40,0,94,21518,36885,144933,3.71,7.32,120.1,253.0,119.77,39.98
+w4-sampled-2,8060S,sampled,4,2,4,131072,"15,7,7,7",10.76,645.8,4,40,0,93,19225,35737,146895,3.79,7.37,120.3,248.5,121.53,39.98
+w4-plain-2,8060S,plain,4,2,4,131072,"15,7,7,7",10.39,623.5,4,40,0,96,14549,36842,151540,3.25,7.14,102.3,244.4,122.07,40.01
+w1-plain-1,8060S,plain,1,1,4,131072,"15,7,7,7",17.33,1039.8,4,40,0,94,17545,36235,148063,3.64,12.18,37.0,127.2,99.28,39.98
+w1-sampled-1,8060S,sampled,1,1,4,131072,"15,7,7,7",15.12,907.2,4,40,0,95,15141,35820,147359,4.27,12.32,43.5,128.2,99.68,39.98

@@ -1,0 +1,7 @@
+dataset,steps,plain_tok_per_step,table_tok_per_step,gain_pct,ci95_low_pct,ci95_high_pct,note
+26 new chat prompts (out of fit),18092,2.73,3.04,11.1,10.6,11.7,"thinking, expected at identical starts"
+agents: new answers in 5 recorded contexts + 3 new tasks,4931,3.48,3.73,7.3,6.4,8.2,"thinking, misses 8% target"
+of these: 3 new tasks (short first turns),176,2.81,2.85,1.49,-1.0,4.4,"too few steps to judge"
+recorded log of 4 tasks (fit on 2 judged on 2),5204,3.53,3.87,9.4,8.4,10.4,"6 splits"
+code (8 prompts),1850,,,0.60,-0.1,1.4,"no loss found, no gain shown"
+agent tool calls,350,,,1.2,0.2,2.3,"expected at identical starts"
