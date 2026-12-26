@@ -1,0 +1,232 @@
+# Runbook: moving the image archive to the new storage pool
+
+Audience: whoever is on call. Time: about three hours, most of it waiting. The archive stays readable for all but the last ten minutes.
+
+## Before you start
+
+| Check | Command | Expected |
+| --- | --- | --- |
+| Pool is healthy | `zpool status archive2` | `state: ONLINE`, no errors |
+| Free space | `zfs list -o name,avail archive2` | at least 9.5T |
+| Last backup | `restic snapshots --latest 1 --tag images` | younger than 26 hours |
+| Nobody uploads | `curl -s localhost:9100/metrics \| grep uploads_active` | `uploads_active 0` |
+
+If one of these fails, stop here. A late migration is an inconvenience, a half-finished one is an incident.
+
+## Step 1: first copy, while everything runs
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+src=tank/images
+dst=archive2/images
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+log=/var/log/image-move-$stamp.log
+
+fail() { echo "ERROR: $*" | tee -a "$log" >&2; exit 1; }
+
+command -v mbuffer > /dev/null || fail "mbuffer is not installed"
+zfs list "$src" > /dev/null 2>&1 || fail "no dataset $src"
+if zfs list "$dst" > /dev/null 2>&1; then
+    fail "$dst exists already; read 'If you have to start again' first"
+fi
+
+zfs snapshot "$src@move-1-$stamp"
+size=$(zfs send -nvP "$src@move-1-$stamp" 2>&1 | awk '/^size/ {print $2}')
+echo "sending $((size / 1024 / 1024 / 1024)) GiB" | tee -a "$log"
+
+zfs send -c "$src@move-1-$stamp" \
+    | mbuffer -q -s 128k -m 2G -l "$log" \
+    | zfs receive -u -o readonly=on -o compression=zstd-3 "$dst"
+
+echo "$stamp" > /run/image-move.stamp
+echo "first copy done, next: step 2" | tee -a "$log"
+```
+
+The first copy takes about 140 minutes. You can watch it with `zpool iostat -v archive2 10`. A write rate below 300 MB/s for more than ten minutes usually means that a scrub is running on the source; `zpool scrub -p tank` pauses it.
+
+## Step 2: second copy, only the changes
+
+Run the same send with `-i` and the two snapshot names. It normally moves less than 20 GiB and ends within three minutes. Repeat it until one round takes less than thirty seconds.
+
+```bash
+first=$(cat /run/image-move.stamp)
+next=$(date -u +%Y%m%dT%H%M%SZ)
+zfs snapshot "tank/images@move-2-$next"
+zfs send -c -i "@move-1-$first" "tank/images@move-2-$next" | zfs receive -u archive2/images
+```
+
+## Step 3: switch over
+
+This is the only step that users notice. Announce it, then change the volume of the service. The file is `deploy/images/values.yaml`:
+
+```yaml
+replicaCount: 3
+
+image:
+  repository: registry.example.org/media/image-server
+  tag: "4.12.1"
+  pullPolicy: IfNotPresent
+
+persistence:
+  enabled: true
+  # was: /tank/images
+  hostPath: /archive2/images
+  readOnly: false
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 15
+  failureThreshold: 4
+
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: http
+  periodSeconds: 5
+
+env:
+  - name: CACHE_BYTES
+    value: "1073741824"
+  - name: UPLOADS_ENABLED
+    value: "false"   # step 5 turns this on again
+  - name: LOG_LEVEL
+    value: info
+```
+
+1. Set the old dataset to read-only: `zfs set readonly=on tank/images`.
+2. Do one last round of step 2.
+3. Make the new one writable and mount it: `zfs inherit readonly archive2/images && zfs mount archive2/images`.
+4. Apply the values and wait: `kubectl -n media rollout status deploy/image-server --timeout=5m`.
+
+## Step 4: check
+
+Do not trust the green rollout. It only says that the process answers. Compare files:
+
+```python
+#!/usr/bin/env python3
+"""Compares a random sample of files of two trees by size and SHA-256. Exit code 1 if anything differs."""
+import argparse
+import hashlib
+import os
+import random
+import sys
+
+
+def digest(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def walk(root: str) -> dict[str, int]:
+    sizes = {}
+    for folder, _, names in os.walk(root):
+        for name in names:
+            full = os.path.join(folder, name)
+            if os.path.islink(full):
+                continue
+            sizes[os.path.relpath(full, root)] = os.path.getsize(full)
+    return sizes
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("old")
+    p.add_argument("new")
+    p.add_argument("--sample", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=1)
+    a = p.parse_args()
+
+    old, new = walk(a.old), walk(a.new)
+    missing = sorted(set(old) - set(new))
+    extra = sorted(set(new) - set(old))
+    resized = [n for n in old.keys() & new.keys() if old[n] != new[n]]
+    print(f"{len(old)} files in the old tree, {len(new)} in the new one")
+    print(f"missing {len(missing)}, extra {len(extra)}, other size {len(resized)}")
+
+    common = sorted(old.keys() & new.keys())
+    random.seed(a.seed)
+    picked = random.sample(common, min(a.sample, len(common)))
+    changed = [n for n in picked if digest(os.path.join(a.old, n)) != digest(os.path.join(a.new, n))]
+    print(f"compared {len(picked)} files, {len(changed)} differ")
+    for n in (missing + resized + changed)[:20]:
+        print("  ", n)
+    return 1 if missing or resized or changed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+A few extra files are normal, because the service writes thumbnails as soon as it starts. Missing files are not normal. If there are any, go to "Way back".
+
+## Step 5: open uploads
+
+Set `UPLOADS_ENABLED` to `"true"`, apply, upload one picture, and look at it in the browser. Then write the time into the ticket.
+
+## Way back
+
+Until step 5 nothing is lost by going back: set `hostPath` to `/tank/images`, run `zfs set readonly=off tank/images`, and apply. After step 5 new pictures exist only on the new pool. In that case copy them back first:
+
+```bash
+rsync -a --ignore-existing --itemize-changes /archive2/images/ /tank/images/ | tee /var/log/image-move-back.log
+```
+
+## If you have to start again
+
+`zfs destroy -rn archive2/images` lists what would be deleted. Read the list aloud to a second person. Only then run it without `-n`. Never type the name of the old pool in this step; there is no reason why it should appear on your screen.
+
+## After a week
+
+- Remove the snapshots: `zfs list -H -t snapshot -o name | grep '@move-' | xargs -n1 zfs destroy`.
+- Give the old dataset back only after a restore test from the backup of the new one.
+- Update the diagram, and add what surprised you to this page.
+
+## Alerts you may see on the way
+
+| Alert | Why it fires | What to do |
+| --- | --- | --- |
+| `PoolBusy` | the copy reads faster than the limit in the rule | ignore it during steps 1 and 2 |
+| `ImageServerSlow` | the cache is empty after the restart | wait ten minutes, then look at `cache_hit_ratio` |
+| `ImageServerDown` | the volume is not mounted on the node | `findmnt /archive2/images`, then step 3, point 3 |
+| `SnapshotTooOld` | the nightly job skips datasets that are read-only | normal until the next night |
+
+The rule behind the second alert is short enough to read here:
+
+```yaml
+groups:
+  - name: image-server
+    rules:
+      - alert: ImageServerSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="image-server"}[5m]))
+          ) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "95 of 100 pictures take up to {{ $value | humanizeDuration }}"
+```
+
+## Questions that came up last time
+
+**Can I use rsync for the whole move?** You can, but it reads every file to find out what changed, and there are eleven million of them. The last person who tried it was still waiting at breakfast.
+
+**Why is the new dataset read-only during the copy?** A single write on the receiving side makes the next incremental copy fail with `destination has been modified`. If that happens, `zfs rollback` to the last common snapshot, not `zfs receive -F` out of habit.
+
+**What if the connection to the node breaks in the middle?** Run the copy inside `tmux`. A copy that was started with `zfs receive -s` can be continued: read the token with `zfs get -H -o value receive_resume_token archive2/images` and pass it to `zfs send -t`.

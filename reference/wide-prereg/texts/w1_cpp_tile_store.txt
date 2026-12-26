@@ -1,0 +1,339 @@
+// tile_store.cpp: a small on-disk store for map tiles, with a write-ahead journal and an in-memory cache.
+// Tiles are addressed by (zoom, column, row). Every write goes to the journal first; checkpoint() moves
+// the journal into the main file. One writer, many readers in the same process.
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <list>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace tiles {
+
+struct TileKey {
+    uint8_t  zoom = 0;
+    uint32_t col  = 0;
+    uint32_t row  = 0;
+
+    bool operator==(const TileKey & o) const { return zoom == o.zoom && col == o.col && row == o.row; }
+
+    // Interleaves the bits of column and row, so that neighbours on the map are neighbours in the file.
+    uint64_t morton() const {
+        uint64_t code = 0;
+        for (int bit = 0; bit < 28; ++bit) {
+            code |= uint64_t((col >> bit) & 1u) << (2 * bit);
+            code |= uint64_t((row >> bit) & 1u) << (2 * bit + 1);
+        }
+        return (uint64_t(zoom) << 58) | code;
+    }
+};
+
+struct TileKeyHash {
+    size_t operator()(const TileKey & k) const {
+        uint64_t x = k.morton();
+        x ^= x >> 31;
+        x *= 0x7fb5d329728ea185ull;
+        x ^= x >> 27;
+        return size_t(x);
+    }
+};
+
+using Blob = std::vector<uint8_t>;
+
+// Fletcher-style checksum over 32-bit words; the tail is padded with zeros.
+static uint64_t checksum(const uint8_t * data, size_t size) {
+    uint32_t a = 1, b = 0;
+    size_t i = 0;
+    while (i < size) {
+        uint32_t word = 0;
+        const size_t n = std::min<size_t>(4, size - i);
+        std::memcpy(&word, data + i, n);
+        a += word;
+        b += a;
+        i += n;
+    }
+    return (uint64_t(b) << 32) | a;
+}
+
+class File {
+public:
+    explicit File(const std::string & path) : path_(path) {
+        handle_ = std::fopen(path.c_str(), "r+b");
+        if (handle_ == nullptr) {
+            handle_ = std::fopen(path.c_str(), "w+b");
+        }
+        if (handle_ == nullptr) {
+            throw std::runtime_error("cannot open " + path);
+        }
+    }
+    ~File() { if (handle_ != nullptr) { std::fclose(handle_); } }
+    File(const File &) = delete;
+    File & operator=(const File &) = delete;
+
+    uint64_t size() {
+        std::fseek(handle_, 0, SEEK_END);
+        return uint64_t(std::ftell(handle_));
+    }
+    bool read_at(uint64_t offset, void * out, size_t n) {
+        if (std::fseek(handle_, long(offset), SEEK_SET) != 0) { return false; }
+        return std::fread(out, 1, n, handle_) == n;
+    }
+    uint64_t append(const void * data, size_t n) {
+        const uint64_t at = size();
+        if (std::fwrite(data, 1, n, handle_) != n) {
+            throw std::runtime_error("short write to " + path_);
+        }
+        return at;
+    }
+    void flush() { std::fflush(handle_); }
+    void truncate() {
+        std::fclose(handle_);
+        handle_ = std::fopen(path_.c_str(), "w+b");
+        if (handle_ == nullptr) { throw std::runtime_error("cannot truncate " + path_); }
+    }
+
+private:
+    std::string path_;
+    std::FILE * handle_ = nullptr;
+};
+
+struct RecordHeader {
+    uint32_t magic;
+    uint8_t  zoom;
+    uint8_t  deleted;
+    uint16_t reserved;
+    uint32_t col;
+    uint32_t row;
+    uint32_t length;
+    uint32_t sequence;
+    uint64_t sum;
+};
+static_assert(sizeof(RecordHeader) == 32, "the header is written to disk as it is");
+static constexpr uint32_t kMagic = 0x454c4954u; // "TILE"
+
+// Least recently used cache with a limit in bytes, not in entries: tiles differ a lot in size.
+class Cache {
+public:
+    explicit Cache(size_t limit) : limit_(limit) {}
+
+    std::optional<Blob> get(const TileKey & key) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        const auto it = index_.find(key);
+        if (it == index_.end()) {
+            ++misses_;
+            return std::nullopt;
+        }
+        order_.splice(order_.begin(), order_, it->second);
+        ++hits_;
+        return it->second->second;
+    }
+
+    void put(const TileKey & key, const Blob & blob) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        erase_locked(key);
+        if (blob.size() > limit_) {
+            return; // would evict everything and still not fit
+        }
+        order_.emplace_front(key, blob);
+        index_[key] = order_.begin();
+        used_ += blob.size();
+        while (used_ > limit_) {
+            const auto & victim = order_.back();
+            used_ -= victim.second.size();
+            index_.erase(victim.first);
+            order_.pop_back();
+        }
+    }
+
+    void erase(const TileKey & key) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        erase_locked(key);
+    }
+
+    double hit_rate() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        const uint64_t total = hits_ + misses_;
+        return total == 0 ? 0.0 : double(hits_) / double(total);
+    }
+
+private:
+    void erase_locked(const TileKey & key) {
+        const auto it = index_.find(key);
+        if (it == index_.end()) { return; }
+        used_ -= it->second->second.size();
+        order_.erase(it->second);
+        index_.erase(it);
+    }
+
+    mutable std::mutex mutex_;
+    std::list<std::pair<TileKey, Blob>> order_;
+    std::unordered_map<TileKey, std::list<std::pair<TileKey, Blob>>::iterator, TileKeyHash> index_;
+    size_t   limit_;
+    size_t   used_   = 0;
+    uint64_t hits_   = 0;
+    uint64_t misses_ = 0;
+};
+
+class TileStore {
+public:
+    TileStore(const std::string & path, size_t cache_bytes)
+        : main_(path), journal_(path + ".journal"), cache_(cache_bytes) {
+        replay(main_, false);
+        replay(journal_, true);
+    }
+
+    void put(const TileKey & key, const Blob & blob) { write(key, blob, false); }
+    void remove(const TileKey & key) { write(key, {}, true); }
+
+    std::optional<Blob> get(const TileKey & key) {
+        if (auto hit = cache_.get(key)) {
+            return hit;
+        }
+        std::unique_lock<std::shared_mutex> lock(mutex_); // the file position is shared, so readers exclude each other
+        const auto it = index_.find(key);
+        if (it == index_.end()) {
+            return std::nullopt;
+        }
+        Blob blob(it->second.length);
+        File & file = it->second.in_journal ? journal_ : main_;
+        if (!file.read_at(it->second.offset, blob.data(), blob.size())) {
+            throw std::runtime_error("tile vanished from the file");
+        }
+        if (checksum(blob.data(), blob.size()) != it->second.sum) {
+            throw std::runtime_error("tile is damaged");
+        }
+        cache_.put(key, blob);
+        return blob;
+    }
+
+    // Copies every tile that lives in the journal to the main file, in map order, then empties the journal.
+    size_t checkpoint() {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::vector<TileKey> pending;
+        for (const auto & [key, slot] : index_) {
+            if (slot.in_journal) { pending.push_back(key); }
+        }
+        std::sort(pending.begin(), pending.end(), [](const TileKey & a, const TileKey & b) { return a.morton() < b.morton(); });
+        for (const TileKey & key : pending) {
+            Slot & slot = index_[key];
+            Blob blob(slot.length);
+            if (!journal_.read_at(slot.offset, blob.data(), blob.size())) {
+                throw std::runtime_error("journal is shorter than its index");
+            }
+            slot.offset     = append_record(main_, key, blob, false);
+            slot.in_journal = false;
+        }
+        for (const TileKey & key : tombstones_) {
+            append_record(main_, key, {}, true);
+        }
+        tombstones_.clear();
+        main_.flush();
+        journal_.truncate();
+        return pending.size();
+    }
+
+    size_t count() const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        return index_.size();
+    }
+
+private:
+    struct Slot {
+        uint64_t offset     = 0;
+        uint32_t length     = 0;
+        uint64_t sum        = 0;
+        bool     in_journal = false;
+    };
+
+    uint64_t append_record(File & file, const TileKey & key, const Blob & blob, bool deleted) {
+        RecordHeader h{};
+        h.magic    = kMagic;
+        h.zoom     = key.zoom;
+        h.deleted  = deleted ? 1 : 0;
+        h.col      = key.col;
+        h.row      = key.row;
+        h.length   = uint32_t(blob.size());
+        h.sequence = ++sequence_;
+        h.sum      = checksum(blob.data(), blob.size());
+        const uint64_t at = file.append(&h, sizeof(h));
+        if (!blob.empty()) {
+            file.append(blob.data(), blob.size());
+        }
+        return at + sizeof(h);
+    }
+
+    void write(const TileKey & key, const Blob & blob, bool deleted) {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        const uint64_t at = append_record(journal_, key, blob, deleted);
+        journal_.flush();
+        if (deleted) {
+            index_.erase(key);
+            tombstones_.push_back(key);
+            cache_.erase(key);
+            return;
+        }
+        index_[key] = Slot{ at, uint32_t(blob.size()), checksum(blob.data(), blob.size()), true };
+        cache_.put(key, blob);
+    }
+
+    // Reads records until the first one that is incomplete or damaged. A torn write can only be the last one.
+    void replay(File & file, bool in_journal) {
+        const uint64_t end = file.size();
+        uint64_t at = 0;
+        while (at + sizeof(RecordHeader) <= end) {
+            RecordHeader h;
+            if (!file.read_at(at, &h, sizeof(h)) || h.magic != kMagic || at + sizeof(h) + h.length > end) {
+                break;
+            }
+            const TileKey key{ h.zoom, h.col, h.row };
+            sequence_ = std::max(sequence_, h.sequence);
+            if (h.deleted) {
+                index_.erase(key);
+            } else {
+                index_[key] = Slot{ at + sizeof(h), h.length, h.sum, in_journal };
+            }
+            at += sizeof(h) + h.length;
+        }
+    }
+
+    mutable std::shared_mutex mutex_;
+    File     main_;
+    File     journal_;
+    Cache    cache_;
+    uint32_t sequence_ = 0;
+    std::vector<TileKey> tombstones_;
+    std::unordered_map<TileKey, Slot, TileKeyHash> index_;
+};
+
+} // namespace tiles
+
+int main() {
+    using namespace tiles;
+    std::remove("demo.tiles");
+    std::remove("demo.tiles.journal");
+    {
+        TileStore store("demo.tiles", 1 << 16);
+        for (uint32_t i = 0; i < 100; ++i) {
+            store.put({ 7, i % 10, i / 10 }, Blob(100 + i, uint8_t(i)));
+        }
+        store.remove({ 7, 3, 3 });
+        assert(store.count() == 99);
+        assert(store.checkpoint() == 99);
+        store.put({ 7, 4, 4 }, Blob(5, 0xAB));
+    }
+    TileStore again("demo.tiles", 1 << 16);
+    assert(again.count() == 99);
+    assert(!again.get({ 7, 3, 3 }).has_value());
+    assert(again.get({ 7, 4, 4 })->size() == 5);
+    std::printf("ok, %zu tiles\n", again.count());
+    return 0;
+}

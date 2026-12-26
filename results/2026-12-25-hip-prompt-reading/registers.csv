@@ -1,0 +1,6 @@
+kernel,vector_registers,vector_spills,scalar_spills,scratch_bytes,waves_per_simd,shared_memory_bytes
+3 to 16 rows,165,0,0,0,9,9344
+wide 128 x 64,191,0,0,0,8,18688
+wide 64 x 128,204,0,0,0,6,37376
+"stock mul_mat_q, 128 columns, separate",239,0,0,0,6,0
+"stock mul_mat_q, 128 columns, fused",255,0,0,0,5,0

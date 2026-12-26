@@ -109,6 +109,8 @@ It starts from stock HIP, which already has a matrix kernel for 3 to 16 rows [[1
 
 A [kernel with converted weights](../patches/hip/README.md#the-uniform-kernel-0002-to-0005) did so in [quick samples](../results/2026-12-25-hip-uniform-q4k/README.md): 85.5 ms for 16 rows with both together, against 96.8 for the small patch alone, on the same short prompt. It needs 15.3 GB more GPU memory. **One limit fixed beforehand failed:** whole-model logits at 3 rows, code text, 6 changed greedy tokens against a limit of 5. A follow-up on five new code texts, registered before it ran, passed. H1 has not passed: the full test is open, and so is the cause of the failure.
 
+**Prompt reading on HIP, 2026-12-25:** two [prototypes](../results/2026-12-25-hip-prompt-reading/README.md), off by default, belong to no milestone yet. A [wide kernel](../patches/hip/README.md#the-wide-kernel-0006-to-0008) for 17 to 512 rows reads 28% faster at 2K, 25% at 20K and 18% at 60K. A [fusion](../patches/hip/README.md#the-fusion-fuse-glu) of stock's products saves 2.6 to 2.9%. They do not add up. Open: a full test, a Radeon 8060S, the cause of the higher mean KL, and attention at depth, which is 30% of a batch at 60K.
+
 **Pass:** a gain of 10% over the control, without a regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). With b13489 and ROCm 10.2.0 it did [not occur in our checks](../results/2026-12-25-hip-baseline/README.md#launch-blocking-and-hip-graphs), which did not include several server slots.
 
 **Pause** as in V1.
@@ -154,5 +156,5 @@ Trees of 32 rows wait until replays show that they pay: in Gufo's E25, 32 rows c
 **Before anything is built on it:**
 
 - remove the effect of a neighbour's prompt on HIP, or keep it documented as a limit. A [replay](../results/2026-12-25-draft-kv-unified/README.md#replay-of-the-attention-call) shows that with flash attention the sign of a masked value is enough to change a result. Which instruction does it is open;
-- measure it with real agents, over a longer time, and on Vulkan;
+- measure it with real agents, over a longer time, and on Vulkan. With the wide HIP kernel, [estimates](../results/2026-12-25-hip-prompt-reading/README.md#several-slots-estimates) for 4 slots suggest 7 drafts instead of 3 for code;
 - test cancelled requests, prompt reuse and failures in that setting.

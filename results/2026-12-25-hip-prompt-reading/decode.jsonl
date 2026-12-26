@@ -1,0 +1,8 @@
+{"setting": "packed", "pair": 1, "drafts": 15, "steps": 63, "ms_per_step": 83.9818, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "wide", "pair": 1, "drafts": 15, "steps": 62, "ms_per_step": 83.9237, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "wide", "pair": 2, "drafts": 15, "steps": 62, "ms_per_step": 83.9203, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "packed", "pair": 2, "drafts": 15, "steps": 63, "ms_per_step": 83.9844, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "packed", "pair": 3, "drafts": 15, "steps": 63, "ms_per_step": 83.933, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "wide", "pair": 3, "drafts": 15, "steps": 62, "ms_per_step": 83.9521, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "wide", "pair": 4, "drafts": 15, "steps": 62, "ms_per_step": 84.3123, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "packed", "pair": 4, "drafts": 15, "steps": 63, "ms_per_step": 83.8535, "tokens": 558, "finish": "stop", "reply": "88170b48379a"}

@@ -1,0 +1,498 @@
+From d4737e1a28e1e477a5f44a273c81d1ea25510db9 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:23:59 -0800
+Subject: [PATCH 7/7] tests: stand-alone test of GGML_HIP_FUSE_GLU against the
+ separate kernels
+
+test-hip-fuse-glu check: on gate and up weights from a GGUF file, or on short rows quantized from
+random numbers, the graph that may be fused against two graphs that never are, bit by bit, at
+several row counts: one where the up product is an output, one where it has a second reader. The
+plain graph is also captured and replayed with new activations. The backend's counters for fused
+triples, packed products and replays are read around every call and must fit what is expected.
+time: microseconds per triple over several pairs in turn.
+
+Origin: written for this patch.
+---
+ tests/CMakeLists.txt        |   7 +
+ tests/test-hip-fuse-glu.cpp | 454 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 461 insertions(+)
+ create mode 100644 tests/test-hip-fuse-glu.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 09d6bdb62..6ae3fb41e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -485,3 +485,10 @@ if (GGML_HIP)
+     target_compile_features(test-glimmer-q4k-kernel PRIVATE cxx_std_17)
+     target_link_libraries(test-glimmer-q4k-kernel PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
+ endif()
++
++# stand-alone test of GGML_HIP_FUSE_GLU: the fused gate/up/GLU kernel of ggml-hip against the separate kernels
++if (GGML_HIP)
++    add_executable(test-hip-fuse-glu test-hip-fuse-glu.cpp)
++    target_compile_features(test-hip-fuse-glu PRIVATE cxx_std_17)
++    target_link_libraries(test-hip-fuse-glu PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
++endif()
+diff --git a/tests/test-hip-fuse-glu.cpp b/tests/test-hip-fuse-glu.cpp
+new file mode 100644
+index 000000000..f860be0dd
+--- /dev/null
++++ b/tests/test-hip-fuse-glu.cpp
+@@ -0,0 +1,454 @@
++// Stand-alone test of GGML_HIP_FUSE_GLU (ggml-hip): the fused gate/up/GLU kernel against the three separate kernels,
++// on the gate and up weights of a GGUF file. The switch is read once per process, so one process is either "fused"
++// or "stock"; inside a fused process the separate kernels are reached through the two reference graphs below.
++//
++//   test-hip-fuse-glu check (--gguf FILE [--pairs LIST] | --synth K) [--rows LIST] [--expect fused|stock|packed|any]
++//                           [--sums FILE] [--deadline S]
++//   test-hip-fuse-glu time  --gguf FILE [--pairs LIST] [--rows LIST] [--repeats R] [--expect fused|stock|any] [--deadline S]
++//
++// check, per pair and row count, three graphs:
++//   output   the up product is flagged as an output and nothing else reads it: never fused. Gives the reference bits
++//            of the GLU result and of the up product.
++//   reader   the up product has a second reader (a scale by 2) and is no output: never fused. Its GLU result must
++//            equal the reference, and its scaled product must equal twice the reference up product, bit by bit.
++//   plain    gate, up, GLU and nothing else: the graph that may be fused. Must equal the reference bit by bit.
++//            It runs five times: direct, captured, replayed, and replayed twice with new activations. The backend's
++//            replay hook must fire on both calls with new activations, and the results must be the reference for them.
++// The backend's counters are read around every call: fused triples (must be 0 in both reference graphs) and products
++// taken by the packed Q4_K kernel. --expect says what the first plain call must show:
++//   fused    1 fused triple, 0 packed products          stock   0 and 0
++//   packed   0 fused triples, 2 packed products (gate and up), and no fused triple in the later calls either
++// --synth K: instead of a file, one pair of 19968 x K weights quantized from random numbers (K = 1024: rows too short
++// for the few-row kernel). --sums writes one line per case with a hash of the plain result, to compare a process
++// without the switch against one with it. --deadline S: no new case after S seconds; the cases left count as failed.
++// time: microseconds per triple, the pairs taken in turn so that the weights come from memory.
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "gguf.h"
++
++#include <dlfcn.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++typedef uint64_t (*count_fn)(void);
++typedef void (*hook_fn)(void *);
++typedef void (*set_hooks_fn)(hook_fn, void *, hook_fn, void *);
++static count_fn fused_count;
++static count_fn packed_count;
++static std::atomic<uint64_t> replay_count{0};
++static void on_replay(void *) { replay_count.fetch_add(1, std::memory_order_relaxed); }
++
++static double now_us() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++static double t_start;
++static double deadline_s = 0;
++static bool out_of_time() { return deadline_s > 0 && (now_us() - t_start)*1e-6 > deadline_s; }
++
++static void die(const char * msg) { fprintf(stderr, "error: %s\n", msg); exit(2); }
++
++static uint64_t rng_state;
++static uint64_t rng() { // splitmix64
++    uint64_t z = (rng_state += 0x9E3779B97F4A7C15ull);
++    z = (z ^ (z >> 30))*0xBF58476D1CE4E5B9ull;
++    z = (z ^ (z >> 27))*0x94D049BB133111EBull;
++    return z ^ (z >> 31);
++}
++static float rng_unit() { return (rng() >> 40)*(1.0f/16777216.0f); }
++
++// activations like the output of a norm, with outliers, sub-blocks of zeros and one column of a single sign
++static void make_x(std::vector<float> & x, int64_t K, int N, uint64_t seed) {
++    rng_state = seed;
++    x.resize(K*N);
++    for (int c = 0; c < N; c++) {
++        const float scale = 0.25f*(1 + c % 5);
++        for (int64_t k = 0; k < K; k++) {
++            float s = 0.0f;
++            for (int i = 0; i < 6; i++) { s += rng_unit(); }
++            float v = (s - 3.0f)*1.4142f*scale;
++            if (rng() % 97 == 0) { v *= 12.0f; }
++            if ((k/32) % 61 == 7 && c % 3 == 1) { v = 0.0f; }
++            if (c % 64 == 5) { v = std::fabs(v); }
++            x[c*K + k] = v;
++        }
++    }
++}
++
++static uint64_t fnv(const void * p, size_t n) {
++    const uint8_t * b = (const uint8_t *) p;
++    uint64_t h = 0xCBF29CE484222325ull;
++    for (size_t i = 0; i < n; i++) { h = (h ^ b[i])*0x100000001B3ull; }
++    return h;
++}
++
++struct pair_t {
++    std::string name;
++    int64_t M = 0, K = 0;
++    ggml_tensor * up = nullptr;
++    ggml_tensor * gate = nullptr;
++};
++
++struct env_t {
++    ggml_backend_t hip = nullptr;
++    ggml_backend_t cpu = nullptr;
++    ggml_context * wctx = nullptr;
++    ggml_backend_buffer_t wbuf = nullptr;
++    std::vector<pair_t> pairs;
++};
++
++static bool ends_with(const std::string & s, const char * e) {
++    const size_t n = strlen(e);
++    return s.size() >= n && s.compare(s.size() - n, n, e) == 0;
++}
++
++// the gate/up pairs of Q4_K matrices in the file, in file order; keeps the ones listed in want
++static void load_pairs(env_t & e, const char * path, const std::vector<int> & want) {
++    ggml_context * meta = nullptr;
++    gguf_init_params p = { true, &meta };
++    gguf_context * g = gguf_init_from_file(path, p);
++    if (g == nullptr) { die("cannot read the GGUF file"); }
++    FILE * f = fopen(path, "rb");
++    if (f == nullptr) { die("cannot open the GGUF file"); }
++
++    struct found_t { std::string gate, up; int64_t ig, iu; };
++    std::vector<found_t> found;
++    const int64_t n = gguf_get_n_tensors(g);
++    for (int64_t i = 0; i < n; i++) {
++        const std::string name = gguf_get_tensor_name(g, i);
++        if (!ends_with(name, "ffn_gate.weight") || gguf_get_tensor_type(g, i) != GGML_TYPE_Q4_K) { continue; }
++        std::string up = name;
++        up.replace(up.size() - strlen("ffn_gate.weight"), strlen("ffn_gate.weight"), "ffn_up.weight");
++        const int64_t iu = gguf_find_tensor(g, up.c_str());
++        if (iu < 0 || gguf_get_tensor_type(g, iu) != GGML_TYPE_Q4_K) { continue; }
++        const ggml_tensor * tg = ggml_get_tensor(meta, name.c_str());
++        const ggml_tensor * tu = ggml_get_tensor(meta, up.c_str());
++        if (tg == nullptr || tu == nullptr || ggml_n_dims(tg) != 2 || !ggml_are_same_shape(tg, tu)) { continue; }
++        found.push_back({ name, up, i, iu });
++    }
++    printf("%zu gate/up pairs of Q4_K in %s\n", found.size(), path);
++
++    ggml_init_params ip = { ggml_tensor_overhead()*(2*want.size() + 2), nullptr, true };
++    e.wctx = ggml_init(ip);
++    std::vector<std::vector<uint8_t>> data;
++    for (int w : want) {
++        if (w < 0 || w >= (int) found.size()) { die("no such pair"); }
++        const found_t & fd = found[w];
++        const ggml_tensor * tg = ggml_get_tensor(meta, fd.gate.c_str());
++        pair_t pr;
++        pr.name = fd.gate.substr(0, fd.gate.size() - strlen(".ffn_gate.weight"));
++        pr.K = tg->ne[0]; pr.M = tg->ne[1];
++        pr.up   = ggml_new_tensor_2d(e.wctx, GGML_TYPE_Q4_K, pr.K, pr.M);
++        pr.gate = ggml_new_tensor_2d(e.wctx, GGML_TYPE_Q4_K, pr.K, pr.M);
++        for (int64_t idx : { fd.iu, fd.ig }) {
++            std::vector<uint8_t> d(gguf_get_tensor_size(g, idx));
++            fseeko(f, (off_t) (gguf_get_data_offset(g) + gguf_get_tensor_offset(g, idx)), SEEK_SET);
++            if (fread(d.data(), 1, d.size(), f) != d.size()) { die("short read"); }
++            data.push_back(std::move(d));
++        }
++        e.pairs.push_back(pr);
++    }
++    e.wbuf = ggml_backend_alloc_ctx_tensors(e.wctx, e.hip);
++    if (e.wbuf == nullptr) { die("allocation of the weights failed"); }
++    ggml_backend_buffer_set_usage(e.wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    for (size_t i = 0; i < e.pairs.size(); i++) {
++        if (data[2*i].size() != ggml_nbytes(e.pairs[i].up)) { die("size of a weight does not match its shape"); }
++        ggml_backend_tensor_set(e.pairs[i].up,   data[2*i].data(),     0, data[2*i].size());
++        ggml_backend_tensor_set(e.pairs[i].gate, data[2*i + 1].data(), 0, data[2*i + 1].size());
++        printf("  pair %s: %" PRId64 " x %" PRId64 "\n", e.pairs[i].name.c_str(), e.pairs[i].M, e.pairs[i].K);
++    }
++    fclose(f); gguf_free(g); ggml_free(meta);
++}
++
++// one pair of M x K weights quantized from random numbers; gate and up are different matrices
++static void synth_pair(env_t & e, int64_t K, int64_t M) {
++    if (K < 256 || K % 256 != 0) { die("--synth needs a multiple of 256"); }
++    ggml_init_params ip = { ggml_tensor_overhead()*4, nullptr, true };
++    e.wctx = ggml_init(ip);
++    pair_t pr;
++    pr.name = "synth" + std::to_string(K); pr.K = K; pr.M = M;
++    pr.up   = ggml_new_tensor_2d(e.wctx, GGML_TYPE_Q4_K, K, M);
++    pr.gate = ggml_new_tensor_2d(e.wctx, GGML_TYPE_Q4_K, K, M);
++    e.wbuf = ggml_backend_alloc_ctx_tensors(e.wctx, e.hip);
++    if (e.wbuf == nullptr) { die("allocation of the weights failed"); }
++    ggml_backend_buffer_set_usage(e.wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    std::vector<float> w(K*M);
++    std::vector<uint8_t> q(ggml_nbytes(pr.up));
++    ggml_quantize_init(GGML_TYPE_Q4_K);
++    uint64_t seed = 77;
++    for (ggml_tensor * t : { pr.up, pr.gate }) {
++        rng_state = seed++;
++        for (float & v : w) { v = (rng_unit() + rng_unit() + rng_unit() - 1.5f)*0.05f; }
++        if (ggml_quantize_chunk(GGML_TYPE_Q4_K, w.data(), q.data(), 0, M, K, nullptr) != q.size()) { die("quantization gave another size"); }
++        ggml_backend_tensor_set(t, q.data(), 0, q.size());
++    }
++    e.pairs.push_back(pr);
++    printf("  pair %s: %" PRId64 " x %" PRId64 ", quantized from random numbers\n", pr.name.c_str(), M, K);
++}
++
++static env_t init() {
++    env_t e;
++    ggml_backend_load_all();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_name("ROCm0");
++    if (dev == nullptr) { die("no ROCm0 device"); }
++    e.hip = ggml_backend_dev_init(dev, nullptr);
++    e.cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++    if (e.hip == nullptr || e.cpu == nullptr) { die("no backend"); }
++    void * lib = dlopen("libggml-hip.so", RTLD_NOW | RTLD_GLOBAL);
++    if (lib == nullptr) { die(dlerror()); }
++    fused_count  = (count_fn) dlsym(lib, "ggml_cuda_hip_fuse_glu_count");
++    packed_count = (count_fn) dlsym(lib, "ggml_cuda_glimmer_q4k_dispatched_count");
++    set_hooks_fn set_hooks = (set_hooks_fn) dlsym(lib, "ggml_cuda_glimmer_q4k_set_test_hooks");
++    if (fused_count == nullptr || packed_count == nullptr || set_hooks == nullptr) { die("libggml-hip.so lacks a counter or the test hooks"); }
++    set_hooks(nullptr, nullptr, on_replay, nullptr); // called by the backend before every replay of a captured graph
++    return e;
++}
++
++// one graph over some pairs and one activation tensor, allocated by a scheduler like in llama.cpp, so that graph_optimize runs
++enum kind_t { PLAIN, READER, OUTPUT };
++struct counts_t { uint64_t fused = 0, packed = 0, replays = 0; };
++struct graph_t {
++    ggml_context * xctx = nullptr;
++    ggml_backend_buffer_t xbuf = nullptr;
++    ggml_context * ctx = nullptr;
++    ggml_backend_sched_t sched = nullptr;
++    ggml_cgraph * gf = nullptr;
++    ggml_tensor * x = nullptr;
++    std::vector<ggml_tensor *> out, up, scaled;
++
++    void build(env_t & e, const std::vector<const pair_t *> & ps, int N, kind_t kind) {
++        const int64_t K = ps[0]->K;
++        ggml_init_params xp = { ggml_tensor_overhead()*2, nullptr, true };
++        xctx = ggml_init(xp);
++        x = ggml_new_tensor_2d(xctx, GGML_TYPE_F32, K, N);
++        xbuf = ggml_backend_alloc_ctx_tensors(xctx, e.hip);
++        if (xbuf == nullptr) { die("allocation of the activations failed"); }
++
++        const size_t nodes = 64 + 8*ps.size();
++        ggml_init_params gp = { ggml_tensor_overhead()*nodes + ggml_graph_overhead_custom(nodes, false), nullptr, true };
++        ctx = ggml_init(gp);
++        gf = ggml_new_graph_custom(ctx, nodes, false);
++        for (const pair_t * p : ps) {
++            if (p->K != K) { die("pairs of different width in one graph"); }
++            ggml_tensor * u = ggml_mul_mat(ctx, p->up, x);
++            ggml_tensor * g = ggml_mul_mat(ctx, p->gate, x);
++            ggml_tensor * o = ggml_swiglu_split(ctx, g, u);
++            ggml_set_output(o);
++            if (kind == OUTPUT) { ggml_set_output(u); } // only here: in READER the second reader alone must stop the fusion
++            ggml_build_forward_expand(gf, o);
++            if (kind == READER) {
++                ggml_tensor * r = ggml_scale(ctx, u, 2.0f);
++                ggml_set_output(r);
++                ggml_build_forward_expand(gf, r);
++                scaled.push_back(r);
++            }
++            out.push_back(o); up.push_back(u);
++        }
++        ggml_backend_t backends[2] = { e.hip, e.cpu };
++        sched = ggml_backend_sched_new(backends, nullptr, 2, nodes, false, true);
++        if (sched == nullptr || !ggml_backend_sched_alloc_graph(sched, gf)) { die("graph allocation failed"); }
++    }
++    void set_x(const std::vector<float> & v) { ggml_backend_tensor_set(x, v.data(), 0, v.size()*sizeof(float)); }
++    // what the backend's counters show for this call: fused triples, products of the packed kernel, replays of a captured graph
++    counts_t compute() {
++        const counts_t b = { fused_count(), packed_count(), replay_count.load() };
++        if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++        return { fused_count() - b.fused, packed_count() - b.packed, replay_count.load() - b.replays };
++    }
++    void get(ggml_tensor * t, std::vector<float> & v) {
++        v.resize(ggml_nelements(t));
++        ggml_backend_tensor_get(t, v.data(), 0, v.size()*sizeof(float));
++    }
++    void free() {
++        ggml_backend_sched_free(sched); ggml_free(ctx); ggml_backend_buffer_free(xbuf); ggml_free(xctx);
++    }
++};
++
++struct diff_t { int64_t n = 0; double max_abs = 0; int64_t first = -1; };
++static diff_t bits_diff(const std::vector<float> & a, const std::vector<float> & b) {
++    diff_t d;
++    if (a.size() != b.size()) { d.n = -1; return d; }
++    for (size_t i = 0; i < a.size(); i++) {
++        if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
++            if (d.first < 0) { d.first = (int64_t) i; }
++            d.n++;
++            d.max_abs = std::max(d.max_abs, std::fabs((double) a[i] - (double) b[i]));
++        }
++    }
++    return d;
++}
++
++static int check(env_t & e, const std::vector<int> & rows, const std::string & expect, const char * sums_path) {
++    FILE * sums = sums_path ? fopen(sums_path, "w") : nullptr;
++    if (sums_path && sums == nullptr) { die("cannot write the sums file"); }
++    int fails = 0, skipped = 0, cases = 0;
++    printf("%-10s %5s %18s | %-8s %-8s %-8s | %6s %7s | %7s %7s %7s %7s %7s | %s\n",
++        "pair", "rows", "hash of plain", "plain", "reader", "output", "later", "replays", "plain =", "reader", "scaled", "replay", "finite", "result");
++    printf("%-10s %5s %18s | %-8s %-8s %-8s | %6s %7s | %7s %7s %7s %7s %7s |\n",
++        "", "", "", "fus/pack", "fus/pack", "fus/pack", "fused", "new x", "output", "= outp", "= 2 up", "= outp", "");
++    for (const pair_t & p : e.pairs) {
++        for (int N : rows) {
++            cases++;
++            if (out_of_time()) { skipped++; continue; }
++            printf("case %s %d\n", p.name.c_str(), N); fflush(stdout);
++            const uint64_t seed = fnv(p.name.data(), p.name.size()) ^ ((uint64_t) N*0x9E3779B97F4A7C15ull);
++            std::vector<float> x, x2;
++            make_x(x, p.K, N, seed);
++            make_x(x2, p.K, N, seed + 1);
++            std::vector<const pair_t *> one = { &p };
++
++            // reference: the up product is an output
++            graph_t go; go.build(e, one, N, OUTPUT); go.set_x(x);
++            const counts_t co = go.compute();
++            std::vector<float> ref, ref_up, ref2;
++            go.get(go.out[0], ref); go.get(go.up[0], ref_up);
++            go.set_x(x2); const counts_t co2 = go.compute(); go.get(go.out[0], ref2);
++            go.free();
++
++            // second reader of the up product, which is no output
++            graph_t gr; gr.build(e, one, N, READER); gr.set_x(x);
++            const counts_t cr = gr.compute();
++            std::vector<float> ro, rs;
++            gr.get(gr.out[0], ro); gr.get(gr.scaled[0], rs);
++            gr.free();
++            // the scale kernel computes scale*x + bias with a bias of 0: exact, and -0 becomes +0, as here
++            std::vector<float> twice(ref_up.size());
++            for (size_t k = 0; k < twice.size(); k++) { volatile float zero = 0.0f; twice[k] = 2.0f*ref_up[k] + zero; }
++
++            // the graph that may be fused: direct, captured, replayed, then two replays with new activations
++            graph_t gp; gp.build(e, one, N, PLAIN); gp.set_x(x);
++            const counts_t cp = gp.compute();
++            std::vector<float> po, pr;
++            gp.get(gp.out[0], po);
++            bool replay_same = true, replayed = true;
++            uint64_t fused_later = 0, replays_new = 0;
++            for (int it = 0; it < 4; it++) {
++                if (it == 2) { gp.set_x(x2); }
++                const counts_t c = gp.compute();
++                fused_later += c.fused;
++                gp.get(gp.out[0], pr);
++                replay_same = replay_same && bits_diff(pr, it < 2 ? ref : ref2).n == 0;
++                if (it >= 2) { replays_new += c.replays; replayed = replayed && c.replays >= 1; }
++            }
++            gp.free();
++
++            const diff_t d_plain = bits_diff(po, ref), d_reader = bits_diff(ro, ref), d_scaled = bits_diff(rs, twice);
++            int64_t bad = 0;
++            for (float v : po) { bad += !std::isfinite(v); }
++            const bool refs_unfused = co.fused == 0 && co2.fused == 0 && cr.fused == 0;
++            bool path = true;
++            if (expect == "fused")  { path = cp.fused == 1 && cp.packed == 0; }
++            if (expect == "stock")  { path = cp.fused == 0 && cp.packed == 0 && fused_later == 0; }
++            if (expect == "packed") { path = cp.fused == 0 && cp.packed == 2 && fused_later == 0; }
++            const bool ok = d_plain.n == 0 && d_reader.n == 0 && d_scaled.n == 0 && replay_same && replayed && bad == 0 && refs_unfused && path;
++            const auto fp = [](const counts_t & c) { return std::to_string(c.fused) + "/" + std::to_string(c.packed); };
++            printf("%-10s %5d   %016" PRIx64 " | %-8s %-8s %-8s | %6" PRIu64 " %7" PRIu64 " | %7s %7s %7s %7s %7s | %s\n",
++                p.name.c_str(), N, fnv(po.data(), po.size()*sizeof(float)), fp(cp).c_str(), fp(cr).c_str(), fp(co).c_str(), fused_later, replays_new,
++                d_plain.n == 0 ? "yes" : "NO", d_reader.n == 0 ? "yes" : "NO", d_scaled.n == 0 ? "yes" : "NO", replay_same ? "yes" : "NO",
++                bad == 0 ? "yes" : "NO", ok ? "ok" : "FAIL");
++            if (d_plain.n != 0) {
++                printf("    plain differs from the reference in %" PRId64 " of %zu values, largest difference %.6g, first at row %" PRId64 " column %" PRId64 "\n",
++                    d_plain.n, po.size(), d_plain.max_abs, d_plain.first % p.M, d_plain.first / p.M);
++            }
++            if (!refs_unfused) { printf("    a reference graph was fused: output %" PRIu64 " and %" PRIu64 ", reader %" PRIu64 "\n", co.fused, co2.fused, cr.fused); }
++            if (!replayed)     { printf("    no replay of the captured graph on a call with new activations\n"); }
++            if (!path)         { printf("    expected %s, the first plain call shows %" PRIu64 " fused triples and %" PRIu64 " packed products\n", expect.c_str(), cp.fused, cp.packed); }
++            if (sums) { fprintf(sums, "%s %d %016" PRIx64 "\n", p.name.c_str(), N, fnv(po.data(), po.size()*sizeof(float))); }
++            fflush(stdout);
++            fails += !ok;
++        }
++    }
++    if (sums && fclose(sums) != 0) { die("cannot write the sums file"); }
++    if (skipped) { printf("out of time after %.0f s: %d of %d cases were not run\n", deadline_s, skipped, cases); }
++    fails += skipped;
++    printf("%s: %d of %d cases failed, expected %s, %" PRIu64 " fused triples and %" PRIu64 " packed products in this process\n",
++        fails ? "FAILED" : "ALL OK", fails, cases, expect.c_str(), fused_count(), packed_count());
++    return fails;
++}
++
++static int time_all(env_t & e, const std::vector<int> & rows, int repeats, const std::string & expect) {
++    std::vector<const pair_t *> all;
++    for (const pair_t & p : e.pairs) { all.push_back(&p); }
++    printf("%5s %12s %12s %12s %8s   (%zu pairs in turn, %d repeats, microseconds per triple)\n", "rows", "median", "min", "max", "fused", all.size(), repeats);
++    int fails = 0;
++    for (int N : rows) {
++        if (out_of_time()) { printf("out of time: %d rows not run\n", N); fails++; continue; }
++        std::vector<float> x;
++        make_x(x, all[0]->K, N, 1234567 + N);
++        graph_t g; g.build(e, all, N, PLAIN); g.set_x(x);
++        // direct, then captured: the host code runs in both, so every triple is counted twice when it is fused
++        uint64_t fused = 0;
++        for (int w = 0; w < 3; w++) { fused += g.compute().fused; ggml_backend_synchronize(e.hip); }
++        std::vector<double> t;
++        for (int r = 0; r < repeats; r++) {
++            const double t0 = now_us();
++            fused += g.compute().fused;
++            ggml_backend_synchronize(e.hip);
++            t.push_back((now_us() - t0)/all.size());
++        }
++        std::sort(t.begin(), t.end());
++        const bool ok = expect == "any" || (expect == "fused" ? fused == 2*all.size() : fused == 0);
++        printf("time %5d %12.1f %12.1f %12.1f %8" PRIu64 " %s\n", N, t[t.size()/2], t.front(), t.back(), fused, ok ? "ok" : "FAIL");
++        fflush(stdout);
++        fails += !ok;
++        g.free();
++    }
++    printf("%s: %d of %zu row counts failed, expected %s\n", fails ? "FAILED" : "ALL OK", fails, rows.size(), expect.c_str());
++    return fails;
++}
++
++static std::vector<int> parse_list(const char * s) {
++    std::vector<int> v;
++    for (const char * p = s; *p; ) {
++        v.push_back(atoi(p));
++        p = strchr(p, ',');
++        if (p == nullptr) { break; }
++        p++;
++    }
++    return v;
++}
++
++int main(int argc, char ** argv) {
++    t_start = now_us();
++    const char * usage = "usage: test-hip-fuse-glu check|time (--gguf FILE [--pairs LIST] | --synth K) [--rows LIST] [--expect fused|stock|packed|any] [--sums FILE] [--repeats R] [--deadline S]";
++    if (argc < 2 || argc % 2 != 0) { die(usage); }
++    const std::string mode = argv[1];
++    const char * gguf = nullptr;
++    const char * sums = nullptr;
++    std::vector<int> pairs = { 0 }, rows = { 17, 64, 256, 504, 512 };
++    std::string expect = "any";
++    int repeats = 20, synth = 0;
++    for (int i = 2; i + 1 < argc; i += 2) {
++        const std::string a = argv[i];
++        if      (a == "--gguf")     { gguf = argv[i + 1]; }
++        else if (a == "--synth")    { synth = atoi(argv[i + 1]); }
++        else if (a == "--pairs")    { pairs = parse_list(argv[i + 1]); }
++        else if (a == "--rows")     { rows = parse_list(argv[i + 1]); }
++        else if (a == "--expect")   { expect = argv[i + 1]; }
++        else if (a == "--sums")     { sums = argv[i + 1]; }
++        else if (a == "--repeats")  { repeats = atoi(argv[i + 1]); }
++        else if (a == "--deadline") { deadline_s = atof(argv[i + 1]); }
++        else { die(usage); }
++    }
++    const bool expect_ok = expect == "fused" || expect == "stock" || expect == "any" || (expect == "packed" && mode == "check");
++    if ((gguf == nullptr) == (synth == 0) || (mode != "check" && mode != "time") || !expect_ok || repeats < 1 || rows.empty()) { die(usage); }
++    for (int N : rows) { if (N < 1) { die("bad row count"); } }
++    printf("GGML_HIP_FUSE_GLU=%s GGML_HIP_GLIMMER_Q4K=%s GGML_HIP_FEW_WIDE=%s\n", getenv("GGML_HIP_FUSE_GLU") ? getenv("GGML_HIP_FUSE_GLU") : "(unset)",
++        getenv("GGML_HIP_GLIMMER_Q4K") ? getenv("GGML_HIP_GLIMMER_Q4K") : "(unset)", getenv("GGML_HIP_FEW_WIDE") ? getenv("GGML_HIP_FEW_WIDE") : "(unset)");
++    fflush(stdout);
++    env_t e = init();
++    if (gguf) { load_pairs(e, gguf, pairs); } else { synth_pair(e, synth, 19968); }
++    fflush(stdout);
++    const int fails = mode == "check" ? check(e, rows, expect, sums) : time_all(e, rows, repeats, expect);
++    fflush(stdout);
++    ggml_backend_buffer_free(e.wbuf); ggml_free(e.wctx);
++    ggml_backend_free(e.hip); ggml_backend_free(e.cpu);
++    return fails ? 1 : 0;
++}
+-- 
+2.56.1
+
