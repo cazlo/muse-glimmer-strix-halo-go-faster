@@ -22,6 +22,8 @@ A series for llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`), HIP 
 | `0014-tests-graph-replay-use-counts.patch` | A test that fails without 0013 | test only |
 | `0015-hip-fattn-gqa16.patch` | [Grouped attention](#grouped-attention-0015-to-0016): reads K/V once for 16 grouped Q heads (`gfx11`, head size 128) | `GGML_HIP_FATTN_GQA16=1` |
 | `0016-tests-fattn-gqa16.patch` | Attention FP64/timing driver and whole-model step driver | test only |
+| `0017-hip-step-column-groups.patch` | [Column groups](#column-groups-0017-to-0018): 17 to 32 columns in groups of 16 for small `Q4_K` and `BF16` products, plus opt-in `O` in the wide kernel at 17 to 32 columns | `GGML_HIP_GLIMMER_STEP_GROUPS=1`; `GGML_HIP_GLIMMER_Q4K_WIDE_O=1` with the switches of 0006 |
+| `0018-tests-step-column-groups.patch` | Bit-exact unit test for 0017, including misaligned BF16 views | test only |
 
 A second series, after 0001 to 0005 and **instead of** 0006 to 0014:
 
@@ -47,6 +49,7 @@ Our builds also had the three test patches named there, and 0004 and 0005. The c
 - [The wide kernel (0006 to 0008)](#the-wide-kernel-0006-to-0008)
 - [Fusion inside the wide kernel (0009 to 0014)](#fusion-inside-the-wide-kernel-0009-to-0014)
 - [Grouped attention (0015 to 0016)](#grouped-attention-0015-to-0016)
+- [Column groups (0017 to 0018)](#column-groups-0017-to-0018)
 - [The fusion (`fuse-glu/`)](#the-fusion-fuse-glu)
 
 # The small patch (0001)
@@ -170,7 +173,7 @@ This is the combination we measured. To build it, add 0006 to the command above.
 ## When it is used
 
 - `GGML_HIP_GLIMMER_Q4K_WIDE=1` and `GGML_HIP_GLIMMER_Q4K=1`, 17 to 512 columns, and the conditions of the [uniform kernel](#the-uniform-kernel-0002-to-0005) on the weights.
-- **Not for weights of 6,656 x 4,096 (6,656 rows of 4,096 weights), the shape of `attn_output`:** with inputs of -1 and +1 its largest error was 1.52 times stock's, above the limit of 1.5 fixed beforehand. Stock multiplies this shape. The kernel for 3 to 16 columns has the same error and still takes it.
+- **Not for weights of 6,656 x 4,096 (6,656 rows of 4,096 weights), the shape of `attn_output`:** with inputs of -1 and +1 its largest error was 1.52 times stock's, above the limit of 1.5 fixed beforehand. Stock multiplies this shape. The kernel for 3 to 16 columns has the same error and still takes it. Patch `0017` adds `GGML_HIP_GLIMMER_Q4K_WIDE_O=1` (off by default) as an accepted exception that opts `O` in at 17 to 32 columns only; above 32 columns it always stays on stock.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -246,6 +249,27 @@ The first fused product is logged as a warning, so that the server's log shows t
 - **Whole-model logits (final build):** passes frozen limits at 4, 16, 32 and 512 rows, **with 32 rows at 91% of the mean KL limit (`4.64e-4` of `5.08e-4`) and 93% of p99 (`0.00594` of `0.00641`)**.
 - **Slot isolation and FP64:** 33 of 33 wrapped-window gap checks match stock's split pieces; 0 repeat, masked-cell or cross-stream bit changes across 120 FP64 cases; switch off produces identical device code for all 673 functions of the changed files.
 - **Applies:** `0015` applies alone on b13489 or after `0001` to `0014`. `0016` needs `0001` to `0008` and [`patches/server/0004`](../server/README.md) before it, for its `tests/CMakeLists.txt` context. To apply everything: `0001` to `0014`, then all server patches, then `0015` onward.
+
+# Column groups (0017 to 0018)
+
+**Both switches off by default, prototype, measured on one machine (Gorgon Halo, Radeon 8065S).** Cuts a 32-row step at 40,964 tokens per slot by 5.31 ms (139.99 to 134.69 ms, -3.8%) with `GGML_HIP_GLIMMER_STEP_GROUPS=1`, and by another 3.41 ms (to 131.28 ms, -6.2% total) with `GGML_HIP_GLIMMER_Q4K_WIDE_O=1`. 16-row steps are unchanged. [Results](../../results/2026-12-26-hip-column-groups/README.md).
+
+## What it does
+
+- **`GGML_HIP_GLIMMER_STEP_GROUPS=1` (`mm.cu`, no new kernel):** dispatches products of 17 to 32 columns whose weights the 16-column kernels handle well (`Q4_K` with at most 1,024 rows — K, V and small drafter matrices — and `BF16` drafter products) in groups of 16 columns in one launch, broadcasting the weight matrix across groups. The wide kernel and fusions run first; column groups take only what they refuse.
+- **`GGML_HIP_GLIMMER_Q4K_WIDE_O=1` (`mmq-glimmer-q4k-wide.cu`, accepted exception, off by default):** opts the `6,656 x 4,096` attention output projection `O` (target and drafter) into the wide kernel **at 17 to 32 columns only**. The recorded single-matrix miss (`1.52` against the `1.5` limit in [the wide kernel](#the-wide-kernel-0006-to-0008)) stands; this switch is an explicit opt-in exception for 17 to 32 columns. Above 32 columns `O` stays on stock. It acts only with `GGML_HIP_GLIMMER_Q4K=1` and `GGML_HIP_GLIMMER_Q4K_WIDE=1`.
+
+## When it is used
+
+- `gfx1151` only, dense 2D F32 inputs and outputs, 17 to 32 columns (default; `_MAX_COLS` up to 64).
+- `Q4_K` with at most 1,024 rows (`_MAX_ROWS`), or `BF16` with rows a multiple of 8 bytes apart, weights 4-byte aligned, and activations 8-byte aligned (`_TYPES=3` for both, `1` Q4_K only, `2` BF16 only; `_CALLS=1` uses separate launches per group).
+- Misaligned or padded views and all other shapes stay on stock.
+
+## Checks and dependencies
+
+- **Unit test (`0018`, `test-glimmer-step-groups`):** passes all 5 settings on the final build (69 cases each, 0 failures): 30/30 required shapes bit-exact against 16-column products (50/50 at 64 max columns) and 9/9 misaligned/padded BF16 views refused.
+- **Whole-model logits:** passes frozen 32-row limits with groups alone (`73` flips, mean KL `0.000446`, p99 `0.00527`) and with groups + `O` + all switches on the final build (`60` flips, mean KL `0.000414`, p99 `0.00473`).
+- **Applies:** `0017` and `0018` apply cleanly on top of `patches/hip/` `0001` to `0014` (`0017` modifies `mmq-glimmer-q4k-wide.cu` from `0006`). They need no server patches, and not `0015` or `0016`.
 - **Origin and licence:** written for these patches against b13489 inside `ggml/src/ggml-cuda/` and `tests/`, MIT (Copyright (c) 2023-2026 The ggml authors). No code was taken from other repositories.
 
 # The fusion (`fuse-glu/`)

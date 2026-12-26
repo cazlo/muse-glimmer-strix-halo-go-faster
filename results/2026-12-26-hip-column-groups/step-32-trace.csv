@@ -1,0 +1,40 @@
+kind,unset_kernels,unset_ms,groups_kernels,groups_ms,groups_o_kernels,groups_o_ms
+whole step,1738,139.99,1716,134.69,1716,131.28
+"target part, to the start of the injection",0,115.56,0,111.47,0,108.66
+"products: FFN gate, up and SwiGLU, one kernel",52,34.97,52,34.96,52,35.03
+"attention, 13 global layers",39,25.97,39,25.86,39,25.95
+products: FFN down,52,16.79,52,16.79,52,16.72
+"attention, 39 sliding layers",117,6.71,117,6.66,117,6.68
+products: O (stock kernel),52,6.39,52,6.40,,
+products: K and V (stock kernel),104,5.98,104,1.89,104,1.93
+products: O,,,,,52,3.97
+products: output gate,52,3.78,52,3.82,52,3.84
+products: Q,52,3.53,52,3.53,52,3.53
+product: output head,1,3.14,1,3.15,1,3.15
+norms with their weight (4 per layer),236,1.56,236,1.60,236,1.20
+rounding activations,313,1.35,313,1.29,313,1.20
+norm and rotary of Q and K,78,0.44,78,0.43,78,0.43
+cache writes of K and V,104,0.24,104,0.20,104,0.21
+logit scale and softcap,2,0.24,2,0.24,2,0.24
+output gate: sigmoid and multiply,52,0.20,52,0.20,52,0.20
+features kept for the drafter,5,0.04,5,0.04,5,0.04
+"get_rows (embedding, output rows)",3,0.02,3,0.02,3,0.02
+"copies and fills (inputs, logits to the host)",7,0.01,7,0.01,7,0.01
+residual adds,1,0.01,1,0.01,1,0.01
+"drafter: Q4_K products, packed kernels",21,6.21,21,6.34,26,6.65
+drafter: attention,10,3.17,10,3.13,10,3.17
+drafter: output head,1,3.14,1,3.14,1,3.14
+drafter: BF16 products (BLAS),12,2.74,1,0.01,1,0.01
+"drafter: norms, convolution parts, copies, cache writes",289,1.63,267,1.76,267,1.73
+of the drafter's kernels: injection pass,0,1.46,0,1.24,0,1.24
+drafter: BF16 products,1,0.00,12,1.40,12,1.39
+"drafter: Q4_K products, stock kernel (1024 weight rows)",20,1.21,20,0.74,20,0.76
+"drafter: Q4_K products, stock kernel (6656 weight rows)",5,0.68,5,0.65,,
+drafter: top-k,10,0.42,10,0.43,10,0.42
+drafter: rounding activations,47,0.26,47,0.26,47,0.26
+"gaps over 20 us, drafter",4,3.31,4,3.64,4,3.64
+"gaps under 20 us, target",1319,2.62,1319,2.73,1319,2.58
+"gaps over 20 us, between target and drafter",1,0.94,1,0.92,1,0.99
+"gaps over 20 us, target",3,0.97,3,0.92,3,0.94
+"gaps under 20 us, drafter",411,0.96,389,0.90,389,0.87
+"gap before the next step (CPU: sampling, server)",1,0.23,1,0.22,1,0.24

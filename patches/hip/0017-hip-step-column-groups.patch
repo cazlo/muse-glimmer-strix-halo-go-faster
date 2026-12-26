@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 07:24:48 -0800
+Subject: [PATCH] hip: products of 17 to 32 columns in groups of 16 for the
+ kernels for few columns
+
+GGML_HIP_GLIMMER_STEP_GROUPS=1, gfx1151 only, off by default. BF16 weights only with rows a multiple of 8 bytes apart,
+a base aligned to 4 bytes and activations aligned to 8. A counter of the products in groups for the test.
+GGML_HIP_GLIMMER_Q4K_WIDE_O=1 lets the wide kernel take the attention output matrix at 17 to 32 columns, off by
+default, to measure.
+---
+ ggml/src/ggml-cuda/mm.cu                   | 133 +++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-glimmer-q4k-wide.cu |   8 +-
+ 2 files changed, 140 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index e66d70fdd..4d3548458 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -12,7 +12,11 @@
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
+ 
++#include <algorithm>
++#include <atomic>
+ #include <cctype>
++#include <cinttypes>
++#include <cstdlib>
+ #include <cstring>
+ 
+ static __global__ void k_compute_batched_ptrs(
+@@ -433,6 +437,131 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     }
+ }
+ 
++// GGML_HIP_GLIMMER_STEP_GROUPS=1 (gfx1151 only, off by default): a product with 17 to 32 src1 columns whose weights the
++// kernels for at most 16 columns take is given to those kernels in groups of 16 columns, the groups as channels of one
++// launch. The values of a column are those of the same column in a product of 16 columns. Without it such a product of
++// Q4_K weights goes to MMQ and one of BF16 weights to the BLAS, both made for many columns: with few weight rows they
++// take several times as long as the kernels for few columns.
++// BF16 weights are taken only if their rows lie a multiple of 8 bytes apart, their base is aligned to 4 bytes and that of
++// the activations to 8: the kernel loads both in pairs. Other views stay where they were.
++//   GGML_HIP_GLIMMER_STEP_GROUPS_MAX_COLS (default 32, at most 64)
++//   GGML_HIP_GLIMMER_STEP_GROUPS_MAX_ROWS (default 1024): Q4_K weights with more rows stay where they are
++//   GGML_HIP_GLIMMER_STEP_GROUPS_TYPES    (default 3): 1 Q4_K weights, 2 BF16 weights
++//   GGML_HIP_GLIMMER_STEP_GROUPS_CALLS    (default 0): 1 launches every group on its own, to measure
++static int ggml_cuda_step_groups_env(const char * name, const int default_value) {
++    const char * env = getenv(name);
++    if (env == nullptr || *env == '\0') {
++        return default_value;
++    }
++    char * end = nullptr;
++    const long v = strtol(env, &end, 10);
++    return *end != '\0' || v < 0 || v > (1 << 30) ? default_value : (int) v;
++}
++
++#if defined(GGML_USE_HIP)
++// products given to the kernels in column groups: [0] BF16 weights, [1] Q4_K weights
++static std::atomic<int64_t> ggml_cuda_step_groups_products[2];
++
++// Hook for tests/test-glimmer-step-groups.cpp, which finds it with dlsym: kind 0 BF16 weights, 1 Q4_K weights.
++extern "C" __attribute__((visibility("default"))) int64_t ggml_cuda_glimmer_step_groups_count(const int kind) {
++    return kind == 0 || kind == 1 ? ggml_cuda_step_groups_products[kind].load() : -1;
++}
++#endif // defined(GGML_USE_HIP)
++
++static bool ggml_cuda_mul_mat_col_groups(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++        const int cc, const int warp_size) {
++#if defined(GGML_USE_HIP)
++    static const bool enabled  = ggml_cuda_step_groups_env("GGML_HIP_GLIMMER_STEP_GROUPS", 0) == 1;
++    static const int  max_cols = std::min(ggml_cuda_step_groups_env("GGML_HIP_GLIMMER_STEP_GROUPS_MAX_COLS", 32), 64);
++    static const int  max_rows = ggml_cuda_step_groups_env("GGML_HIP_GLIMMER_STEP_GROUPS_MAX_ROWS", 1024);
++    static const int  types    = ggml_cuda_step_groups_env("GGML_HIP_GLIMMER_STEP_GROUPS_TYPES", 3);
++    static const int  calls    = ggml_cuda_step_groups_env("GGML_HIP_GLIMMER_STEP_GROUPS_CALLS", 0);
++    constexpr int64_t ng = 16; // columns of a group
++
++    GGML_TENSOR_BINARY_OP_LOCALS;
++    if (!enabled || cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151 || ne11 <= ng || ne11 > max_cols) {
++        return false;
++    }
++    const bool q4k  = src0->type == GGML_TYPE_Q4_K && (types & 1) != 0 && ne01 <= max_rows;
++    const bool bf16 = src0->type == GGML_TYPE_BF16 && (types & 2) != 0;
++    if ((!q4k && !bf16) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++            ne02 != 1 || ne03 != 1 || ne12 != 1 || ne13 != 1 || ne2 != 1 || ne3 != 1 ||
++            nb10 != sizeof(float) || nb11 != (size_t) ne10*sizeof(float) || nb0 != sizeof(float) || nb1 != (size_t) ne0*sizeof(float) ||
++            ne0 != ne01 || ne1 != ne11) {
++        return false;
++    }
++    // ggml_cuda_should_use_mmf lets row strides of 4 bytes through, on which mul_mat_f_cuda then stops
++    if (bf16 && (nb01 % 8 != 0 || (uintptr_t) src0->data % 4 != 0 || (uintptr_t) src1->data % 8 != 0)) {
++        return false;
++    }
++
++    // columns [col0, col0 + 16*ngroups) as ngroups channels of 16 columns
++    const auto views = [&](const int64_t col0, const int64_t ngroups, ggml_tensor & s1, ggml_tensor & d) {
++        s1 = *src1;
++        s1.data  = (char *) src1->data + col0*nb11;
++        s1.ne[1] = ng;
++        s1.ne[2] = ngroups;
++        s1.nb[2] = ng*nb11;
++        s1.nb[3] = ngroups*s1.nb[2];
++        d = *dst;
++        d.data  = (char *) dst->data + col0*nb1;
++        d.ne[1] = ng;
++        d.ne[2] = ngroups;
++        d.nb[2] = ng*nb1;
++        d.nb[3] = ngroups*d.nb[2];
++    };
++
++    // The whole groups from column 0, then, if columns are left, the last 16 columns: a group that begins before the end of
++    // the one before it computes those columns again, with the same values. calls == 1: every group in a launch of its own.
++    constexpr int max_parts = 4;
++    const int64_t nfull = ne11/ng;
++    const bool    tail  = ne11 % ng != 0;
++    ggml_tensor s1[max_parts];
++    ggml_tensor d[max_parts];
++    int nparts = 0;
++    if (calls == 1) {
++        for (int64_t g = 0; g < nfull; ++g) {
++            views(g*ng, 1, s1[nparts], d[nparts]);
++            nparts++;
++        }
++    } else {
++        views(0, nfull, s1[nparts], d[nparts]);
++        nparts++;
++    }
++    if (tail) {
++        views(ne11 - ng, 1, s1[nparts], d[nparts]);
++        nparts++;
++    }
++
++    for (int i = 0; i < nparts; ++i) {
++        const bool ok = q4k ?
++            ggml_cuda_should_use_mmq_few(src0, &s1[i], nullptr, &d[i], cc) :
++            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ng, /*mul_mat_id =*/ false);
++        if (!ok) {
++            return false;
++        }
++    }
++    static std::atomic<bool> logged[2]; // once per kind of weights, for the logs of the tests
++    if (!logged[q4k].exchange(true)) {
++        GGML_LOG_INFO("%s: first product in column groups: %s weights %" PRId64 " x %" PRId64 ", %" PRId64 " columns in %d launches\n",
++            __func__, ggml_type_name(src0->type), ne01, ne00, ne11, nparts);
++    }
++    for (int i = 0; i < nparts; ++i) {
++        if (q4k) {
++            ggml_cuda_mul_mat_q_few(ctx, src0, &s1[i], nullptr, &d[i], nullptr);
++        } else {
++            ggml_cuda_mul_mat_f(ctx, src0, &s1[i], nullptr, &d[i]);
++        }
++    }
++    ggml_cuda_step_groups_products[q4k]++;
++    return true;
++#else
++    GGML_UNUSED_VARS(ctx, src0, src1, dst, cc, warp_size);
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
+ // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -494,6 +623,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         }
+     }
+ 
++    if (!use_mmq_few && !scale_fold && ggml_cuda_mul_mat_col_groups(ctx, src0, src1, dst, cc, warp_size)) {
++        return false;
++    }
++
+     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
+         // The custom vector kernel can be used over batched cuBLAS GEMM.
+         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k-wide.cu b/ggml/src/ggml-cuda/mmq-glimmer-q4k-wide.cu
+index 00b1160b0..296ab4612 100644
+--- a/ggml/src/ggml-cuda/mmq-glimmer-q4k-wide.cu
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k-wide.cu
+@@ -427,8 +427,14 @@ static int glimmer_q4k_wide_max_cols() {
+ bool ggml_cuda_glimmer_q4k_wide_takes(const int64_t ne00, const int64_t ne01, const int64_t ncols) {
+     // The attention output matrix of the 30B model stays on stock: with an input of -1 and +1 its largest error is 1.52 times
+     // stock's, above the limit of 1.5 that was fixed before the first run (the 3-to-16-column kernel has the same error).
++    // GGML_HIP_GLIMMER_Q4K_WIDE_O=1 takes it over all the same at 17 to 32 columns, where stock takes 1.6 times as long; with
++    // more columns it stays on stock, where reading gained nothing. The drafter's matrix of this shape goes the same way.
++    // Off by default.
+     if (ne00 == 4096 && ne01 == 6656) {
+-        return false;
++        static const bool take_o = glimmer_q4k_wide_env_int("GGML_HIP_GLIMMER_Q4K_WIDE_O", 0) == 1;
++        if (!take_o || ncols < 17 || ncols > 32) {
++            return false;
++        }
+     }
+     return ggml_cuda_glimmer_q4k_wide_enabled() && ncols >= glimmer_q4k_wide_min_cols() && ncols <= glimmer_q4k_wide_max_cols();
+ }

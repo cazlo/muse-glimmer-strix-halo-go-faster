@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 07:24:48 -0800
+Subject: [PATCH] tests: products in column groups against the 16-column
+ products, bit by bit
+
+Counts the products that the backend gave to the groups, and checks that BF16 weight views with rows 13,316 bytes
+apart or a base 2 bytes off, and activations 4 bytes off, are left where they were.
+---
+ tests/CMakeLists.txt               |   4 +
+ tests/test-glimmer-step-groups.cpp | 239 +++++++++++++++++++++++++++++
+ 2 files changed, 243 insertions(+)
+ create mode 100644 tests/test-glimmer-step-groups.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1c1bbda4b..eb2634e26 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -493,4 +493,8 @@ if (GGML_HIP)
+     add_executable(test-glimmer-q4k-wide test-glimmer-q4k-wide.cpp)
+     target_compile_features(test-glimmer-q4k-wide PRIVATE cxx_std_17)
+     target_link_libraries(test-glimmer-q4k-wide PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
++
++    add_executable(test-glimmer-step-groups test-glimmer-step-groups.cpp)
++    target_compile_features(test-glimmer-step-groups PRIVATE cxx_std_17)
++    target_link_libraries(test-glimmer-step-groups PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
+ endif()
+diff --git a/tests/test-glimmer-step-groups.cpp b/tests/test-glimmer-step-groups.cpp
+new file mode 100644
+index 000000000..f7a61a90a
+--- /dev/null
++++ b/tests/test-glimmer-step-groups.cpp
+@@ -0,0 +1,239 @@
++// Stand-alone test of GGML_HIP_GLIMMER_STEP_GROUPS (ggml/src/ggml-cuda/mm.cu): a product with 17 to 32 src1 columns that is
++// given to the kernels for at most 16 columns in groups of 16 must have, column by column, the bits of the same column in a
++// product of 16 columns. Public ggml API only, through the dispatch of the backend.
++//
++//   test-glimmer-step-groups on|off
++//     on:  the switch is set in the environment; every case that the switch takes must be equal bit by bit
++//     off: the switch is unset; reports what is equal (stock's kernels for many columns usually are not) and fails only on
++//          values that are not finite or columns that were not written
++// Every graph is computed four times with new inputs, so a captured and replayed graph is covered too.
++// The backend counts the products that it gave to the kernels in groups (a hook found with dlsym): a case that the switch
++// takes must count at least once in its four runs (a replayed graph does not pass the dispatch again), every other case
++// not at all.
++// Views that the kernel for BF16 weights cannot load in pairs (rows 13,316 bytes apart, weights that begin 2 bytes off,
++// activations that begin 4 bytes off) must stay where they were with the switch set: not counted, and the values of the
++// plain product within 2% of the largest value of the column (another kernel computes them).
++// Exit code: 0 passed, 1 failed.
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <dlfcn.h>
++
++#include <algorithm>
++#include <cinttypes>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static void die(const char * msg) { fprintf(stderr, "error: %s\n", msg); exit(1); }
++
++typedef int64_t (*count_fn)(int kind); // products in column groups so far: kind 0 BF16 weights, 1 Q4_K weights
++static count_fn hook_count;
++
++static uint64_t rng_state = 1;
++static float rnd() { // uniform in [-1, 1)
++    rng_state = rng_state*6364136223846793005ull + 1442695040888963407ull;
++    return (float) ((rng_state >> 40)/8388608.0 - 1.0);
++}
++
++struct tensors_t {
++    ggml_context * ctx = nullptr;
++    ggml_backend_buffer_t buf = nullptr;
++    void init(size_t ntensors, size_t graph_nodes = 0) {
++        ggml_init_params p = { ggml_tensor_overhead()*ntensors + (graph_nodes ? ggml_graph_overhead_custom(graph_nodes, false) : 0), nullptr, true };
++        ctx = ggml_init(p);
++    }
++    void alloc(ggml_backend_t backend, bool weights) {
++        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        if (buf == nullptr) { die("allocation failed"); }
++        if (weights) { ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS); }
++    }
++    void free() { ggml_backend_buffer_free(buf); ggml_free(ctx); }
++};
++
++// one product w*x of N columns as a graph of its own, kept for repeated runs
++struct product_t {
++    tensors_t t; ggml_tensor * x0 = nullptr; ggml_tensor * x = nullptr; ggml_tensor * y = nullptr; ggml_cgraph * gf = nullptr; int N = 0; size_t xoff = 0;
++    // xoff_floats: the activations are a view that begins so many floats into its tensor
++    void make(ggml_backend_t backend, ggml_tensor * w, int64_t K, int n, int xoff_floats = 0) {
++        N = n; xoff = (size_t) xoff_floats*sizeof(float); t.init(6, 8);
++        x0 = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, K, N + (xoff_floats ? 1 : 0));
++        x  = xoff_floats ? ggml_view_2d(t.ctx, x0, K, N, (size_t) K*sizeof(float), xoff) : x0;
++        y  = ggml_mul_mat(t.ctx, w, x);
++        gf = ggml_new_graph_custom(t.ctx, 8, false);
++        ggml_build_forward_expand(gf, y);
++        t.alloc(backend, false);
++    }
++    void run(ggml_backend_t backend, const float * xd, int64_t K, int64_t M, std::vector<float> & out) {
++        ggml_backend_tensor_set(x0, xd, xoff, (size_t) K*N*sizeof(float));
++        ggml_backend_tensor_memset(y, 0x7F, 0, ggml_nbytes(y)); // 0x7F7F7F7F is 3.39e38: a column that is not written is seen
++        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++        out.resize((size_t) M*N);
++        ggml_backend_tensor_get(y, out.data(), 0, out.size()*sizeof(float));
++    }
++};
++
++int main(int argc, char ** argv) {
++    if (argc != 2 || (strcmp(argv[1], "on") != 0 && strcmp(argv[1], "off") != 0)) { die("usage: test-glimmer-step-groups on|off"); }
++    const bool on = strcmp(argv[1], "on") == 0;
++    const char * sw = getenv("GGML_HIP_GLIMMER_STEP_GROUPS");
++    if (on != (sw != nullptr && strcmp(sw, "1") == 0)) { die("the argument and GGML_HIP_GLIMMER_STEP_GROUPS do not agree"); }
++    const char * mc = getenv("GGML_HIP_GLIMMER_STEP_GROUPS_MAX_COLS");
++    const int max_cols = mc != nullptr ? atoi(mc) : 32;
++
++    ggml_backend_load_all();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_name("ROCm0");
++    if (dev == nullptr) { die("no ROCm0 device"); }
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (backend == nullptr) { die("no backend"); }
++    void * lib = dlopen("libggml-hip.so", RTLD_NOW | RTLD_GLOBAL);
++    hook_count = lib != nullptr ? (count_fn) dlsym(lib, "ggml_cuda_glimmer_step_groups_count") : nullptr;
++    if (hook_count == nullptr) { die("libggml-hip.so has no counter of the products in column groups"); }
++
++    // the shapes of the model that the switch is for, and two that it must leave alone (more rows than its limit; 16 columns)
++    struct shape { ggml_type type; int64_t M, K; bool taken; const char * what; };
++    const shape shapes[] = {
++        { GGML_TYPE_Q4_K,  256, 6656, true,  "Q4_K 256 x 6656 (K and V)" },
++        { GGML_TYPE_Q4_K, 1024, 6656, true,  "Q4_K 1024 x 6656 (drafter)" },
++        { GGML_TYPE_Q4_K,  256, 2048, true,  "Q4_K 256 x 2048" },
++        { GGML_TYPE_BF16, 1664, 6656, true,  "BF16 1664 x 6656 (drafter)" },
++        { GGML_TYPE_BF16,  256, 6656, true,  "BF16 256 x 6656 (drafter)" },
++        { GGML_TYPE_Q4_K, 2048, 2048, false, "Q4_K 2048 x 2048 (above the row limit)" },
++    };
++    const int cols[] = { 17, 18, 23, 24, 31, 32, 33, 40, 48, 64 };
++    int fails = 0, cases = 0, equal_cases = 0, view_cases = 0;
++    int64_t groups_total = 0;
++
++    for (const shape & s : shapes) {
++        const int64_t M = s.M, K = s.K;
++        tensors_t tw; tw.init(2);
++        ggml_tensor * w = ggml_new_tensor_2d(tw.ctx, s.type, K, M);
++        tw.alloc(backend, true);
++        {
++            rng_state = 77 + (uint64_t) M*31 + (uint64_t) K;
++            std::vector<float> wf((size_t) M*K); for (float & v : wf) { v = 0.05f*rnd(); }
++            std::vector<uint8_t> wq(ggml_nbytes(w));
++            if (s.type == GGML_TYPE_BF16) { ggml_fp32_to_bf16_row(wf.data(), (ggml_bf16_t *) wq.data(), (int64_t) wf.size()); }
++            else if (ggml_quantize_chunk(s.type, wf.data(), wq.data(), 0, M, K, nullptr) != wq.size()) { die("quantization gave another size"); }
++            ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
++        }
++        product_t ref; ref.make(backend, w, K, 16);
++
++        for (int N : cols) {
++            product_t p; p.make(backend, w, K, N);
++            const bool expect = on && s.taken && N <= max_cols;
++            const int kind = s.type == GGML_TYPE_Q4_K ? 1 : 0;
++            const int64_t before[2] = { hook_count(0), hook_count(1) };
++            long differ = 0, bad = 0;
++            for (int run = 0; run < 4; run++) {
++                rng_state = 1000u*(unsigned) N + (unsigned) run + (uint64_t) M;
++                std::vector<float> xd((size_t) K*N); for (float & v : xd) { v = rnd(); }
++                // a column now and then with large and with tiny values: the rounding scales every 32 values of a column alone
++                for (int64_t i = 0; i < K; i++) { xd[(size_t) (K*(N - 1) + i)] *= 300.0f; xd[(size_t) (K*(N/2) + i)] *= 1e-3f; }
++                std::vector<float> y, r;
++                p.run(backend, xd.data(), K, M, y);
++                for (float v : y) { uint32_t u; memcpy(&u, &v, sizeof(u)); if (!std::isfinite(v) || u == 0x7F7F7F7Fu) { bad++; } }
++                // the groups: whole ones from column 0, and the last 16 columns
++                std::vector<int> starts; for (int c = 0; c + 16 <= N; c += 16) { starts.push_back(c); }
++                if (N % 16 != 0) { starts.push_back(N - 16); }
++                std::vector<char> seen((size_t) N, 0);
++                for (int c0 : starts) {
++                    ref.run(backend, xd.data() + (size_t) K*c0, K, M, r);
++                    for (int c = 0; c < 16; c++) {
++                        // a column that two groups hold is compared with both
++                        if (memcmp(&y[(size_t) M*(c0 + c)], &r[(size_t) M*c], (size_t) M*sizeof(float)) != 0) { differ++; }
++                        seen[(size_t) (c0 + c)] = 1;
++                    }
++                }
++                for (char v : seen) { if (!v) { die("a column was not compared"); } }
++            }
++            // the products of 16 columns to compare with are never counted
++            const int64_t counted = hook_count(kind) - before[kind], counted_other = hook_count(1 - kind) - before[1 - kind];
++            const bool count_ok = (expect ? counted >= 1 && counted <= 4 : counted == 0) && counted_other == 0;
++            const bool ok = bad == 0 && (!expect || differ == 0) && count_ok;
++            cases++; equal_cases += differ == 0; groups_total += counted;
++            if (!ok) { fails++; }
++            printf("%-40s %3d columns: %s%s, %d times to the groups%s%s\n", s.what, N, differ == 0 ? "equal to the 16-column products, bit by bit" : "other bits than the 16-column products",
++                bad ? ", values not finite or not written" : "", (int) counted, count_ok ? "" : " (wrong count)", ok ? (expect ? "  ok" : "  (no requirement on the bits)") : "  FAIL");
++            fflush(stdout);
++            p.t.free();
++        }
++        ref.t.free(); tw.free();
++    }
++    // Views of BF16 weights and of activations that the kernel for few columns cannot load in pairs. Only with more than
++    // 16 columns: with fewer, stock gives the first of them to that kernel, which stops on it.
++    {
++        const int64_t M = 256, K = 6656;
++        struct vcase { int pad, woff, xoff; const char * what; }; // columns added to every weight row; BF16 values before the weight view; floats before the activations
++        const vcase vcases[] = {
++            { 2, 0, 0, "BF16 256 x 6656, rows 13316 bytes apart" },
++            { 4, 1, 0, "BF16 256 x 6656, weights 2 bytes off" },
++            { 0, 0, 1, "BF16 256 x 6656, activations 4 bytes off" },
++        };
++        rng_state = 4242;
++        std::vector<float> wf((size_t) M*K); for (float & v : wf) { v = 0.05f*rnd(); }
++        for (const vcase & c : vcases) {
++            const int64_t Kp = K + c.pad;
++            tensors_t tw; tw.init(4);
++            ggml_tensor * w    = ggml_new_tensor_2d(tw.ctx, GGML_TYPE_BF16, K, M);
++            ggml_tensor * wbig = ggml_new_tensor_2d(tw.ctx, GGML_TYPE_BF16, Kp, M);
++            ggml_tensor * wv   = c.pad ? ggml_view_2d(tw.ctx, wbig, K, M, (size_t) Kp*sizeof(ggml_bf16_t), (size_t) c.woff*sizeof(ggml_bf16_t)) : w;
++            tw.alloc(backend, true);
++            {
++                std::vector<ggml_bf16_t> wq((size_t) M*K);
++                ggml_fp32_to_bf16_row(wf.data(), wq.data(), (int64_t) wf.size());
++                ggml_backend_tensor_set(w, wq.data(), 0, wq.size()*sizeof(ggml_bf16_t));
++                // around the rows of the view: 1e30, so that a kernel that reads beside them is seen
++                std::vector<float> big((size_t) M*Kp, 1e30f);
++                for (int64_t r = 0; r < M && c.pad; r++) { memcpy(&big[(size_t) (r*Kp + c.woff)], &wf[(size_t) (r*K)], (size_t) K*sizeof(float)); }
++                std::vector<ggml_bf16_t> bq(big.size());
++                ggml_fp32_to_bf16_row(big.data(), bq.data(), (int64_t) big.size());
++                ggml_backend_tensor_set(wbig, bq.data(), 0, bq.size()*sizeof(ggml_bf16_t));
++            }
++            for (int N : { 17, 24, 32 }) {
++                product_t pv; pv.make(backend, wv, K, N, c.xoff);
++                product_t pp; pp.make(backend, w,  K, N);
++                // the case must be what its name says
++                const bool shaped = c.xoff ? (uintptr_t) pv.x->data % 8 == 4 && (uintptr_t) wv->data % 4 == 0 && wv->nb[1] % 8 == 0 :
++                    c.woff ? (uintptr_t) wv->data % 4 == 2 && wv->nb[1] % 8 == 0 && (uintptr_t) pv.x->data % 8 == 0 :
++                             (uintptr_t) wv->data % 4 == 0 && wv->nb[1] % 8 == 4 && (uintptr_t) pv.x->data % 8 == 0;
++                if (!shaped) { die("a view of the test does not have the stride or the offset that it is meant to have"); }
++                long bad = 0, far = 0; int64_t counted = 0;
++                for (int run = 0; run < 2; run++) {
++                    rng_state = 5000u*(unsigned) N + (unsigned) run;
++                    std::vector<float> xd((size_t) K*N); for (float & v : xd) { v = rnd(); }
++                    std::vector<float> y, r;
++                    const int64_t before = hook_count(0) + hook_count(1);
++                    pv.run(backend, xd.data(), K, M, y);
++                    counted += hook_count(0) + hook_count(1) - before;
++                    pp.run(backend, xd.data(), K, M, r);
++                    for (int col = 0; col < N; col++) {
++                        float top = 0.0f;
++                        for (int64_t i = 0; i < M; i++) { top = std::max(top, std::fabs(r[(size_t) (M*col + i)])); }
++                        for (int64_t i = 0; i < M; i++) {
++                            const float v = y[(size_t) (M*col + i)]; uint32_t u; memcpy(&u, &v, sizeof(u));
++                            if (!std::isfinite(v) || u == 0x7F7F7F7Fu) { bad++; } else if (std::fabs(v - r[(size_t) (M*col + i)]) > 0.02f*top) { far++; }
++                        }
++                    }
++                }
++                const bool ok = bad == 0 && far == 0 && counted == 0;
++                cases++; view_cases++;
++                if (!ok) { fails++; }
++                printf("%-40s %3d columns: %s%s%s%s\n", c.what, N, counted == 0 ? "left where it was" : "GIVEN TO THE GROUPS",
++                    bad ? ", values not finite or not written" : "", far ? ", values far from the plain product" : "", ok ? "  ok" : "  FAIL");
++                fflush(stdout);
++                pv.t.free(); pp.t.free();
++            }
++            tw.free();
++        }
++    }
++    printf("%d cases (%d of them views that must be left), %d equal bit by bit, %" PRId64 " products in groups, %d failed\n%s\n",
++        cases, view_cases, equal_cases, groups_total, fails, fails == 0 ? "ALL OK" : "FAILED");
++    ggml_backend_free(backend);
++    return fails == 0 ? 0 : 1;
++}
