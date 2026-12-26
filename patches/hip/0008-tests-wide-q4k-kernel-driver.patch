@@ -1,0 +1,689 @@
+tests: stand-alone driver for the wide uniform Q4_K kernel of ggml-hip
+
+Base: the wide uniform Q4_K kernel on b13489. Test only.
+
+- cycles: SIMD cycles of the 3-to-16-column arithmetic when memory does not limit, on a matrix that fits the last cache and
+  with every workgroup on row group 0, each with a read-only control;
+- limits: errors of stock against an FP64 sum at 17 to 512 columns on real tensors, written once before the new kernel runs;
+- check: the new kernel within those limits, and every value with the bits of the 16-column kernel;
+- bits: small shapes at 29 numbers of columns, FP32 and BF16, padded input and output, tiny scales, guard values, and two
+  intended faults that must be seen;
+- graph: through the side table and the dispatch, small batch first, new inputs in every run, replays counted;
+- scratch: no memory for the scratch buffer must give stock's bits, later the wide kernel's, also after the buffer grew;
+- time: products against stock with the rounding of src1, alternating.
+check names every reason of a failure (guards, not_finite, bits, rms, max), from unrounded values; cycles and time compare unrounded values with a limit and exit with 3 above it.
+
+Origin: written for this patch.
+
+Changed after the measurements: the driver that ran then printed one verdict without the reasons. Nothing else differs.
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 09d6bdb62..e07902f06 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -484,4 +484,8 @@ if (GGML_HIP)
+     add_executable(test-glimmer-q4k-kernel test-glimmer-q4k-kernel.cpp)
+     target_compile_features(test-glimmer-q4k-kernel PRIVATE cxx_std_17)
+     target_link_libraries(test-glimmer-q4k-kernel PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
++
++    add_executable(test-glimmer-q4k-wide test-glimmer-q4k-wide.cpp)
++    target_compile_features(test-glimmer-q4k-wide PRIVATE cxx_std_17)
++    target_link_libraries(test-glimmer-q4k-wide PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
+ endif()
+diff --git a/tests/test-glimmer-q4k-wide.cpp b/tests/test-glimmer-q4k-wide.cpp
+new file mode 100644
+index 000000000..219b2d1f4
+--- /dev/null
++++ b/tests/test-glimmer-q4k-wide.cpp
+@@ -0,0 +1,651 @@
++// Stand-alone driver for the wide Glimmer Q4_K kernel of ggml-hip (ggml/src/ggml-cuda/mmq-glimmer-q4k-wide.cu), 17 to 512
++// src1 columns. The helpers (packing, FP64 reference, stock product) are those of test-glimmer-q4k-kernel.cpp.
++//
++// Exit code: 0 passed, 1 error or failed check, 3 a stop number was reached. The gates compare unrounded values.
++//
++//   cycles --max-cycles C                    SIMD cycles of the 3-to-16-column arithmetic when memory does not limit
++//   limits --gguf F --out FILE               errors of STOCK against FP64, the limits for check; never runs the new kernel
++//   check  --gguf F --limits FILE            new kernel: FP64 errors within the limits, bits equal to the 16-column kernel
++//          (both: --only TEXT keeps the cases whose name contains TEXT)
++//   bits                                     small shapes, all kinds of column counts, padded dst, guard values, all variants
++//   graph                                    through the dispatch: needs GGML_HIP_GLIMMER_Q4K=1 and _WIDE=1
++//   scratch                                  no scratch: must give stock's bits, then the wide kernel's once there is memory
++//   time   --rows M --k K [--mats N] [--cols LIST] [--variants LIST] [--repeats R] [--ms T] [--gate VARIANT --max-us U]
++//          variants: s stock, w128 w64 the kernel, suffix f rows first, oN options (only 7, the default of the dispatch, is compiled), r memory traffic only,
++//          g weights of row group 0 everywhere; q rounding of src1 only; e.g. s,w128o7,w64o7f,q
++
++#define main glimmer_q4k_kernel_main
++#include "test-glimmer-q4k-kernel.cpp"
++#undef main
++
++#include <atomic>
++#include <functional>
++#include <map>
++
++typedef void     (*wide_fn)(ggml_backend_t, const void *, const ggml_tensor *, ggml_tensor *, int, int, int, int);
++typedef void     (*group0_fn)(ggml_backend_t, const void *, const ggml_tensor *, ggml_tensor *, int);
++typedef uint64_t (*count_fn)(void);
++typedef void     (*test_hook_fn)(void *);
++typedef void     (*set_hooks_fn)(test_hook_fn, void *, test_hook_fn, void *);
++
++static wide_fn   hook_wide;
++static group0_fn hook_group0;
++static count_fn  hook_shared;     // may be missing
++static count_fn  hook_dispatched;
++static set_hooks_fn hook_set;
++static int n_replays = 0;
++static void count_replay(void *) { n_replays++; }
++
++static void init_wide() {
++    void * lib = dlopen("libggml-hip.so", RTLD_NOW | RTLD_GLOBAL);
++    hook_wide       = (wide_fn)   dlsym(lib, "ggml_cuda_glimmer_q4k_test_wide");
++    hook_group0     = (group0_fn) dlsym(lib, "ggml_cuda_glimmer_q4k_test_group0");
++    hook_shared     = (count_fn)  dlsym(lib, "ggml_cuda_glimmer_q4k_wide_shared_count");
++    hook_dispatched = (count_fn)  dlsym(lib, "ggml_cuda_glimmer_q4k_dispatched_count");
++    hook_set        = (set_hooks_fn) dlsym(lib, "ggml_cuda_glimmer_q4k_set_test_hooks");
++    if (!hook_wide || !hook_group0 || !hook_dispatched || !hook_set) { die("libggml-hip.so has no hooks for the wide kernel"); }
++}
++
++struct variant { int nr = 128, rows_first = 0, opt = 0, mode = 0; bool stock = false; std::string name; };
++
++static variant parse_variant(const std::string & s) {
++    variant v; v.name = s;
++    if (s == "s") { v.stock = true; return v; }
++    if (s == "q") { v.mode = 2; return v; }
++    size_t p = 0;
++    if      (s.compare(0, 4, "w128") == 0) { v.nr = 128; p = 4; }
++    else if (s.compare(0, 3, "w64")  == 0) { v.nr = 64;  p = 3; }
++    else { die("unknown variant"); }
++    for (; p < s.size(); p++) {
++        if      (s[p] == 'f') { v.rows_first = 1; }
++        else if (s[p] == 'r') { v.mode = 1; }
++        else if (s[p] == 'g') { v.mode = 3; }
++        else if (s[p] == 'o' && p + 1 < s.size()) { v.opt = s[++p] - '0'; }
++        else { die("unknown variant"); }
++    }
++    return v;
++}
++static std::vector<std::string> split(const std::string & s) {
++    std::vector<std::string> out;
++    for (size_t p = 0; p < s.size();) { size_t q = s.find(',', p); if (q == std::string::npos) { q = s.size(); } out.push_back(s.substr(p, q - p)); p = q + 1; }
++    return out;
++}
++
++// The shader clock of the only amdgpu device, sampled while the GPU works. Read only.
++struct clock_sampler {
++    static std::string find() {
++        std::string found;
++        for (int h = 0; h < 64; h++) {
++            const std::string d = "/sys/class/hwmon/hwmon" + std::to_string(h);
++            char name[64] = {0};
++            FILE * f = fopen((d + "/name").c_str(), "r");
++            if (f == nullptr) { continue; }
++            const bool amd = fscanf(f, "%63s", name) == 1 && strcmp(name, "amdgpu") == 0;
++            fclose(f);
++            if (amd) { if (!found.empty()) { die("two amdgpu devices: which clock?"); } found = d + "/freq1_input"; }
++        }
++        if (found.empty()) { die("no amdgpu clock"); }
++        return found;
++    }
++    std::string path = find(); std::atomic<bool> on{true}; double sum = 0; int n = 0;
++    std::thread th{[this]() {
++        while (on) {
++            double v = 0;
++            if (FILE * f = fopen(path.c_str(), "r")) { if (fscanf(f, "%lf", &v) == 1 && v > 0) { sum += v; n++; } fclose(f); }
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++    }};
++    double stop() { on = false; th.join(); return n > 0 ? sum/n : 0; } // Hz
++};
++
++static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); const size_t n = v.size(); return n % 2 ? v[n/2] : 0.5*(v[n/2 - 1] + v[n/2]); }
++
++struct weights_t {
++    tensors_t t; ggml_tensor * w = nullptr; void * entry = nullptr;
++    void make(env_t & e, const std::vector<uint8_t> & data, int64_t M, int64_t K, bool pack) {
++        t.ctx = new_ctx(2);
++        w = ggml_new_tensor_2d(t.ctx, GGML_TYPE_Q4_K, K, M);
++        t.alloc(e.backend, true);
++        ggml_backend_tensor_set(w, data.data(), 0, data.size());
++        if (pack) { int status = -1; entry = hook_pack(e.backend, w, &status); if (status != 0) { die("pack failed"); } }
++    }
++    void free(env_t & e) { if (entry) { hook_free(e.backend, entry); } t.free(); }
++};
++
++// ---------------------------------------------------------------------------------------------------------------------
++// cycles per unit of 16 rows x 16 columns x 256 values, 80 SIMDs
++// ---------------------------------------------------------------------------------------------------------------------
++static int cycles(env_t & e, double max_cycles) {
++    const int N = 16, simds = 80, repeats = 5;
++    struct test { const char * name; int64_t M_w, M, K; bool group0; } tests[] = {
++        { "A last cache",  10240,  10240, 4096, false },
++        { "B row group 0",   128, 199680, 6656, true  },
++    };
++    printf("test,units,mode,repeat,us,MHz\n");
++    double cyc[2] = {0, 0}, share_read = 0;
++    for (int ti = 0; ti < 2; ti++) {
++        const auto & t = tests[ti];
++        std::vector<uint8_t> wd; rng_state = 1; fill_uniform(wd, t.M_w*(t.K/256), 0);
++        weights_t w; w.make(e, wd, t.M_w, t.K, true);
++        tensors_t tx; tx.ctx = new_ctx(3);
++        ggml_tensor * x = ggml_new_tensor_2d(tx.ctx, GGML_TYPE_F32, t.K, N);
++        ggml_tensor * y = ggml_new_tensor_2d(tx.ctx, GGML_TYPE_F32, t.M, N);
++        tx.alloc(e.backend, false);
++        std::vector<float> xd; make_x(xd, t.K, N);
++        ggml_backend_tensor_set(x, xd.data(), 0, xd.size()*sizeof(float));
++        const auto product = [&](char m) {
++            if (t.group0) { hook_group0(e.backend, w.entry, x, y, m - '0'); } else { hook_mul(e.backend, w.entry, w.w, x, y, m - '0'); }
++        };
++        if (t.group0) { // every block of 128 output rows must be the product of the 128 packed rows
++            std::vector<float> one, all(t.M*N);
++            new_product(e, w.entry, w.w, xd, t.K, N, 4, one);
++            product('0'); ggml_backend_synchronize(e.backend);
++            ggml_backend_tensor_get(y, all.data(), 0, all.size()*sizeof(float));
++            for (int c = 0; c < N; c++) { for (int64_t r0 = 0; r0 < t.M; r0 += t.M_w) {
++                if (memcmp(&all[c*t.M + r0], &one[c*t.M_w], t.M_w*sizeof(float)) != 0) { die("B does not compute what it should"); }
++            } }
++        }
++        const double units = double(t.M/16)*(N/16)*(t.K/256);
++        const char modes[] = { '0', '3', '1' }; // the kernel, rounding only, the same weights read only
++        std::map<char, std::vector<double>> us, hz;
++        for (int r = 0; r <= repeats; r++) { // repeat 0 warms up
++            for (int mi = 0; mi < 3; mi++) {
++                const char m = modes[r % 2 ? mi : 2 - mi];
++                const int products = m == '3' ? 10000 : t.group0 ? 500 : 8000;
++                ggml_backend_synchronize(e.backend);
++                clock_sampler cs;
++                const double t0 = now_us();
++                for (int i = 0; i < products; i++) { product(m); }
++                ggml_backend_synchronize(e.backend);
++                const double dt = (now_us() - t0)/products, f = cs.stop();
++                if (r > 0) { us[m].push_back(dt); hz[m].push_back(f); printf("%s,%.0f,%c,%d,%.3f,%.0f\n", t.name, units, m, r, dt, f/1e6); fflush(stdout); }
++            }
++        }
++        const double f0 = median(hz['0']), f1 = median(hz['1']), net = median(us['0']) - median(us['3']), rd = median(us['1']);
++        if (f0 < 1.5e9 || f0 > 3.2e9 || f1 < 1.5e9 || f1 > 3.2e9) { die("the clock is not that of a busy GPU"); }
++        if (!(net > 0) || !(rd > 0)) { die("the times make no sense"); }
++        cyc[ti] = net*1e-6*simds*f0/units;
++        if (t.group0) { share_read = rd/net; }
++        printf("RESULT %s: %.2f us net of rounding, %.0f MHz, %.1f cycles per unit; weights alone %.2f us, %.0f MHz, %.1f cycles\n",
++            t.name, net, f0/1e6, cyc[ti], rd, f1/1e6, rd*1e-6*simds*f1/units);
++        fflush(stdout);
++        tx.free(); w.free(e);
++    }
++    printf("A contains the gap of one launch (2 to 3 us) and the stores, B hardly any of it.\n");
++    if (cyc[1] > max_cycles) {
++        const bool unclear = share_read > 0.7 || cyc[0] < 0.95*cyc[1];
++        printf("STOP: B needs %.3f cycles, the limit is %.3f%s\n", cyc[1], max_cycles, unclear ? "; INCONCLUSIVE about the arithmetic: reading dominates B or A is clearly faster" : "");
++        return 3;
++    }
++    printf("PASS: B needs %.3f cycles, the limit is %.3f\n", cyc[1], max_cycles);
++    return 0;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// FP64 limits
++// ---------------------------------------------------------------------------------------------------------------------
++static const int LIMIT_COLS[] = { 17, 32, 64, 128, 256, 504, 512 };
++static const int CMAX = 512;
++
++struct fcase { std::string name; std::vector<uint8_t> w; int64_t M, K; int x_kind; };
++
++// The reference takes every 7th row (7 and 16 have no common factor, so all lanes and waves are met).
++static const int ROW_STEP = 7;
++
++static std::vector<uint8_t> subset_rows(const std::vector<uint8_t> & w, int64_t M, int64_t K) {
++    const size_t rb = (size_t) (K/256)*BLOCK;
++    std::vector<uint8_t> s;
++    for (int64_t r = 0; r < M; r += ROW_STEP) { s.insert(s.end(), w.begin() + r*rb, w.begin() + (r + 1)*rb); }
++    return s;
++}
++static err_t compare_rows(const std::vector<float> & y, const std::vector<double> & ref, int64_t M, int N) {
++    const int64_t Ms = (M + ROW_STEP - 1)/ROW_STEP;
++    std::vector<float> ys(Ms*N); std::vector<double> rs(ref.begin(), ref.begin() + Ms*N);
++    for (int c = 0; c < N; c++) { for (int64_t i = 0; i < Ms; i++) { ys[c*Ms + i] = y[c*M + i*ROW_STEP]; } }
++    err_t e = compare(ys, rs, Ms*N);
++    for (float v : y) { if (!std::isfinite(v)) { e.bad++; } }
++    return e;
++}
++
++// A real tensor of every shape of the target, with random inputs and with inputs of -1, +1 and alternating signs, and one
++// synthetic tensor of extreme codes. Loaded one at a time.
++static void for_cases(const std::string & gguf, const std::string & only, const std::function<void(const fcase &)> & fn) {
++    struct { const char * tag; const char * file_name; int64_t M, K; } tensors[] = {
++        { "ffn_gate", "ffn_gate.weight", 19968,  6656 }, { "ffn_up", "ffn_up.weight", 19968, 6656 },
++        { "ffn_down", "ffn_down.weight",  6656, 19968 }, { "attn_q", "attn_q.weight",  4096, 6656 },
++        { "attn_output", "attn_output.weight", 6656, 4096 }, { "attn_gate", "gate", 4096, 6656 },
++    };
++    for (const auto & t : tensors) {
++        for (int kind = 0; kind < 2; kind++) {
++            fcase c; c.name = std::string(t.tag) + (kind ? ":signs" : ":random"); c.M = t.M; c.K = t.K; c.x_kind = kind;
++            if (c.name.find(only) == std::string::npos) { continue; }
++            // the first tensor of this shape whose name contains the text
++            ggml_context * meta = nullptr; gguf_init_params p = { true, &meta };
++            gguf_context * g = gguf_init_from_file(gguf.c_str(), p);
++            if (g == nullptr) { die("cannot read the GGUF file"); }
++            const int64_t n = gguf_get_n_tensors(g);
++            for (int64_t i = 0; i < n && c.w.empty(); i++) {
++                const std::string name = gguf_get_tensor_name(g, i);
++                const ggml_tensor * mt = ggml_get_tensor(meta, name.c_str());
++                if (gguf_get_tensor_type(g, i) != GGML_TYPE_Q4_K || mt == nullptr || mt->ne[0] != t.K || mt->ne[1] != t.M) { continue; }
++                if (name.find(t.file_name) == std::string::npos || (std::string(t.file_name) == "gate" && name.find("ffn") != std::string::npos)) { continue; }
++                c.w.resize(gguf_get_tensor_size(g, i));
++                FILE * f = fopen(gguf.c_str(), "rb");
++                if (f == nullptr) { die("cannot open the GGUF file"); }
++                fseeko(f, (off_t) (gguf_get_data_offset(g) + gguf_get_tensor_offset(g, i)), SEEK_SET);
++                if (fread(c.w.data(), 1, c.w.size(), f) != c.w.size()) { die("short read"); }
++                fclose(f);
++                if (kind == 0) { fprintf(stderr, "%s: %s\n", t.tag, name.c_str()); }
++            }
++            gguf_free(g); ggml_free(meta);
++            if (c.w.empty()) { fprintf(stderr, "no tensor for %s\n", t.tag); die("missing tensor"); }
++            fn(c);
++        }
++    }
++    for (int kind = 0; kind < 2; kind++) {
++        fcase c; c.name = kind ? "extreme_codes:signs" : "extreme_codes:random"; c.M = 2100; c.K = 4096; c.x_kind = kind;
++        if (c.name.find(only) == std::string::npos) { continue; }
++        rng_state = 99; fill_uniform(c.w, c.M*(c.K/256), 1);
++        fn(c);
++    }
++}
++
++static uint64_t seed_of(const std::string & s) { uint64_t h = 1469598103934665603ull; for (char ch : s) { h = (h ^ (uint8_t) ch)*1099511628211ull; } return h; }
++
++static void case_input(const fcase & c, std::vector<float> & x, std::vector<double> & ref) {
++    rng_state = seed_of(c.name);
++    make_x(x, c.K, CMAX, c.x_kind);
++    const std::vector<uint8_t> ws = subset_rows(c.w, c.M, c.K);
++    reference(ws, (int64_t) (ws.size()/((c.K/256)*BLOCK)), c.K, x, CMAX, ref);
++}
++
++static int limits(env_t & e, const std::string & gguf, const std::string & only, const std::string & out) {
++    if (FILE * f = fopen(out.c_str(), "r")) { fclose(f); die("the limits file exists, it is not replaced"); }
++    FILE * f = fopen(out.c_str(), "w");
++    if (f == nullptr) { die("cannot write the limits file"); }
++    fprintf(f, "# stock against FP64, every %dth row; limits: rms <= 1.1*stock_rms + 1e-6*ref_rms, max <= 1.5*stock_max + 1e-5*ref_rms\n", ROW_STEP);
++    fprintf(f, "# case cols stock_rms stock_max ref_rms limit_rms limit_max\n");
++    int bad = 0;
++    for_cases(gguf, only, [&](const fcase & c) {
++        std::vector<float> x, y; std::vector<double> ref;
++        case_input(c, x, ref);
++        weights_t w; w.make(e, c.w, c.M, c.K, false);
++        for (int N : LIMIT_COLS) {
++            stock_product(e, w.w, std::vector<float>(x.begin(), x.begin() + (int64_t) N*c.K), c.K, N, y);
++            const err_t s = compare_rows(y, ref, c.M, N);
++            bad += s.bad;
++            fprintf(f, "%s %d %.9g %.9g %.9g %.9g %.9g\n", c.name.c_str(), N, s.rms, s.max_abs, s.ref_rms,
++                1.1*s.rms + 1e-6*s.ref_rms, 1.5*s.max_abs + 1e-5*s.ref_rms);
++            fflush(f);
++        }
++        printf("%s done\n", c.name.c_str()); fflush(stdout);
++        w.free(e);
++    });
++    fclose(f);
++    if (bad != 0) { printf("stock gave %d values that are not finite\n", bad); }
++    printf("packed products: %d\n", (int) hook_dispatched());
++    return bad != 0 || hook_dispatched() != 0;
++}
++
++// One product into a dst with pad extra floats per column; checks the padding. v == nullptr: the 16-column kernel, N <= 16.
++// xpad extra values per column of src1, bf16: src1 as BF16.
++static bool any_product(env_t & e, const void * entry, ggml_tensor * w, const std::vector<float> & x, int64_t M, int64_t K, int N,
++        const variant * v, int pad, std::vector<float> & y, int xpad = 0, bool bf16 = false) {
++    tensors_t t; t.ctx = new_ctx(4);
++    ggml_tensor * xt = ggml_new_tensor_2d(t.ctx, bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, K + xpad, N);
++    ggml_tensor * yt = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, M + pad, N + 1); // the last column is a guard
++    t.alloc(e.backend, false);
++    ggml_backend_tensor_memset(xt, 0x7E, 0, ggml_nbytes(xt)); // large values, they must not be read
++    const size_t ts = ggml_type_size(xt->type);
++    std::vector<ggml_bf16_t> b(K);
++    for (int c = 0; c < N; c++) {
++        const void * col = x.data() + c*K;
++        if (bf16) { ggml_fp32_to_bf16_row(x.data() + c*K, b.data(), K); col = b.data(); }
++        ggml_backend_tensor_set(xt, col, c*xt->nb[1], K*ts);
++    }
++    ggml_backend_tensor_memset(yt, 0x7F, 0, ggml_nbytes(yt));
++    ggml_tensor src = *xt; src.ne[0] = K;                 // nb[1] stays that of the padded tensors
++    ggml_tensor dst = *yt; dst.ne[0] = M; dst.ne[1] = N;
++    if (v != nullptr) { hook_wide(e.backend, entry, &src, &dst, v->nr, v->rows_first, v->opt, v->mode); } else { hook_mul(e.backend, entry, w, &src, &dst, 0); }
++    ggml_backend_synchronize(e.backend);
++    std::vector<float> all((M + pad)*(N + 1));
++    ggml_backend_tensor_get(yt, all.data(), 0, all.size()*sizeof(float));
++    t.free();
++    uint32_t guard; memset(&guard, 0x7F, 4);
++    bool ok = true;
++    y.resize(M*N);
++    for (int c = 0; c <= N; c++) {
++        for (int64_t r = 0; r < M + pad; r++) {
++            const float f = all[c*(M + pad) + r];
++            const bool is_guard = memcmp(&f, &guard, 4) == 0;
++            if (c < N && r < M) { y[c*M + r] = f; ok = ok && !is_guard; } else { ok = ok && is_guard; }
++        }
++    }
++    return ok;
++}
++static bool wide_product(env_t & e, const void * entry, const std::vector<float> & x, int64_t M, int64_t K, int N, const variant & v, int pad,
++        std::vector<float> & y, int xpad = 0, bool bf16 = false) {
++    return any_product(e, entry, nullptr, x, M, K, N, &v, pad, y, xpad, bf16);
++}
++
++// the 16-column kernel on all columns, 16 at a time
++static void narrow_products(env_t & e, const void * entry, ggml_tensor * w, const std::vector<float> & x, int64_t M, int64_t K, int N, std::vector<float> & y, bool bf16 = false) {
++    y.clear(); std::vector<float> part;
++    for (int c = 0; c < N; c += 16) {
++        const int n = std::min(16, N - c);
++        if (!any_product(e, entry, w, std::vector<float>(x.begin() + c*K, x.begin() + (c + n)*K), M, K, n, nullptr, 0, part, 0, bf16)) { die("the 16-column kernel broke a guard"); }
++        y.insert(y.end(), part.begin(), part.end());
++    }
++    GGML_ASSERT((int64_t) y.size() == M*N);
++}
++static int64_t differing(const std::vector<float> & a, const std::vector<float> & b) {
++    int64_t n = 0; for (size_t i = 0; i < a.size(); i++) { n += memcmp(&a[i], &b[i], 4) != 0; } return n;
++}
++
++static int check(env_t & e, const std::string & gguf, const std::string & only, const std::string & file, const std::vector<std::string> & variants) {
++    struct lim { double rms, max; };
++    std::map<std::pair<std::string, int>, lim> lims;
++    FILE * f = fopen(file.c_str(), "r");
++    if (f == nullptr) { die("no limits file: run limits first"); }
++    char line[512], name[128]; int n; double a, b, r, lr, lm;
++    while (fgets(line, sizeof(line), f)) {
++        if (line[0] == '#') { continue; }
++        if (sscanf(line, "%127s %d %lf %lf %lf %lf %lf", name, &n, &a, &b, &r, &lr, &lm) != 7) { die("bad line in the limits file"); }
++        lims[{ name, n }] = { lr, lm };
++    }
++    fclose(f);
++    int fails = 0, cases = 0;
++    // failed: every reason, from the unrounded values: guards, not_finite, bits, rms, max
++    printf("case,cols,variant,rms,limit_rms,max,limit_max,values_differing_from_16col,guards,not_finite,failed,verdict\n");
++    for_cases(gguf, only, [&](const fcase & c) {
++        std::vector<float> x, y16, y; std::vector<double> ref;
++        case_input(c, x, ref);
++        weights_t w; w.make(e, c.w, c.M, c.K, true);
++        narrow_products(e, w.entry, w.w, x, c.M, c.K, CMAX, y16);
++        for (const std::string & vn : variants) {
++            const variant v = parse_variant(vn);
++            for (int N : LIMIT_COLS) {
++                const auto it = lims.find({ c.name, N });
++                if (it == lims.end()) { die("case without a frozen limit"); }
++                const bool guards = wide_product(e, w.entry, x, c.M, c.K, N, v, 0, y);
++                const err_t s = compare_rows(y, ref, c.M, N);
++                const int64_t d = differing(y, y16);
++                std::string failed;
++                const auto need = [&](bool good, const char * what) { if (!good) { failed += (failed.empty() ? "" : "+") + std::string(what); } };
++                need(guards, "guards"); need(s.bad == 0, "not_finite"); need(d == 0, "bits");
++                need(s.rms <= it->second.rms, "rms"); need(s.max_abs <= it->second.max, "max");
++                const bool ok = failed.empty();
++                printf("%s,%d,%s,%.9g,%.9g,%.9g,%.9g,%" PRId64 ",%s,%" PRId64 ",%s,%s\n", c.name.c_str(), N, vn.c_str(), s.rms, it->second.rms, s.max_abs, it->second.max,
++                    d, guards ? "ok" : "BROKEN", (int64_t) s.bad, ok ? "none" : failed.c_str(), ok ? "ok" : "FAIL");
++                fflush(stdout); fails += !ok; cases++;
++            }
++        }
++        w.free(e);
++    });
++    if (cases == 0 || cases != (int) (lims.size()*variants.size())) { die("not every frozen limit was tested"); }
++    return fails;
++}
++
++static int bits(env_t & e, const std::vector<std::string> & variants) {
++    const int cols[] = { 1, 15, 16, 17, 18, 31, 32, 33, 47, 48, 49, 63, 64, 65, 80, 81, 96, 112, 113, 127, 128, 129, 192, 193, 449, 496, 504, 508, 512 };
++    const int64_t shapes[][2] = { {1, 2048}, {17, 2048}, {64, 2304}, {65, 2048}, {128, 4096}, {129, 2048}, {255, 2304}, {300, 6656} };
++    int fails = 0; int64_t runs = 0;
++    // The comparison must see one wrong bit of a result, and the kernel one changed value of the input.
++    {
++        const int64_t M = 129, K = 2048; const int N = 65;
++        std::vector<uint8_t> wd; rng_state = 3; fill_uniform(wd, M*(K/256), 0);
++        weights_t w; w.make(e, wd, M, K, true);
++        std::vector<float> x, a, b; make_x(x, K, N);
++        narrow_products(e, w.entry, w.w, x, M, K, N, a);
++        b = a; uint32_t u; memcpy(&u, &b[M*N - 1], 4); u ^= 1; memcpy(&b[M*N - 1], &u, 4);
++        if (differing(a, b) != 1) { die("one wrong bit is not seen"); }
++        const int64_t at = (int64_t) (N - 1)*K + K - 1; x[at] = x[at] == 0.0f ? 1.0f : -2.0f*x[at];
++        wide_product(e, w.entry, x, M, K, N, parse_variant("w128o7"), 0, b);
++        int64_t before = 0, last = 0;
++        for (int64_t i = 0; i < M*N; i++) { (i < M*(N - 1) ? before : last) += memcmp(&a[i], &b[i], 4) != 0; }
++        if (before != 0 || last < M/2) { printf("FAIL a changed value of the last column: %d values differ there, %d elsewhere\n", (int) last, (int) before); fails++; }
++        w.free(e);
++    }
++    // x_kind 2: tiny values, so that the FP16 scales are subnormal and the odd ones lose bits if they are scaled too early
++    for (const auto & s : shapes) {
++        for (int kind = 0; kind < 3; kind++) {
++            const int64_t M = s[0], K = s[1];
++            std::vector<uint8_t> wd; rng_state = 7 + M; fill_uniform(wd, M*(K/256), kind % 2);
++            weights_t w; w.make(e, wd, M, K, true);
++            std::vector<float> x, y16, y; make_x(x, K, CMAX, kind % 2);
++            if (kind == 2) { for (int64_t i = 0; i < (int64_t) x.size(); i++) { x[i] *= 1e-2f/(1 << (i/32 % 7)); } }
++            const bool bf16 = M == 129 || M == 300;
++            narrow_products(e, w.entry, w.w, x, M, K, CMAX, y16, bf16);
++            for (const std::string & vn : variants) {
++                const variant v = parse_variant(vn);
++                for (int N : cols) {
++                    const bool guards = wide_product(e, w.entry, x, M, K, N, v, N % 3 ? 0 : 5, y, N % 2 ? 0 : 32, bf16);
++                    const int64_t d = differing(y, y16);
++                    runs++;
++                    if (!guards || d != 0) { fails++; printf("FAIL rows %" PRId64 " k %" PRId64 " kind %d cols %d %s: %" PRId64 " values differ, guards %s\n", M, K, kind, N, vn.c_str(), d, guards ? "ok" : "BROKEN"); }
++                }
++            }
++            w.free(e);
++            printf("rows %" PRId64 " k %" PRId64 " kind %d done, %d failed so far\n", M, K, kind, fails); fflush(stdout);
++        }
++    }
++    printf("bits: %" PRId64 " products, %d failed\n", runs, fails);
++    if (runs != (int64_t) (8*3*29*variants.size())) { die("not every case ran"); }
++    return fails;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// through graph, side table and dispatch
++// ---------------------------------------------------------------------------------------------------------------------
++static int graph_test(env_t & e) {
++    const char * on = getenv("GGML_HIP_GLIMMER_Q4K_WIDE");
++    if (on == nullptr || atoi(on) != 1) { die("graph needs GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_GLIMMER_Q4K_WIDE=1"); }
++    const char * sh = getenv("GGML_HIP_GLIMMER_Q4K_WIDE_SHARE");
++    const bool share = sh != nullptr && atoi(sh) == 1 && hook_shared != nullptr;
++    const int64_t M = 2049, K = 2048;
++    int fails = 0;
++    std::vector<uint8_t> wd[2];
++    weights_t w[2];
++    for (int i = 0; i < 2; i++) { rng_state = 21 + i; fill_uniform(wd[i], M*(K/256), 0); w[i].make(e, wd[i], M, K, true); }
++    const auto expect = [&](const char * what, int N, bool ok) { if (!ok) { fails++; } printf("%-66s %4d  %s\n", what, N, ok ? "ok" : "FAIL"); fflush(stdout); };
++
++    // Narrow first, then wide: the tensors are packed on the small graph. kind 0: gate and up with one input.
++    // kind 1: the input is changed in place between the two products. kind 2: another node between them.
++    // Every run has new inputs and a poisoned output, so a replay that does nothing or uses old data is seen.
++    const bool graphs = getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr;
++    hook_set(nullptr, nullptr, count_replay, nullptr);
++    for (int N : { 8, 17, 64, 504, 512, 16, 512, 513 }) {
++        for (int kind = 0; kind < 3; kind++) {
++            tensors_t t; t.ctx = new_ctx(16, 32);
++            ggml_tensor * x  = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, K, N);
++            ggml_tensor * a  = ggml_mul_mat(t.ctx, w[0].w, x);
++            ggml_tensor * x2 = kind == 1 ? ggml_scale_inplace(t.ctx, x, 2.0f) : x;
++            ggml_tensor * between = kind == 2 ? ggml_sqr(t.ctx, a) : nullptr;
++            ggml_tensor * b  = ggml_mul_mat(t.ctx, w[1].w, x2);
++            ggml_cgraph * gf = ggml_new_graph_custom(t.ctx, 32, false);
++            ggml_build_forward_expand(gf, a);
++            if (between) { ggml_build_forward_expand(gf, between); }
++            ggml_build_forward_expand(gf, b);
++            t.alloc(e.backend, false); // every tensor has its own memory, nothing is reused
++            const bool packed_path = N >= 3 && N <= 512;
++            const int replays0 = n_replays;
++            for (int run = 0; run < 4; run++) { // direct, captured, replayed, replayed
++                rng_state = 5 + 10*N + run; std::vector<float> xd; make_x(xd, K, N);
++                std::vector<float> xd2 = xd; if (kind == 1) { for (float & v : xd2) { v *= 2.0f; } }
++                std::vector<float> ea, eb, ya(M*N), yb(M*N);
++                if (packed_path) { narrow_products(e, w[0].entry, w[0].w, xd, M, K, N, ea); narrow_products(e, w[1].entry, w[1].w, xd2, M, K, N, eb); }
++                const uint64_t d0 = hook_dispatched(), s0 = hook_shared ? hook_shared() : 0;
++                ggml_backend_tensor_set(x, xd.data(), 0, xd.size()*sizeof(float));
++                ggml_backend_tensor_memset(a, 0x7F, 0, ggml_nbytes(a)); ggml_backend_tensor_memset(b, 0x7F, 0, ggml_nbytes(b));
++                if (ggml_backend_graph_compute(e.backend, gf) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++                ggml_backend_tensor_get(a, ya.data(), 0, ya.size()*sizeof(float));
++                ggml_backend_tensor_get(b, yb.data(), 0, yb.size()*sizeof(float));
++                const uint64_t dd = hook_dispatched() - d0, ds = (hook_shared ? hook_shared() : 0) - s0;
++                char what[128]; snprintf(what, sizeof(what), "graph kind %d run %d: dispatched %d shared %d replays %d", kind, run, (int) dd, (int) ds, n_replays - replays0);
++                bool ok = !packed_path || (differing(ya, ea) == 0 && differing(yb, eb) == 0);
++                if (run == 0) { ok = ok && dd == (packed_path ? 2u : 0u) && ds == (share && kind == 0 && N >= 17 && packed_path ? 1u : 0u); }
++                if (run == 3) { ok = ok && (graphs ? n_replays - replays0 >= 1 && dd == 0 : n_replays == replays0); }
++                expect(what, N, ok);
++            }
++            t.free();
++        }
++    }
++    hook_set(nullptr, nullptr, nullptr, nullptr);
++    for (auto & x : w) { x.free(e); }
++    return fails;
++}
++
++// Without scratch the product must run on stock and nothing may abort. Two ways to get there: a simulated failure of the
++// allocation and a reserve that no memory can satisfy. Afterwards a longer K makes the buffer grow under captured graphs.
++static int scratch_test(env_t & e) {
++    const char * on = getenv("GGML_HIP_GLIMMER_Q4K_WIDE");
++    if (on == nullptr || atoi(on) != 1) { die("scratch needs GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_GLIMMER_Q4K_WIDE=1"); }
++    const int64_t M = 2048; int fails = 0;
++    struct side { int64_t K; std::vector<uint8_t> wd; weights_t w, plain; tensors_t t; ggml_tensor * x, * y; ggml_cgraph * gf; } s[2];
++    const auto expect = [&](const std::string & what, bool ok) { if (!ok) { fails++; } printf("%-70s %s\n", what.c_str(), ok ? "ok" : "FAIL"); fflush(stdout); };
++    // want: 0 stock's bits, 1 the wide kernel's. dispatched: expected number of packed products, -1 for a possible replay
++    const auto run = [&](const std::string & what, side & d, int N, int want, int dispatched, uint64_t seed) {
++        rng_state = seed; std::vector<float> xd, ref, got(M*N); make_x(xd, d.K, N);
++        if (want == 0) { stock_product(e, d.plain.w, xd, d.K, N, ref); } else { narrow_products(e, d.w.entry, d.w.w, xd, M, d.K, N, ref); }
++        tensors_t t; ggml_tensor * x = d.x, * y = d.y; ggml_cgraph * gf = d.gf;
++        if (N != 512) {
++            t.ctx = new_ctx(4, 8); x = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, d.K, N); y = ggml_mul_mat(t.ctx, d.w.w, x);
++            gf = ggml_new_graph_custom(t.ctx, 8, false); ggml_build_forward_expand(gf, y); t.alloc(e.backend, false);
++        }
++        ggml_backend_tensor_set(x, xd.data(), 0, xd.size()*sizeof(float)); ggml_backend_tensor_memset(y, 0x7F, 0, ggml_nbytes(y));
++        const uint64_t d0 = hook_dispatched();
++        if (ggml_backend_graph_compute(e.backend, gf) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++        ggml_backend_tensor_get(y, got.data(), 0, got.size()*sizeof(float));
++        const int dd = (int) (hook_dispatched() - d0);
++        expect(what + ", dispatched " + std::to_string(dd), differing(got, ref) == 0 && (dispatched < 0 || dd == dispatched));
++        if (N != 512) { t.free(); }
++    };
++    for (int i = 0; i < 2; i++) {
++        side & d = s[i]; d.K = i == 0 ? 2048 : 6656; rng_state = 41 + i; fill_uniform(d.wd, M*(d.K/256), 0);
++        d.w.make(e, d.wd, M, d.K, true);
++        d.plain.make(e, d.wd, M, d.K, false); ggml_backend_buffer_set_usage(d.plain.t.buf, GGML_BACKEND_BUFFER_USAGE_ANY); // never packed: stock
++        d.t.ctx = new_ctx(4, 8); d.x = ggml_new_tensor_2d(d.t.ctx, GGML_TYPE_F32, d.K, 512); d.y = ggml_mul_mat(d.t.ctx, d.w.w, d.x);
++        d.gf = ggml_new_graph_custom(d.t.ctx, 8, false); ggml_build_forward_expand(d.gf, d.y); d.t.alloc(e.backend, false);
++    }
++    const auto free_something = [&]() { tensors_t t; t.ctx = new_ctx(1); ggml_new_tensor_1d(t.ctx, GGML_TYPE_F32, 1024); t.alloc(e.backend, false); t.free(); };
++    run("small batch first, packs", s[0], 8, 1, 1, 1);
++    setenv("GGML_HIP_GLIMMER_Q4K_WIDE_SIMULATE_OOM", "1", 1);
++    for (int i = 0; i < 4; i++) { run("simulated failure, run " + std::to_string(i), s[0], 512, 0, 0, 10 + i); }
++    run("the small batch still packs", s[0], 8, 1, 1, 2);
++    unsetenv("GGML_HIP_GLIMMER_Q4K_WIDE_SIMULATE_OOM");
++    setenv("GGML_HIP_GLIMMER_Q4K_RESERVE_BYTES", "1000000000000000", 1); free_something();
++    for (int i = 0; i < 3; i++) { run("no free memory above the reserve, run " + std::to_string(i), s[0], 512, 0, 0, 20 + i); }
++    unsetenv("GGML_HIP_GLIMMER_Q4K_RESERVE_BYTES"); free_something();
++    run("memory again, the captured stock graph is not replayed", s[0], 512, 1, 1, 30);
++    for (int i = 0; i < 3; i++) { run("wide, run " + std::to_string(i), s[0], 512, 1, -1, 31 + i); }
++    run("longer rows, the buffer grows", s[1], 512, 1, 1, 40);
++    run("the first graph after it", s[0], 512, 1, 1, 41);
++    for (int i = 0; i < 3; i++) { run("both again, short " + std::to_string(i), s[0], 512, 1, -1, 50 + i); run("both again, long " + std::to_string(i), s[1], 512, 1, -1, 60 + i); }
++    for (auto & d : s) { d.t.free(); d.w.free(e); d.plain.free(e); }
++    return fails;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// timing
++// ---------------------------------------------------------------------------------------------------------------------
++static int time_wide(env_t & e, int64_t M, int64_t K, int mats, const std::vector<int> & cols, const std::vector<std::string> & names, int repeats, double ms,
++        const std::string & gate, double max_us) {
++    int stops = 0; bool gated = gate.empty();
++    std::vector<variant> vars; for (const auto & s : names) { vars.push_back(parse_variant(s)); }
++    std::vector<weights_t> w(mats);
++    for (int i = 0; i < mats; i++) { std::vector<uint8_t> wd; rng_state = 31 + i; fill_uniform(wd, M*(K/256), 0); w[i].make(e, wd, M, K, true); }
++    printf("# rows %" PRId64 " k %" PRId64 " mats %d repeats %d; rounding of src1 included\nrows,k,cols,variant,repeat,us,MHz\n", M, K, mats, repeats);
++    std::map<std::pair<int, std::string>, std::vector<double>> all;
++    for (int N : cols) {
++        tensors_t tx; tx.ctx = new_ctx(2*mats);
++        std::vector<ggml_tensor *> xs(mats), ys(mats);
++        for (int i = 0; i < mats; i++) { xs[i] = ggml_new_tensor_2d(tx.ctx, GGML_TYPE_F32, K, N); ys[i] = ggml_new_tensor_2d(tx.ctx, GGML_TYPE_F32, M, N); }
++        tx.alloc(e.backend, false);
++        std::vector<float> x; make_x(x, K, N);
++        for (int i = 0; i < mats; i++) { ggml_backend_tensor_set(xs[i], x.data(), 0, x.size()*sizeof(float)); }
++        // products per sample from a guess of 30 TOP/s and at least 230 GB/s
++        const double est = std::max(2.0*M*K*N/30e12, M*(K/256.0)*140/230e9)*1e3 + 0.01;
++        const int products = std::max(mats, std::min(2000, (int) (ms/est)));
++        tensors_t tg; tg.ctx = new_ctx(4*mats + 8, products + 64);
++        std::vector<ggml_tensor *> gout(mats);
++        ggml_cgraph * gf = ggml_new_graph_custom(tg.ctx, products + 64, false);
++        for (int i = 0; i < mats; i++) { gout[i] = ggml_mul_mat(tg.ctx, w[i].w, xs[i]); ggml_build_forward_expand(gf, gout[i]); }
++        for (int i = mats; i < products; i++) { ggml_graph_add_node(gf, gout[i % mats]); }
++        tg.alloc(e.backend, false);
++        for (int r = 0; r <= repeats; r++) { // repeat 0 is the warm-up
++            for (size_t vi = 0; vi < vars.size(); vi++) {
++                const variant & v = vars[r % 2 ? vi : vars.size() - 1 - vi];
++                ggml_backend_synchronize(e.backend);
++                clock_sampler cs;
++                const double t0 = now_us();
++                if (v.stock) {
++                    if (ggml_backend_graph_compute(e.backend, gf) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++                } else {
++                    for (int i = 0; i < products; i++) { hook_wide(e.backend, w[i % mats].entry, xs[i % mats], ys[i % mats], v.nr, v.rows_first, v.opt, v.mode); }
++                }
++                ggml_backend_synchronize(e.backend);
++                const double us = (now_us() - t0)/products, f = cs.stop();
++                if (r > 0) { all[{ N, v.name }].push_back(us); printf("%" PRId64 ",%" PRId64 ",%d,%s,%d,%.2f,%.0f\n", M, K, N, v.name.c_str(), r, us, f/1e6); fflush(stdout); }
++            }
++        }
++        ggml_backend_buffer_free(tg.buf); ggml_free(tg.ctx); tx.free();
++        for (const auto & v : vars) {
++            const double m = median(all[{ N, v.name }]);
++            printf("MEDIAN %" PRId64 "x%" PRId64 " cols %d %s %.2f us", M, K, N, v.name.c_str(), m);
++            if (v.name == gate) { gated = true; const bool stop = !(m > 0) || m > max_us; stops += stop; printf(" [%s: limit %.2f]", stop ? "STOP" : "PASS", max_us); }
++            if (all.count({ N, "s" }) && !v.stock) { // median of the paired ratios
++                std::vector<double> q; for (int r = 0; r < repeats; r++) { q.push_back(all[{ N, v.name }][r]/all[{ N, "s" }][r]); }
++                printf(", %.3f of stock", median(q));
++            }
++            printf("\n");
++        }
++        fflush(stdout);
++    }
++    for (auto & x : w) { x.free(e); }
++    if (!gated) { die("the gated variant was not timed"); }
++    return stops > 0 ? 3 : 0;
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 2) { die("usage: test-glimmer-q4k-wide cycles|limits|check|bits|graph|time [options]"); }
++    const std::string cmd = argv[1];
++    int64_t M = 0, K = 0; int mats = 4, repeats = 3; double ms = 400;
++    std::string gguf, only, out, lim, cols_s = "512", variants, gate; double max_us = 0, max_cycles = 0;
++    if (argc % 2 != 0) { die("an option has no value"); }
++    for (int i = 2; i + 1 < argc; i += 2) {
++        const std::string a = argv[i]; const char * v = argv[i + 1];
++        if      (a == "--rows")     { M = atoll(v); }
++        else if (a == "--k")        { K = atoll(v); }
++        else if (a == "--mats")     { mats = atoi(v); }
++        else if (a == "--repeats")  { repeats = atoi(v); }
++        else if (a == "--ms")       { ms = atof(v); }
++        else if (a == "--gguf")     { gguf = v; }
++        else if (a == "--only")     { only = v; }
++        else if (a == "--out")      { out = v; }
++        else if (a == "--limits")   { lim = v; }
++        else if (a == "--cols")     { cols_s = v; }
++        else if (a == "--variants") { variants = v; }
++        else if (a == "--gate")     { gate = v; }
++        else if (a == "--max-us")   { max_us = atof(v); }
++        else if (a == "--max-cycles") { max_cycles = atof(v); }
++        else { die("unknown option"); }
++    }
++    env_t e = init(); init_wide();
++    int fails = 0;
++    if (!gate.empty() && max_us <= 0) { die("a gate needs --max-us"); }
++    if (cmd == "cycles") { if (max_cycles <= 0) { die("cycles needs --max-cycles"); } fails = cycles(e, max_cycles); }
++    else if (cmd == "limits") { fails = limits(e, gguf, only, out); }
++    else if (cmd == "check")  { fails = check(e, gguf, only, lim, split(variants.empty() ? "w128o7" : variants)); }
++    else if (cmd == "bits")   { fails = bits(e, split(variants.empty() ? "w128o7,w128o7f,w64o7,w64o7f" : variants)); }
++    else if (cmd == "graph")  { fails = graph_test(e); }
++    else if (cmd == "scratch") { fails = scratch_test(e); }
++    else if (cmd == "time") {
++        if (M <= 0 || K <= 0) { die("time needs --rows and --k"); }
++        std::vector<int> cols; for (const auto & s : split(cols_s)) { cols.push_back(atoi(s.c_str())); }
++        fails = time_wide(e, M, K, mats, cols, split(variants.empty() ? "s,w128o7,w64o7" : variants), repeats, ms, gate, max_us);
++    } else { die("unknown command"); }
++    ggml_backend_free(e.backend);
++    if (cmd == "cycles" || cmd == "time") { if (fails == 0) { printf("DONE\n"); } return fails; }
++    printf("%s\n", fails == 0 ? "ALL OK" : "FAILURES");
++    return fails == 0 ? 0 : 1;
++}

@@ -1,0 +1,214 @@
+package planner
+
+import java.time.Duration
+import java.time.LocalTime
+import java.util.PriorityQueue
+
+/**
+ * Plans trips on a small bus network. The timetable is a list of connections, each a single ride between two
+ * neighbouring stops. Two searches are offered: the earliest arrival, and a set of trips that trade arrival
+ * time against the number of changes.
+ */
+@JvmInline
+value class StopId(val value: String) {
+    init { require(value.isNotBlank()) { "a stop needs a name" } }
+    override fun toString() = value
+}
+
+data class Connection(
+    val line: String,
+    val trip: Int,
+    val from: StopId,
+    val to: StopId,
+    val departs: LocalTime,
+    val arrives: LocalTime,
+) {
+    init { require(!arrives.isBefore(departs)) { "line $line, trip $trip arrives before it departs" } }
+}
+
+data class Walk(val from: StopId, val to: StopId, val time: Duration)
+
+sealed interface Leg {
+    val from: StopId
+    val to: StopId
+    val departs: LocalTime
+    val arrives: LocalTime
+
+    data class Ride(val line: String, val trip: Int, override val from: StopId, override val to: StopId,
+                    override val departs: LocalTime, override val arrives: LocalTime) : Leg
+    data class OnFoot(override val from: StopId, override val to: StopId,
+                      override val departs: LocalTime, override val arrives: LocalTime) : Leg
+}
+
+data class Journey(val legs: List<Leg>) {
+    val departs: LocalTime get() = legs.first().departs
+    val arrives: LocalTime get() = legs.last().arrives
+    val changes: Int get() = (legs.count { it is Leg.Ride } - 1).coerceAtLeast(0)
+
+    fun describe(): String = legs.joinToString(separator = "\n") { leg ->
+        when (leg) {
+            is Leg.Ride   -> "${leg.departs}  ${leg.from} -> ${leg.to}  line ${leg.line}, arrives ${leg.arrives}"
+            is Leg.OnFoot -> "${leg.departs}  ${leg.from} -> ${leg.to}  on foot, arrives ${leg.arrives}"
+        }
+    }
+}
+
+class Timetable(connections: List<Connection>, walks: List<Walk>, private val changeTime: Duration = Duration.ofMinutes(2)) {
+    private val byDeparture: List<Connection> = connections.sortedWith(compareBy({ it.departs }, { it.arrives }))
+    private val walksFrom: Map<StopId, List<Walk>> = walks
+        .flatMap { listOf(it, Walk(it.to, it.from, it.time)) } // every path can be walked both ways
+        .groupBy { it.from }
+    private val stops: Set<StopId> = connections.flatMap { listOf(it.from, it.to) }.toSet() + walksFrom.keys
+
+    /** One label per stop: how we got there and when. */
+    private data class Label(val arrives: LocalTime, val via: Leg?, val previous: StopId?)
+
+    /**
+     * Connection scan: goes once through all connections in the order of departure. A connection can be used if
+     * we already sit in that trip, or if we reach its stop in time to change.
+     */
+    fun earliestArrival(origin: StopId, target: StopId, after: LocalTime): Journey? {
+        require(origin in stops) { "unknown stop $origin" }
+        require(target in stops) { "unknown stop $target" }
+        if (origin == target) return null
+
+        val best = HashMap<StopId, Label>()
+        val boarded = HashMap<Pair<String, Int>, Connection>()
+        best[origin] = Label(after, null, null)
+        relaxWalks(origin, best)
+
+        val start = byDeparture.binarySearchBy(after) { it.departs }.let { if (it < 0) -it - 1 else firstWith(after, it) }
+        for (i in start until byDeparture.size) {
+            val c = byDeparture[i]
+            best[target]?.let { if (c.departs.isAfter(it.arrives)) return trace(origin, target, best) }
+            val key = c.line to c.trip
+            val here = best[c.from]
+            val inTime = here != null && !here.arrives.plus(if (here.via is Leg.Ride) changeTime else Duration.ZERO).isAfter(c.departs)
+            if (key !in boarded && !inTime) continue
+            val entry = boarded.getOrPut(key) { c }
+            val known = best[c.to]
+            if (known == null || c.arrives.isBefore(known.arrives)) {
+                val ride = Leg.Ride(c.line, c.trip, entry.from, c.to, entry.departs, c.arrives)
+                best[c.to] = Label(c.arrives, ride, entry.from)
+                relaxWalks(c.to, best)
+            }
+        }
+        return trace(origin, target, best)
+    }
+
+    private fun firstWith(time: LocalTime, hit: Int): Int {
+        var i = hit
+        while (i > 0 && byDeparture[i - 1].departs == time) i--
+        return i
+    }
+
+    private fun relaxWalks(from: StopId, best: MutableMap<StopId, Label>) {
+        val here = best.getValue(from)
+        if (here.via is Leg.OnFoot) return // two walks in a row would be one longer walk
+        for (w in walksFrom[from].orEmpty()) {
+            val there = here.arrives.plus(w.time)
+            val known = best[w.to]
+            if (known == null || there.isBefore(known.arrives)) {
+                best[w.to] = Label(there, Leg.OnFoot(from, w.to, here.arrives, there), from)
+            }
+        }
+    }
+
+    private fun trace(origin: StopId, target: StopId, best: Map<StopId, Label>): Journey? {
+        val legs = ArrayDeque<Leg>()
+        var at = target
+        while (at != origin) {
+            val label = best[at] ?: return null
+            legs.addFirst(label.via ?: return null)
+            at = label.previous ?: return null
+            check(legs.size <= stops.size) { "the labels form a loop" }
+        }
+        return Journey(legs.toList())
+    }
+
+    /**
+     * All journeys that are not beaten in both arrival time and number of rides, found round by round:
+     * round n knows the best arrival with at most n rides.
+     */
+    fun tradeOffs(origin: StopId, target: StopId, after: LocalTime, maxRides: Int = 4): List<Pair<Int, LocalTime>> {
+        var previous: Map<StopId, LocalTime> = walkClosure(mapOf(origin to after))
+        val found = mutableListOf<Pair<Int, LocalTime>>()
+        previous[target]?.let { found += 0 to it }
+        for (round in 1..maxRides) {
+            val current = HashMap(previous)
+            val seats = HashSet<Pair<String, Int>>()
+            for (c in byDeparture) {
+                val key = c.line to c.trip
+                val ready = previous[c.from]?.let { if (round == 1) it else it.plus(changeTime) }
+                if (key in seats || (ready != null && !ready.isAfter(c.departs))) {
+                    seats += key
+                    val known = current[c.to]
+                    if (known == null || c.arrives.isBefore(known)) current[c.to] = c.arrives
+                }
+            }
+            val closed = walkClosure(current)
+            val now = closed[target]
+            if (now != null && (found.isEmpty() || now.isBefore(found.last().second))) found += round to now
+            if (closed == previous) break
+            previous = closed
+        }
+        return found
+    }
+
+    private fun walkClosure(times: Map<StopId, LocalTime>): Map<StopId, LocalTime> {
+        val result = HashMap(times)
+        val queue = PriorityQueue<Pair<StopId, LocalTime>>(compareBy { it.second })
+        times.forEach { (stop, time) -> queue += stop to time }
+        while (queue.isNotEmpty()) {
+            val (stop, time) = queue.poll()
+            if (time.isAfter(result.getValue(stop))) continue
+            for (w in walksFrom[stop].orEmpty()) {
+                val there = time.plus(w.time)
+                val known = result[w.to]
+                if (known == null || there.isBefore(known)) {
+                    result[w.to] = there
+                    queue += w.to to there
+                }
+            }
+        }
+        return result
+    }
+}
+
+/** Builds the connections of a line that repeats at a fixed interval. */
+fun line(name: String, first: LocalTime, last: LocalTime, every: Duration, vararg route: Pair<String, Int>): List<Connection> {
+    require(route.size >= 2) { "line $name needs at least two stops" }
+    val out = mutableListOf<Connection>()
+    var start = first
+    var trip = 0
+    while (!start.isAfter(last)) {
+        trip++
+        var time = start
+        for ((here, next) in route.toList().zipWithNext()) {
+            val arrives = time.plusMinutes(next.second.toLong())
+            out += Connection(name, trip, StopId(here.first), StopId(next.first), time, arrives)
+            time = arrives
+        }
+        start = start.plus(every)
+    }
+    return out
+}
+
+fun main() {
+    val seven = LocalTime.of(7, 0)
+    val nine = LocalTime.of(9, 0)
+    val connections =
+        line("4", seven, nine, Duration.ofMinutes(20), "Harbour" to 0, "Market" to 6, "Library" to 4, "Hospital" to 9) +
+        line("11", seven.plusMinutes(5), nine, Duration.ofMinutes(15), "Market" to 0, "Station" to 5, "University" to 8) +
+        line("X2", seven.plusMinutes(10), nine, Duration.ofMinutes(30), "Harbour" to 0, "University" to 17)
+    val walks = listOf(Walk(StopId("Library"), StopId("Station"), Duration.ofMinutes(4)))
+    val table = Timetable(connections, walks)
+
+    val trip = table.earliestArrival(StopId("Harbour"), StopId("University"), LocalTime.of(7, 1))
+    println(trip?.describe() ?: "no connection")
+    check(trip != null && trip.arrives == LocalTime.of(7, 27)) { "expected the express, got ${trip?.arrives}" }
+
+    val options = table.tradeOffs(StopId("Harbour"), StopId("Station"), seven)
+    for ((rides, arrives) in options) println("$rides ride(s): $arrives")
+    check(options.zipWithNext().all { (a, b) -> a.first < b.first && b.second.isBefore(a.second) })
+}

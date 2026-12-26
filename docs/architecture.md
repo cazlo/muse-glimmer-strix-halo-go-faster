@@ -13,7 +13,7 @@ Status: plan of 2026-12-24, updated on 2026-12-25. A Vulkan prototype, its build
 | `results/` | Prompts, runner and raw results per session | now |
 | `bench/` | Now: runners for `llama-server` and `test-backend-ops`, with tables and intervals. Planned: a runner for any OpenAI-compatible server | now, M1 |
 | `profiles/` | Tested settings per backend and build | M1 |
-| `patches/vulkan/`, `patches/hip/` | Two short patch series on one pinned llama.cpp tag | Vulkan now, as a prototype on b13489; HIP now as an experimental series of five patches, a tested one with H1 |
+| `patches/vulkan/`, `patches/hip/` | Two short patch series on one pinned llama.cpp tag | Vulkan now, as a prototype on b13489; HIP now as an experimental series of eight patches and a separate one of two, a tested one with H1 |
 | `patches/server/` | An experiment with several slots, off by default | now, outside the [boundary](#boundary-to-llamacpp-and-ggml) below and not planned for a release |
 | `reference/` | Now: the correctness harness for Vulkan, with a CPU reference for one matrix product. Planned: unpacking, and test vectors for both backends | now, V1 |
 | `packaging/` | Now: a pinned development build for Vulkan. Planned: archive, manifest, self-test, later a container | now, V1 |

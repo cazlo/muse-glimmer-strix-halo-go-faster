@@ -1,0 +1,65 @@
+{
+ "written_utc": "2026-12-26T03:57:32Z",
+ "purpose": "Whole-model check of the wide packed Q4_K kernel (17 to 512 rows) before its first run.",
+ "origin": "Texts written for this test, not copied; MIT.",
+ "pieces": [
+  {
+   "id": "w1",
+   "file": "w1_cpp_tile_store.txt",
+   "kind": "C++, storage code",
+   "sha256": "60f323d2c6db1079d13c08b470790120d95607ff97dc1168347472d757f983bd",
+   "target_tokens": 2048
+  },
+  {
+   "id": "w2",
+   "file": "w2_kotlin_bus_planner.txt",
+   "kind": "Kotlin, planner with two searches",
+   "sha256": "edf4f4f6a9100e4577f25338f297e91b1413ed4e8a8022864bdd0305842987c8",
+   "target_tokens": 2048
+  },
+  {
+   "id": "w3",
+   "file": "w3_prose_lock_keeper.txt",
+   "kind": "prose, short story",
+   "sha256": "43cae6de180452a7740fc26374a7cb9a7f2ef891a2bc67af9302c6c44dce7a3d",
+   "target_tokens": 2048
+  },
+  {
+   "id": "w4",
+   "file": "w4_reasoning_tanks_and_shifts.txt",
+   "kind": "worked problems in arithmetic and logic",
+   "sha256": "4ad14b2a1ad51daa5adf61b046a5011d7a8909dfbe75464daaf8d9fff1b13269",
+   "target_tokens": 2048
+  },
+  {
+   "id": "w5",
+   "file": "w5_ops_runbook_yaml_shell.txt",
+   "kind": "operations document with shell, YAML and Python",
+   "sha256": "d3a242077412f7e3ea3cf18dc8cc39513c5b6d1229ced6b4171992d44c450bdb",
+   "target_tokens": 2048
+  }
+ ],
+ "combined_texts_sha256": "a460505dc916d17c2cdbce1a04685bc25d014b752b1b643c43e1076eb1463571",
+ "reference": "stock Vulkan, FP32 path, 8 rows per batch, 2,048 tokens per text",
+ "stock_env": "",
+ "wide_env": "GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_FEW_WIDE=1 GGML_HIP_GLIMMER_Q4K_WIDE=1",
+ "ubs": [
+  32,
+  64,
+  256,
+  504,
+  512
+ ],
+ "scored_positions": 2016,
+ "scored_note": "504 rows evaluate 2,016 positions (4 batches), the others 2,048. Every setting is scored on positions 0 to 2,015 of every text, 10,080 in all, so that all are compared on the same tokens.",
+ "metrics": {
+  "flips": "positions whose best token differs from the reference",
+  "mean_kl": "mean of KL(reference || candidate) in FP64",
+  "p99_kl": "sorted[ceil(0.99 n) - 1]"
+ },
+ "rule": "At every row count each of the three pooled metrics of the wide kernel is at most 1.25 times the largest value of stock over the five row counts (flips: rounded down). No value that is not finite. All conditions hold: PASS. Any fails: FAIL, and the kernel does not ship at any row count until the cause is known.",
+ "paired": "Reported whatever they show: flips of stock only, wide only and both, exact McNemar p value and mean KL difference with a 95% interval from 10,000 resamples of positions (seed 42), at each row count.",
+ "greedy": "Each text and one question read at 512 rows, 200 tokens at temperature 0, rc2 switches with and without wide. The first token must be the same unless rc2's two best log-probabilities are closer than 0.3. Where the texts part later is reported only, because one changed near-tie changes all that follows.",
+ "power": "Five texts tell a factor of 1.75 from noise and hardly one of 1.25 (simulation of the earlier follow-up with the same number of tokens).",
+ "no_second_attempt": "Texts, row counts, metrics and limits stay as they are. A repeat after a change of the kernel is a new test and is reported as such."
+}

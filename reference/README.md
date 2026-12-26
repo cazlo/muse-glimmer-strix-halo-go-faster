@@ -6,7 +6,7 @@
 
 **Registered rule:** [`prose-prereg/prereg.json`](prose-prereg/prereg.json). The program that pooled its five texts is not included; the figures per text are in [`correctness-prose.csv`](../results/2026-12-25-vulkan-prototype/correctness-prose.csv). The rule contradicts itself on the 99th percentile. It names the harness function `percentile_sorted`, which takes the value at position `ceil(0.99 * n) - 1`, but writes the formula as `floor(0.99 * (n - 1))`, one position lower for some lengths. The harness code is older than the rule and produced the verdict, so its count is the main figure: stock's worst is 0.00316, the limit 0.00395, and the prototype reaches 0.00303 to 0.00334. By the formula they are 0.00313, 0.00392 and 0.00303 to 0.00333. The prototype passes by both.
 
-**HIP:** the same programs check HIP builds, with their own patch and limits: [`hip/`](hip/README.md). A second registered rule, on code texts for the uniform HIP kernel, is in [`code-prereg/`](code-prereg/README.md).
+**HIP:** the same programs check HIP builds, with their own patch and limits: [`hip/`](hip/README.md). A second registered rule, on code texts for the uniform HIP kernel, is in [`code-prereg/`](code-prereg/README.md). A third, for the wide HIP kernel at 17 to 512 rows, is in [`wide-prereg/`](wide-prereg/README.md).
 
 **Labels** such as "B1-B7" and "H6" in the tolerance files refer to review notes that are not published. The files stay unchanged because the verdict cites their hash.
 
@@ -18,6 +18,7 @@ Correctness suite and stock `b13489` tolerance calibration (`schema_version: 2`)
 - `get_scale_min_k4` in `src/vk_mulmat_check.cpp` is adapted from `ggml-org/llama.cpp` commit `b4db4ebf88c515e9d525c4065748741e0912e829`, `ggml/src/ggml-quants.c:889-896` ([MIT License](../LICENSES/llama.cpp.txt)).
 - The scalar `Q8_1` activation quantizer in `src/vk_mulmat_check.cpp` follows `ggml-org/llama.cpp` commit `b4db4ebf88c515e9d525c4065748741e0912e829`, `ggml/src/ggml-vulkan/vulkan-shaders/quantize_q8_1.comp:58-117` ([MIT License](../LICENSES/llama.cpp.txt)).
 - The texts under `texts/` (`code.txt`, `reasoning.txt`, `prose.txt`), `prose-prereg/texts/` (`p1` to `p5`) and `code-prereg/texts/` (`c1` to `c5`): Written for this test by an AI model (Gemini 4 Neon); not taken from any source. The comment "Self-written" at the top of `texts/code.txt` means the same. The file is left as it is, because the limits are tied to its hash.
+- The texts under `wide-prereg/texts/` (`w1` to `w5`): Written for that test by an AI model (Claude); not taken from any source.
 
 ## Prototype vs Release Scope
 
