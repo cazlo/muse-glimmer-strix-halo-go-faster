@@ -1,0 +1,173 @@
+From 35fccb18731073c41a61563888cb0b8f3b390f94 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:31:25 -0800
+Subject: [PATCH] tests: views with a new reader behind them must not replay a
+ captured fused graph (fgraph, rgraph)
+
+fgraph: gate, up, SwiGLU evaluated alone, then as a view of a graph in which a square
+reads up behind the view, then alone again. rgraph: the same with down and a square of
+the SwiGLU result. The intermediates are poisoned before every evaluation; the square
+and the stored result are compared with the reference, and with the fusion on the
+first evaluation of every phase must run the host code again.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ tests/test-glimmer-q4k-wide.cpp | 113 ++++++++++++++++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+
+diff --git a/tests/test-glimmer-q4k-wide.cpp b/tests/test-glimmer-q4k-wide.cpp
+index 1614551ae..2a2dc9131 100644
+--- a/tests/test-glimmer-q4k-wide.cpp
++++ b/tests/test-glimmer-q4k-wide.cpp
+@@ -34,6 +34,8 @@
+ #include "test-glimmer-q4k-kernel.cpp"
+ #undef main
+ 
++#include "../ggml/src/ggml-impl.h" // struct ggml_cgraph, for the views of the fgraph and rgraph tests
++
+ #include <atomic>
+ #include <functional>
+ #include <map>
+@@ -640,6 +642,14 @@ static int time_wide(env_t & e, int64_t M, int64_t K, int mats, const std::vecto
+ // ---------------------------------------------------------------------------------------------------------------------
+ // gate + up + SwiGLU in one kernel
+ // ---------------------------------------------------------------------------------------------------------------------
++// Nodes [i0, i1) of a graph with the use counts of the whole graph: what ggml_graph_view gives and the scheduler evaluates.
++static ggml_cgraph view_of(ggml_cgraph * g, int i0, int i1) {
++    ggml_cgraph v = *g;
++    v.size = 0; v.n_nodes = i1 - i0; v.n_leafs = 0; v.nodes = g->nodes + i0; v.grads = nullptr; v.grad_accs = nullptr; v.leafs = nullptr; v.uid = 0;
++    return v;
++}
++static int64_t count_poison(const std::vector<float> & a) { int64_t n = 0; for (float f : a) { uint32_t u; memcpy(&u, &f, 4); n += u == 0x7F7F7F7Fu; } return n; }
++
+ static const int FUSE_PAIR = 2, FUSE_SPLIT = 1;
+ static const char * fuse_name(int tile) { return tile == FUSE_PAIR ? "pair" : "split"; }
+ 
+@@ -896,6 +906,54 @@ static int fgraph_test(env_t & e) {
+         t.free();
+     };
+ 
++    // A captured graph must not be replayed for a view of another graph that has the same three nodes at the same
++    // addresses and a reader of up behind the view: the replay would not store up. Three phases of three evaluations:
++    // the graph alone, the view and then the node behind it, the graph alone again.
++    const auto run_view = [&](int N) {
++        tensors_t t; t.ctx = new_ctx(32, 128);
++        ggml_tensor * x    = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, K, N);
++        ggml_tensor * up   = ggml_mul_mat(t.ctx, w[0].w, x);
++        ggml_tensor * gate = ggml_mul_mat(t.ctx, w[1].w, x);
++        ggml_tensor * glu  = ggml_swiglu_split(t.ctx, gate, up);
++        ggml_tensor * more = ggml_sqr(t.ctx, up);
++        ggml_cgraph * g1 = ggml_new_graph_custom(t.ctx, 32, false); ggml_build_forward_expand(g1, glu);
++        ggml_cgraph * g2 = ggml_new_graph_custom(t.ctx, 32, false); ggml_build_forward_expand(g2, glu); ggml_build_forward_expand(g2, more);
++        t.alloc(e.backend, false);
++        if (g1->n_nodes != 3 || g2->n_nodes != 4 || memcmp(g1->nodes, g2->nodes, 3*sizeof(ggml_tensor *)) != 0 || g2->nodes[3] != more) { die("the graphs of the view test are not the expected ones"); }
++        ggml_cgraph head = view_of(g2, 0, 3), tail = view_of(g2, 3, 4);
++        const int want_fused = fuse_on ? 1 : 0;
++        for (int phase = 0; phase < 3; phase++) {
++            for (int run = 0; run < 3; run++) {
++                rng_state = 17 + 10*N + run + 100*phase; std::vector<float> xd; make_x(xd, K, N);
++                std::vector<float> eu, eg, want, got(M*N), got_up(M*N), got_sq(M*N);
++                product(0, 1, xd, N, eu); product(1, 1, xd, N, eg);
++                glu_node(e, eg, eu, M, N, want);
++                const uint64_t d0 = hook_dispatched(), f0 = hook_fused();
++                ggml_backend_tensor_set(x, xd.data(), 0, xd.size()*sizeof(float));
++                for (ggml_tensor * o : { up, gate, glu, more }) { ggml_backend_tensor_memset(o, 0x7F, 0, ggml_nbytes(o)); }
++                for (ggml_cgraph * g : { phase == 1 ? &head : g1, phase == 1 ? &tail : (ggml_cgraph *) nullptr }) {
++                    if (g && ggml_backend_graph_compute(e.backend, g) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++                }
++                ggml_backend_tensor_get(glu, got.data(), 0, got.size()*sizeof(float));
++                ggml_backend_tensor_get(up, got_up.data(), 0, got_up.size()*sizeof(float));
++                ggml_backend_tensor_get(more, got_sq.data(), 0, got_sq.size()*sizeof(float));
++                const int dd = (int) (hook_dispatched() - d0), df = (int) (hook_fused() - f0);
++                bool ok = differing(got, want) == 0;
++                if (phase == 1) { // the reader behind the view must have seen up
++                    std::vector<float> sq = eu; for (float & v : sq) { v = v*v; }
++                    ok = ok && differing(got_up, eu) == 0 && differing(got_sq, sq) == 0;
++                }
++                // With the fusion on, the first evaluation of a phase cannot be a replay: the use counts differ from those of
++                // the captured graph. With it off every result is stored and a replay is as good.
++                if (run == 0 && fuse_on) { ok = ok && dd == 2 && df == (phase == 1 ? 0 : want_fused); }
++                char what[160]; snprintf(what, sizeof(what), "view: %-28s run %d: dispatched %d fused %d, up %s", phase == 1 ? "a reader of up behind it" : phase == 0 ? "graph alone" : "graph alone again", run, dd, df,
++                    count_poison(got_up) == M*N ? "not stored" : "stored");
++                expect(what, N, ok);
++            }
++        }
++        t.free();
++    };
++
+     // Without scratch nothing is fused and stock runs both products; first a small batch that packs the tensors.
+     run_case(PLAIN, 8);
+     setenv("GGML_HIP_GLIMMER_Q4K_WIDE_SIMULATE_OOM", "1", 1);
+@@ -904,6 +962,7 @@ static int fgraph_test(env_t & e) {
+     { tensors_t t; t.ctx = new_ctx(1); ggml_new_tensor_1d(t.ctx, GGML_TYPE_F32, 1024); t.alloc(e.backend, false); t.free(); } // memory was freed: it is tried again
+     for (int N : { 512, 16, 17, 24, 32, 33, 64, 256, 504, 513 }) { run_case(PLAIN, N); }
+     for (int kind = UP_READ_TWICE; kind < NO_SCRATCH; kind++) { for (int N : { 17, 64, 512 }) { run_case(kind, N); } }
++    for (int N : { 32, 512 }) { run_view(N); }
+     hook_set(nullptr, nullptr, nullptr, nullptr);
+     for (int i = 0; i < 2; i++) { w[i].free(e); plain[i].free(e); }
+     printf("fgraph: GGML_HIP_GLIMMER_Q4K_WIDE_FUSE %s, %" PRId64 " fused triples seen on first runs\n", fuse_on ? "on" : "off", fused_seen);
+@@ -1123,10 +1182,64 @@ static int rgraph_test(env_t & e) {
+         ggml_gallocr_free(ga); ggml_free(ctx);
+     };
+ 
++    // A captured graph must not be replayed for a view of another graph that has the same four nodes at the same
++    // addresses and a reader of the SwiGLU result behind the view: the replay would not store the floats. And without
++    // that reader the result must be rounded in the kernel again. Three phases of three evaluations.
++    const auto run_view = [&](int N) {
++        tensors_t t; t.ctx = new_ctx(32, 128);
++        ggml_tensor * x    = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, K, N);
++        ggml_tensor * up   = ggml_mul_mat(t.ctx, w[0].w, x);
++        ggml_tensor * gate = ggml_mul_mat(t.ctx, w[1].w, x);
++        ggml_tensor * glu  = ggml_swiglu_split(t.ctx, gate, up);
++        ggml_tensor * down = ggml_mul_mat(t.ctx, w[2].w, glu);
++        ggml_tensor * more = ggml_sqr(t.ctx, glu);
++        ggml_cgraph * g1 = ggml_new_graph_custom(t.ctx, 32, false); ggml_build_forward_expand(g1, down);
++        ggml_cgraph * g2 = ggml_new_graph_custom(t.ctx, 32, false); ggml_build_forward_expand(g2, down); ggml_build_forward_expand(g2, more);
++        t.alloc(e.backend, false);
++        if (g1->n_nodes != 4 || g2->n_nodes != 5 || memcmp(g1->nodes, g2->nodes, 4*sizeof(ggml_tensor *)) != 0 || g2->nodes[4] != more) { die("the graphs of the view test are not the expected ones"); }
++        ggml_cgraph head = view_of(g2, 0, 4), tail = view_of(g2, 4, 5);
++        const int want_fused = fuse_on ? 1 : 0, want_round = round_on ? 1 : 0;
++        for (int phase = 0; phase < 3; phase++) {
++            for (int run = 0; run < 3; run++) {
++                rng_state = 19 + 10*N + run + 100*phase; std::vector<float> xd; make_x(xd, K, N);
++                std::vector<float> eu, eg, want_glu, want, got(MD*N), got_glu(M*N), got_sq(M*N);
++                product(0, true, xd, N, eu); product(1, true, xd, N, eg);
++                glu_node(e, eg, eu, M, N, want_glu);
++                product(2, true, want_glu, N, want);
++                const uint64_t d0 = hook_dispatched(), f0 = hook_fused(), q0 = hook_rounded();
++                ggml_backend_tensor_set(x, xd.data(), 0, xd.size()*sizeof(float));
++                for (ggml_tensor * o : { up, gate, glu, down, more }) { ggml_backend_tensor_memset(o, 0x7F, 0, ggml_nbytes(o)); }
++                for (ggml_cgraph * g : { phase == 1 ? &head : g1, phase == 1 ? &tail : (ggml_cgraph *) nullptr }) {
++                    if (g && ggml_backend_graph_compute(e.backend, g) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++                }
++                ggml_backend_tensor_get(down, got.data(), 0, got.size()*sizeof(float));
++                ggml_backend_tensor_get(glu, got_glu.data(), 0, got_glu.size()*sizeof(float));
++                ggml_backend_tensor_get(more, got_sq.data(), 0, got_sq.size()*sizeof(float));
++                const int dd = (int) (hook_dispatched() - d0), df = (int) (hook_fused() - f0), dq = (int) (hook_rounded() - q0);
++                const bool stored = count_poison(got_glu) != M*N;
++                bool ok = differing(got, want) == 0;
++                if (phase == 1) { // the reader behind the view must have seen the floats
++                    std::vector<float> sq = want_glu; for (float & v : sq) { v = v*v; }
++                    ok = ok && differing(got_glu, want_glu) == 0 && differing(got_sq, sq) == 0;
++                } else {
++                    ok = ok && (want_round ? !stored : differing(got_glu, want_glu) == 0);
++                }
++                // With the fusion on, the first evaluation of a phase cannot be a replay: the use counts differ from those of
++                // the captured graph. With it off every result is stored and a replay is as good.
++                if (run == 0 && fuse_on) { ok = ok && dd == 3 && df == want_fused && dq == (phase == 1 ? 0 : want_round); }
++                char what[160]; snprintf(what, sizeof(what), "view: %-32s run %d: dispatched %d fused %d rounded %d, SwiGLU floats %s", phase == 1 ? "a reader of SwiGLU behind it" : phase == 0 ? "graph alone" : "graph alone again",
++                    run, dd, df, dq, stored ? "stored" : "not stored");
++                expect(what, N, ok);
++            }
++        }
++        t.free();
++    };
++
+     run_case(PLAIN, 8); // packs the tensors
+     for (int N : { 512, 16, 17, 24, 32, 33, 64, 256, 500, 504 }) { run_case(PLAIN, N); }
+     for (int kind = GLU_READ_TWICE; kind < NKINDS; kind++) { for (int N : { 17, 64, 512 }) { run_case(kind, N); } }
+     for (int N : { 32, 512 }) { run_reuse(N); }
++    for (int N : { 32, 512 }) { run_view(N); }
+     printf("rgraph: in %d of 2 graphs with a computed x the result of down has the memory of x\n", reused);
+     if (reused != 2) { printf("FAIL: the allocator did not reuse the memory of x, the case is not tested\n"); fails++; }
+     hook_set(nullptr, nullptr, nullptr, nullptr);

@@ -1,0 +1,5 @@
+build,compared,results,values,failed
+A,"SwiGLU result, pair and split",1664,29107568,0
+A,"rounded bytes, pair+round",416,50125824,0
+B,"SwiGLU result, pair and split",1664,29107568,0
+B,"rounded bytes, pair+round",416,50125824,0

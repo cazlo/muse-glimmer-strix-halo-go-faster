@@ -1,8 +1,8 @@
 # HIP: Q4_K products for verify steps and prompt reading (experiments)
 
-**Tested only with quick samples on one machine.** Nothing here has had a full test. All figures are in the results: [small patch](../../results/2026-12-25-hip-small-patch/README.md), [uniform kernel](../../results/2026-12-25-hip-uniform-q4k/README.md), [prompt reading](../../results/2026-12-25-hip-prompt-reading/README.md).
+**Tested only with quick samples on one machine.** Nothing here has had a full test. All figures are in the results: [small patch](../../results/2026-12-25-hip-small-patch/README.md), [uniform kernel](../../results/2026-12-25-hip-uniform-q4k/README.md), [prompt reading](../../results/2026-12-25-hip-prompt-reading/README.md), [fusion inside the wide kernel](../../results/2026-12-26-hip-wide-fusion/README.md).
 
-A series for llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`), HIP backend. A speculative decoder with a drafter produces products with 3 to 16 columns at every step (0001 to 0005). Reading a prompt produces up to 512 (0006 to 0008, or the fusion). Everything is off by default: with no variable set, the code paths of stock run.
+A series for llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`), HIP backend. A speculative decoder with a drafter produces products with 3 to 16 columns at every step (0001 to 0005). Reading a prompt produces up to 512 (0006 to 0014, or the separate fusion). Everything is off by default: with no variable set, the code paths of stock run.
 
 | Patch | Purpose | Switch |
 | --- | --- | --- |
@@ -14,15 +14,21 @@ A series for llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`), HIP 
 | `0006-hip-wide-q4k-kernel.patch` | The wide kernel: 17 to 512 columns on the converted weights of 0003 | `GGML_HIP_GLIMMER_Q4K_WIDE=1` with `GGML_HIP_GLIMMER_Q4K=1` |
 | `0007-hip-q4k-kernel-test-mode.patch` | A mode of the kernel in 0003 for a cycle measurement, reached only from the driver in 0008. Wrong results on purpose | test only |
 | `0008-tests-wide-q4k-kernel-driver.patch` | A driver that checks and times the wide kernel | test only, needs 0007 |
+| `0009-hip-wide-q4k-fuse-gate-up-glu.patch` | FFN gate, up and SwiGLU in one kernel, inside the wide kernel | `GGML_HIP_GLIMMER_Q4K_WIDE_FUSE=1` with the switches of 0006 |
+| `0010-tests-wide-q4k-fused-kernel.patch` | Tests of 0009 in the driver of 0008 | test only |
+| `0011-hip-wide-q4k-fuse-round-for-down.patch` | The fused kernel also rounds its result for FFN down | `GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND=1` with the switch of 0009 |
+| `0012-tests-wide-q4k-fuse-round.patch` | Tests of 0011 | test only |
+| `0013-hip-graph-replay-use-counts.patch` | A fix that 0009 and 0011 need: a captured graph is not replayed when a result has a new reader | same as 0009 |
+| `0014-tests-graph-replay-use-counts.patch` | A test that fails without 0013 | test only |
 
-A second series, after 0001 to 0005 and **instead of** 0006 to 0008:
+A second series, after 0001 to 0005 and **instead of** 0006 to 0014:
 
 | Patch | Purpose | Switch |
 | --- | --- | --- |
 | `fuse-glu/0006-hip-fuse-gate-up-glu.patch` | llama.cpp's fused gate, up and SwiGLU kernel on RDNA 3, for dense `Q4_K` | `GGML_HIP_FUSE_GLU=1` |
 | `fuse-glu/0007-tests-fuse-gate-up-glu.patch` | A driver that compares fused and separate products bit by bit | test only |
 
-The patches apply in this order. 0001 stands alone. 0002 does not build without 0003. `SHA256SUMS` lists the files. 0002 to 0005 are the files of the release candidate that was tested last (called rc2 in the results), byte for byte; together with 0001 they give its source tree. To build, add them to the command in [`packaging/hip/`](../../packaging/hip/README.md):
+The patches apply in this order. 0001 stands alone. 0002 does not build without 0003. **Use 0009 and 0011 only together with 0013.** `SHA256SUMS` lists the files. 0002 to 0005 are the files of the release candidate that was tested last (called rc2 in the results), byte for byte; together with 0001 they give its source tree. To build, add them to the command in [`packaging/hip/`](../../packaging/hip/README.md):
 
 ```bash
 packaging/hip/build.sh --out out/hip --jobs 20 \
@@ -37,6 +43,7 @@ Our builds also had the three test patches named there, and 0004 and 0005. The c
 - [The small patch (0001)](#the-small-patch-0001)
 - [The uniform kernel (0002 to 0005)](#the-uniform-kernel-0002-to-0005)
 - [The wide kernel (0006 to 0008)](#the-wide-kernel-0006-to-0008)
+- [Fusion inside the wide kernel (0009 to 0014)](#fusion-inside-the-wide-kernel-0009-to-0014)
 - [The fusion (`fuse-glu/`)](#the-fusion-fuse-glu)
 
 # The small patch (0001)
@@ -177,17 +184,55 @@ This is the combination we measured. To build it, add 0006 to the command above.
 
 0006 and 0007 are the measured files, byte for byte. 0008 differs from the driver of the speed measurements only in the reasons it prints and in its description. The single-product checks were run again with it.
 
+# Fusion inside the wide kernel (0009 to 0014)
+
+**Two switches, both off by default. A prototype, measured on one machine in one night with few reads.** On top of the wide kernel, reading gets 3.0% faster at 2K tokens with the first switch and 3.8% with both (6 reads each), and 3.2% and 4.1% at 20K (3 reads each). The logits have the same bytes as without the switches. [Results](../../results/2026-12-26-hip-wide-fusion/README.md).
+
+```bash
+GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_FEW_WIDE=1 GGML_HIP_GLIMMER_Q4K_WIDE=1 \
+  GGML_HIP_GLIMMER_Q4K_WIDE_FUSE=1 GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND=1 out/hip/llama-server ...
+```
+
+To build it, add 0006, 0009, 0011 and 0013 to the command above. **This set was built, together with the server patches, but not run.** The builds we tested also held the test patches and more, see [published and tested code](../../results/2026-12-26-hip-wide-fusion/README.md#published-and-tested-code).
+
+## What it does
+
+- **0009:** one workgroup multiplies the input with 128 rows of gate *and* 128 rows of up, 32 columns at a time, and writes the SwiGLU of both. The input is rounded once instead of twice, gate and up are not stored, and each value staged in shared memory serves both matrices.
+- **0011:** if FFN down is the next node and the only reader of the SwiGLU result, that result is not stored as FP32. The kernel rounds it itself, and down starts from the rounded values.
+- **0013:** results that are not stored are safe only as long as nobody else reads them. llama.cpp replays a captured graph when the nodes and their addresses are the same. It did so too when a part of a larger graph had one more reader behind it, and that reader got old data. While the fusion is on, the number of readers is now part of the comparison. With the switch unset, stock's comparison stays.
+
+## When it is used
+
+- The switches of the wide kernel, 17 to 512 columns, and gate and up both converted.
+- Gate, up and SwiGLU follow each other, with one common input and no other reader of gate or up. Otherwise the three run one by one, as before.
+- 0011 only with the default tile, and only if down is a product that the wide kernel takes.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GGML_HIP_GLIMMER_Q4K_WIDE_FUSE` | unset | `1` turns the fused kernel on |
+| `GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND` | unset | `1` lets it round its result for down. The scratch buffer of the target is then 23 MB instead of 11.5 (calculated) |
+| `GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_TILE` | 2 | `1`: 64 rows of each matrix by 64 columns. About as fast at 512 columns |
+| `GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_MIN_COLS`, `_MAX_COLS` | 17, 512 | Narrow the range |
+
+The first fused product is logged as a warning, so that the server's log shows that a switch works.
+
+## Checks
+
+- **Same bits:** 1,664 small results, 84 cases with real weights and the logits of the whole model at seven row counts equal those of the separate products. So do 416 small and 42 real cases of the rounded bytes. What the [wide kernel](#the-wide-kernel-0006-to-0008) loses in accuracy against stock therefore stays the same.
+- **Dispatch:** all cases right in twelve settings, among them a second reader, a result that is an output, weights that are not converted, and no scratch memory.
+- **Not checked:** a full test, prompts of 60K, whole-model logits on the build with 0013, a stock fusion in the same replay situation. [Full list](../../results/2026-12-26-hip-wide-fusion/README.md#not-covered).
+
 # The fusion (`fuse-glu/`)
 
 **Off by default, a prototype, measured on one machine on one evening.** It saves 28.5 ms per 512 tokens at 2K (2.6%, three pairs) and 33.3 ms at 20K (2.9%, one pair), with the bits of stock in all 50 comparisons. [Results](../../results/2026-12-25-hip-prompt-reading/README.md#fusion).
 
 - **What it does.** llama.cpp has a kernel that computes gate and up in one tile and writes their SwiGLU. It is limited to NVIDIA because the write-back relies on how the accumulators are laid out. The 256-bit matrix instructions of RDNA 3 have a layout that fits. The patch opens the kernel there with `GGML_HIP_FUSE_GLU=1`.
 - **When it is used.** Dense `Q4_K` gate and up with FP32 results, more than 16 columns. It needs no converted weights. Products that a kernel of 0003 takes are never fused.
-- **It does not add to the wide kernel.** That kernel replaces the products that the fusion speeds up. The two series were not built together, and their test patches conflict in `tests/CMakeLists.txt`.
+- **It does not add to the wide kernel.** That kernel replaces the products that the fusion speeds up, and has [its own fusion](#fusion-inside-the-wide-kernel-0009-to-0014). The two series were not built together, and their test patches conflict in `tests/CMakeLists.txt`.
 - **No room left:** the fused kernel uses 255 of 256 vector registers at 128 columns, without spills.
 - The first fused product is logged as a warning, so that the server's log shows that the switch works.
 - Both files are the measured ones, byte for byte.
 
-## Origin and licence of 0006 to 0008 and `fuse-glu/`
+## Origin and licence of 0006 to 0014 and `fuse-glu/`
 
-Written for these patches against b13489, inside llama.cpp, MIT (Copyright (c) 2023-2026 The ggml authors). The wide kernel follows the kernel in 0003, whose [origin](#origin-and-licence-1) holds for it too. The fusion uses llama.cpp's own fused kernel. No code was taken from other repositories.
+Written for these patches against b13489, inside llama.cpp, MIT (Copyright (c) 2023-2026 The ggml authors). The wide kernel follows the kernel in 0003, whose [origin](#origin-and-licence-1) holds for it too. The rounding in 0011 is copied from `quantize_mmq_few_store` in `ggml/src/ggml-cuda/quantize.cu` of llama.cpp b13489. The fusion in `fuse-glu/` uses llama.cpp's own fused kernel. No code was taken from other repositories.

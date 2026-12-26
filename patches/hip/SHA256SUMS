@@ -6,3 +6,9 @@ a8b2fd07f4fe473a5c0806a0ae0a7ffa381708920f31bc27ae42f7f8ae1a8080  0004-tests-uni
 ded13fe4014271a307283348690e9e02dc81856dfe96329dabd8f0769fa5deb7  0006-hip-wide-q4k-kernel.patch
 0faf4eb205ed8dd6ba0f68a1d06fc4cff8362d9aede0b58ee4ba8a9b435b9d4d  0007-hip-q4k-kernel-test-mode.patch
 6c399e773d696b4e3a82bb64aa0ddcec15096dc2bc32573cc95172c786f58293  0008-tests-wide-q4k-kernel-driver.patch
+32af80458ee8c3e2bd9d1a19fe89496ef9ddac4178946953e8d4aaf37a295834  0009-hip-wide-q4k-fuse-gate-up-glu.patch
+58406c02d2e2374e9fae6ecbc0e2c762ed17406f29ff6a2bba77719d897501b1  0010-tests-wide-q4k-fused-kernel.patch
+de718e5fb55011827a752cfa4747e3f14b3c1709f3266988166fdc45cee867db  0011-hip-wide-q4k-fuse-round-for-down.patch
+31193f1aadc8ae571b8982bb86797420d2990ef2b2cdf379210eeb6cb7667017  0012-tests-wide-q4k-fuse-round.patch
+f15210a2205ad1da9bec1ad059186b0e4d7939b55abcd0e46bace80476a81461  0013-hip-graph-replay-use-counts.patch
+918054b1ac31c6039383c0f53cd20536e4b4d2a63820662b859b718d797b9adc  0014-tests-graph-replay-use-counts.patch

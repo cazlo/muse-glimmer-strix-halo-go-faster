@@ -1,0 +1,86 @@
+From c3791f579241a8db682acab1f24f46cc5a9c6c72 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:31:25 -0800
+Subject: [PATCH] ggml-hip: a captured graph depends on the use counts of its
+ nodes while the fused wide Q4_K kernel is on
+
+The fused gate + up + SwiGLU kernel does not store results that, by the use counts of
+the graph, have no other reader. A captured graph was replayed whenever the nodes and
+their addresses were the same. A view of another graph can have the same nodes at the
+same addresses and one more reader of such a result behind the view; the replay then
+left stale data for that reader.
+
+With GGML_HIP_GLIMMER_Q4K_WIDE_FUSE on, ggml_cuda_graph_update_required now also
+compares the use count of every node, so such a view is evaluated and captured anew.
+Unset, the new field stays 0 and nothing changes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu             | 8 ++++++++
+ ggml/src/ggml-cuda/graph.cuh                | 3 +++
+ ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu | 4 ++++
+ ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh      | 3 +++
+ 4 files changed, 18 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d02064c79..1da4dfb02 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3126,6 +3126,14 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+             }
+         }
+ 
++        // The fused wide Glimmer Q4_K kernel does not store a result that the use counts of the graph say nobody else
++        // reads (ggml_can_fuse_subgraph). A view of another graph (the scheduler evaluates such views) can have the same
++        // nodes at the same addresses and one more reader of that result behind the view: the captured kernels would
++        // then leave stale data for it. So with that kernel on, the use counts are part of what a capture depends on.
++        if (ggml_cuda_glimmer_q4k_wide_fuse_enabled() && cgraph->visited_hash_set.size > 0 && cgraph->use_counts != nullptr) {
++            prop.use_count = ggml_node_get_use_count(cgraph, i);
++        }
++
+         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+             graph->node_props[i] = prop;
+             res = true;
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index fab70cc10..27dba74f9 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -61,6 +61,9 @@ struct ggml_cuda_graph {
+         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+         void *   extra_data;
++        // readers of the node in the whole graph (ggml_node_get_use_count), or 0 where no capture depends on it:
++        // see ggml_cuda_graph_update_required
++        int64_t  use_count;
+     };
+     std::vector<node_properties> node_props;
+ 
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu b/ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu
+index 62980004c..3ed289e5f 100644
+--- a/ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu
+@@ -513,6 +513,10 @@ static int glimmer_q4k_wfuse_tile_kind() {
+ #endif
+ }
+ 
++bool ggml_cuda_glimmer_q4k_wide_fuse_enabled() {
++    return glimmer_q4k_wfuse_tile_kind() != 0;
++}
++
+ // GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND=1: the second step. The scratch buffer is reserved with room for it whenever the
+ // variable is set (the reservation runs before the graph and knows no fusion).
+ static bool glimmer_q4k_wfuse_round_env() {
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+index e85266062..519ab9e85 100644
+--- a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+@@ -169,6 +169,9 @@ bool ggml_cuda_glimmer_q4k_wide_ready(const ggml_backend_cuda_context & ctx, con
+ // the kernel rounds the result as the product would and down runs on that, with the bits of the four nodes run one by one.
+ int ggml_cuda_glimmer_q4k_wide_fuse_glu(
+     ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu, ggml_tensor * down);
++// Whether ggml_cuda_glimmer_q4k_wide_fuse_glu can run nodes now (the switch, or a test's setting). Then a captured graph
++// depends on the use counts of its nodes: the fusion skips the store of results that have no other reader.
++bool ggml_cuda_glimmer_q4k_wide_fuse_enabled();
+ // Bytes of scratch to reserve when the wide products of a graph need `need` bytes: twice that with ..._WIDE_FUSE_ROUND=1.
+ size_t ggml_cuda_glimmer_q4k_wide_fuse_scratch(size_t need);
+ // A wide product whose src1 of ncols columns is already rounded in y (the layout of the scratch buffer). No dispatch

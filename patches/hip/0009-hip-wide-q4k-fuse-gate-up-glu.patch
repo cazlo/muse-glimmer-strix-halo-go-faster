@@ -1,0 +1,654 @@
+From a8c8c37e2febccb724e8c1161c8f2a77676b9ebb Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:44:18 -0800
+Subject: [PATCH] ggml-hip: gate, up and SwiGLU of an FFN in one kernel on the
+ wide uniform Q4_K kernel of gfx1151, behind GGML_HIP_GLIMMER_Q4K_WIDE_FUSE=1
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT, with patches 0001 to 0008 of this series.
+
+Two tiles: both matrices in one wave (128 rows x 32 columns, GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_TILE=2, the default)
+and 64 + 64 rows x 64 columns (=1). Off by default. The three nodes run one by one when a product has another reader, a tensor
+is not packed, the columns are outside 17 to 512 or there is no scratch memory. The unfused kernel is not touched.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu                |   8 +
+ ggml/src/ggml-cuda/ggml-cuda.cu             |   1 +
+ ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu | 567 ++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh      |  11 +
+ 4 files changed, 587 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 24d8518ec..d58faf395 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -9,6 +9,7 @@
+ #include "inkling2.cuh"
+ #include "mm.cuh"
+ #include "mmq-few.cuh"
++#include "mmq-glimmer-q4k.cuh"
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
+ #include "moe-weighted-reduction.cuh"
+@@ -2425,6 +2426,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 fused_node_count  = 3;
+                 break;
+             }
++
++            // gfx1151, after everything stock would take: both products on the wide packed Q4_K kernel
++            if (op == GGML_OP_MUL_MAT && ggml_cuda_glimmer_q4k_wide_fuse_glu(*cuda_ctx, up, gate, glu)) {
++                fused_mul_mat_vec = true;
++                fused_node_count  = 3;
++                break;
++            }
+         }
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 30d601369..7396f5ea5 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1183,6 +1183,7 @@ static void ggml_cuda_glimmer_q4k_drop_all_ctx(ggml_backend_cuda_buffer_context
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (ggml_cuda_env_flag("GGML_HIP_GLIMMER_Q4K_STATS")) {
+         ggml_cuda_glimmer_q4k_print_stats();
++        ggml_cuda_glimmer_q4k_wide_fuse_print_stats();
+     }
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu b/ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu
+new file mode 100644
+index 000000000..f4f491676
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k-wfuse.cu
+@@ -0,0 +1,567 @@
++// Gate, up and SwiGLU of one FFN in one kernel, for uniform Q4_K weights in the private layout of mmq-glimmer-q4k.cuh at 17 to
++// 512 src1 columns on RDNA3.5 (gfx1151). Off unless GGML_HIP_GLIMMER_Q4K=1, GGML_HIP_GLIMMER_Q4K_WIDE=1 and
++// GGML_HIP_GLIMMER_Q4K_WIDE_FUSE=1 are set.
++//
++// The two products are those of glimmer_q4k_wide_tile in mmq-glimmer-q4k-wide.cu with its default options, operation for
++// operation and in the same order per (row, column) (see the origin and license notice in mmq-glimmer-q4k.cu), and the last
++// step is ggml_cuda_op_silu_single(gate)*up as in the GLU kernel of unary.cu. So a value has the bits of the two wide
++// products followed by the GLU node.
++//
++// Compile options: this file has those of unary.cu, NOT those of the two kernel files, because expf and the division of
++// SwiGLU must be compiled as there. The products do not depend on them: every multiply-add is an fmaf call, there is no
++// division, and no multiplication whose result is added to something.
++
++#include "common-arch.cuh"
++#include "common-context.cuh"
++#include "common-launch.cuh"
++#include "common-float.cuh"
++#include "common-math.cuh"
++#include "mmq-glimmer-q4k.cuh"
++#include "mmq-glimmer-q4k-stats.cuh"
++#include "quantize.cuh"
++#include "unary.cuh"
++
++#include "ggml-backend-impl.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#if defined(GGML_USE_HIP)
++
++static constexpr int GLF_NTHREADS   = 256; // 8 waves
++static constexpr int GLF_HALF_PAIRS = 64;  // per column group and stage: 4 sub-blocks x 16 columns, a pair of int4 each
++static constexpr int GLF_BIAS_BITS  = 0x4B400000; // 12582912.0f, as GLW_BIAS_BITS
++
++static constexpr int GLF_PAIR  = 2; // a wave holds 16 rows of up AND of gate and multiplies both with 2 column groups
++static constexpr int GLF_SPLIT = 1; // waves 0 .. 3 hold up rows, 4 .. 7 the same rows of gate, each with 4 column groups
++
++// Tile of one workgroup:
++//   GLF_PAIR:  128 rows of each matrix x 32 columns. The two results of a (row, column) are in one lane.
++//   GLF_SPLIT:  64 rows of each matrix x 64 columns. The gate waves hand their results over through shared memory.
++// Lanes, stages and the order of operations are those of glimmer_q4k_wide_tile, with its shared-memory layout of option 4:
++//   s_yq[p], as int: [(q*4 + s)*128 + j*16 + m]: word j of the 32 values of sub-block 4p + s of column m of group q
++//   s_a [p][q*64 + s*16 + h*8 + v]:               d of sub-block 4p + s of column 2v + h of group q, as float, /16 for odd s
++//   s_t [q*16 + h*8 + v]:                         sum over the 8 sub-blocks of d*sum, written with half 1, in the order s = 0 .. 7
++template <int nm>
++struct glf_tile {
++    static_assert(nm == GLF_PAIR || nm == GLF_SPLIT, "unsupported tile");
++    static constexpr int nr  = nm == GLF_PAIR ? 128 : 64; // rows of each matrix per workgroup
++    static constexpr int ng  = nm == GLF_PAIR ? 2 : 4;    // column groups per workgroup, and per wave
++    static constexpr int kpt = ng/2;                      // int4 a thread copies per half
++    // shared memory: 9,344 B for GLF_PAIR and 18,688 B for GLF_SPLIT
++};
++
++// ng_live: column groups of this workgroup that src1 has, 1 .. ng. nq = ng_live: the groups each wave computes.
++// No group past the last one is read.
++template <int nm, int nq>
++static __device__ __forceinline__ void glimmer_q4k_wfuse_tile(
++        const uint4 * GGML_CUDA_RESTRICT w_qs_up, const float2 * GGML_CUDA_RESTRICT w_sb_up,
++        const uint4 * GGML_CUDA_RESTRICT w_qs_gate, const float2 * GGML_CUDA_RESTRICT w_sb_gate,
++        const int4 * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst, int4 * s_yq, float4 * s_a, float4 * s_t,
++        const int64_t group_stride, const int nunits, const int nrows, const int ncols, const int stride_col_dst,
++        const int tile_r, const int tile_c) {
++#if defined(AMD_WMMA_256B_AVAILABLE)
++    using v4i = int __attribute__((ext_vector_type(4)));
++    using v8i = int __attribute__((ext_vector_type(8)));
++    using tile = glf_tile<nm>;
++    constexpr int  yq_stage = tile::ng*GLF_HALF_PAIRS*2; // int4 per stage
++    constexpr int  a_stage  = tile::ng*GLF_HALF_PAIRS/4; // float4 per stage
++    constexpr bool all_live = nq == tile::ng;
++    constexpr int  nres     = nq*8;                      // results of one matrix in a lane
++
++    const int tid  = threadIdx.x;
++    const int wave = tid >> 5;
++    const int m    = tid & 15;        // src0 row in the wave, src1 column of the A data
++    const int h    = (tid >> 4) & 1;  // which half of the C columns
++    const int mat  = nm == GLF_SPLIT ? wave >> 2 : 0; // GLF_SPLIT: the matrix of the wave, 0 up, 1 gate
++    const int row_tile = (nm == GLF_SPLIT ? wave & 3 : wave)*16 + m;
++
++    constexpr int tiles_per_group = GGML_CUDA_GLIMMER_Q4K_ROW_GROUP/tile::nr;
++    const int64_t blk0 = int64_t(tile_r / tiles_per_group)*group_stride + (tile_r % tiles_per_group)*tile::nr + row_tile; // unit 0
++    // stream 0: up for GLF_PAIR, the matrix of the wave for GLF_SPLIT. Stream 1: gate, GLF_PAIR only.
++    const uint4 *  wq0 = (mat == 0 ? w_qs_up : w_qs_gate) + blk0*8;
++    const float2 * ws0 = (mat == 0 ? w_sb_up : w_sb_gate) + blk0;
++    const uint4 *  wq1 = w_qs_gate + blk0*8;
++    const float2 * ws1 = w_sb_gate + blk0;
++
++    // a unit of y holds all column groups of src1 side by side
++    const int      ncg = (ncols + MMQ_FEW_WMMA_NCOLS - 1) / MMQ_FEW_WMMA_NCOLS;
++    const int4 *   yt  = y + int64_t(tile_c)*tile::ng*MMQ_FEW_WMMA_Q8_1_INT4;
++    const int64_t  y_unit = int64_t(ncg)*MMQ_FEW_WMMA_Q8_1_INT4;
++
++    // Staging. GLF_SPLIT: thread t copies both int4 of pair t%64 of column group t/64 and its scale.
++    // GLF_PAIR: thread t copies int4 number t/128 of pair t%64 of column group (t/64)%2; the scale comes with int4 0.
++    // The first ng*16 threads add up d*sum of one column.
++    const int  ip    = tid & (GLF_HALF_PAIRS - 1);
++    const int  iq    = (tid / GLF_HALF_PAIRS) % tile::ng;
++    const int  ik    = nm == GLF_PAIR ? tid >> 7 : 0;
++    const int  qt    = tid >> 4;
++    const bool adder = tid < tile::ng*16;
++    const bool live  = all_live || iq < nq;
++
++    uint4  w0_next[4];
++    uint4  w1_next[4];
++    float2 sb0 = make_float2(0.0f, 0.0f);
++    float2 sb1 = make_float2(0.0f, 0.0f);
++    int4   yq_next0, yq_next1; // single variables: the compiler puts an array into scratch memory
++    int    ya_next = 0;
++    int    yt_next[4] = {0, 0, 0, 0};
++    float  t_run = 0.0f;
++
++    const auto fetch_w = [&](const int g, const int p) {
++        const int64_t off = int64_t(g)*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            w0_next[i] = wq0[off*8 + p*4 + i];
++        }
++        if constexpr (nm == GLF_PAIR) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                w1_next[i] = wq1[off*8 + p*4 + i];
++            }
++        }
++        if (p == 1) { // read at the end of half 1, the next fetch of it comes later
++            sb0 = ws0[off];
++            if constexpr (nm == GLF_PAIR) {
++                sb1 = ws1[off];
++            }
++        }
++    };
++    const auto fetch_y = [&](const int g, const int p) {
++        const int4 * yu = yt + g*y_unit;
++        if (live) {
++            const int4 * yg = yu + iq*MMQ_FEW_WMMA_Q8_1_INT4;
++            if constexpr (nm == GLF_PAIR) {
++                yq_next0 = yg[(p*GLF_HALF_PAIRS + ip)*2 + ik];
++            } else {
++                yq_next0 = yg[(p*GLF_HALF_PAIRS + ip)*2 + 0];
++                yq_next1 = yg[(p*GLF_HALF_PAIRS + ip)*2 + 1];
++            }
++            if (nm == GLF_SPLIT || ik == 0) { // the thread that stores the scale
++                ya_next = ((const int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2))[p*GLF_HALF_PAIRS + ip];
++            }
++        } else {
++            yq_next0 = make_int4(0, 0, 0, 0);
++            yq_next1 = make_int4(0, 0, 0, 0);
++            ya_next  = 0;
++        }
++        if (adder && (all_live || qt < nq)) {
++            const int * ds = (const int *) (yu + qt*MMQ_FEW_WMMA_Q8_1_INT4 + 8*MMQ_FEW_WMMA_NCOLS*2) + p*GLF_HALF_PAIRS + m;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                yt_next[s] = ds[s*16];
++            }
++        }
++    };
++    const auto commit_y = [&](const int p) {
++        int * yd = (int *) (s_yq + p*yq_stage) + (iq*4 + ip/16)*128 + m;
++        if constexpr (nm == GLF_PAIR) {
++            yd += ik*4*16;
++            yd[0*16] = yq_next0.x; yd[1*16] = yq_next0.y; yd[2*16] = yq_next0.z; yd[3*16] = yq_next0.w;
++        } else {
++            yd[0*16] = yq_next0.x; yd[1*16] = yq_next0.y; yd[2*16] = yq_next0.z; yd[3*16] = yq_next0.w;
++            yd[4*16] = yq_next1.x; yd[5*16] = yq_next1.y; yd[6*16] = yq_next1.z; yd[7*16] = yq_next1.w;
++        }
++        if (nm == GLF_SPLIT || ik == 0) {
++            float d = __low2float(*(const half2 *) &ya_next);
++            d *= (ip & 16) != 0 ? 0.0625f : 1.0f; // exact: d is an FP16 value
++            ((float *) (s_a + p*a_stage))[iq*GLF_HALF_PAIRS + ip] = d;
++        }
++        if (adder) {
++            float t = p == 0 ? 0.0f : t_run;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                t += __high2float(*(const half2 *) &yt_next[s]);
++            }
++            t_run = t;
++            if (p == 1) {
++                ((float *) s_t)[tid] = t; // qt*16 + h*8 + v
++            }
++        }
++    };
++
++    // [j*nres + q*8 + v]: matrix j of the wave (GLF_PAIR: 0 up, 1 gate), column group q, result v
++    float sum[nm*nres] = {0.0f};
++    float acc[nm*nres] = {0.0f};
++
++    fetch_w(0, 0);
++    fetch_y(0, 0);
++    commit_y(0);
++    fetch_y(0, 1);
++
++    for (int g = 0; g < nunits; ++g) {
++        const bool more = g + 1 < nunits;
++#pragma unroll
++        for (int p = 0; p < 2; ++p) {
++            uint4 w[nm*4];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                w[i] = w0_next[i];
++                if constexpr (nm == GLF_PAIR) {
++                    w[4 + i] = w1_next[i];
++                }
++            }
++            // Every wave is done with the half before this one, whose stage (and s_t, before half 1 of this unit) is
++            // overwritten next, and this half is visible.
++            __syncthreads();
++            if (p == 0) {
++                commit_y(1);
++                fetch_w(g, 1);
++                if (more) {
++                    fetch_y(g + 1, 0);
++                }
++            } else if (more) {
++                commit_y(0);
++                fetch_w(g + 1, 0);
++                fetch_y(g + 1, 1);
++            }
++
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                // odd sub-blocks: x & 0xF0 as unsigned bytes, 16 times the value, with d/16
++                const unsigned int mask = s % 2 == 1 ? 0xF0F0F0F0u : 0x0F0F0F0Fu;
++                v4i b0[nm], b1[nm];
++#pragma unroll
++                for (int j = 0; j < nm; ++j) {
++                    const uint4 x0 = w[j*4 + (s/2)*2 + 0];
++                    const uint4 x1 = w[j*4 + (s/2)*2 + 1];
++                    b0[j] = v4i{int(x0.x & mask), int(x0.y & mask), int(x0.z & mask), int(x0.w & mask)};
++                    b1[j] = v4i{int(x1.x & mask), int(x1.y & mask), int(x1.z & mask), int(x1.w & mask)};
++                }
++#pragma unroll
++                for (int q = 0; q < nq; ++q) {
++                    const float4 * ya = s_a + p*a_stage + q*(GLF_HALF_PAIRS/4) + s*4 + h*2;
++                    const int *    yd = (const int *) (s_yq + p*yq_stage) + (q*4 + s)*128 + m;
++                    const v4i a0v = {yd[0*16], yd[1*16], yd[2*16], yd[3*16]};
++                    const v4i a1v = {yd[4*16], yd[5*16], yd[6*16], yd[7*16]};
++                    const float4 d0 = ya[0];
++                    const float4 d1 = ya[1];
++                    const float d[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
++#pragma unroll
++                    for (int j = 0; j < nm; ++j) {
++                        // the weights are unsigned bytes, 0 .. 15 or 0 .. 240; the sum starts at the bits of 1.5*2^23
++                        v8i c = {GLF_BIAS_BITS, GLF_BIAS_BITS, GLF_BIAS_BITS, GLF_BIAS_BITS, GLF_BIAS_BITS, GLF_BIAS_BITS, GLF_BIAS_BITS, GLF_BIAS_BITS};
++                        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0v, false, b0[j], c, false);
++                        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1v, false, b1[j], c, false);
++#pragma unroll
++                        for (int v = 0; v < 8; ++v) {
++                            const float f = __int_as_float(c[v]) - 12582912.0f;
++                            acc[j*nres + q*8 + v] = fmaf(f, d[v], acc[j*nres + q*8 + v]);
++                        }
++                    }
++                }
++            }
++            // The sums must be finished here, see glimmer_q4k_wide_tile. No instruction, no change of a value.
++#pragma unroll
++            for (int i = 0; i < nm*nres; ++i) {
++                __asm__ volatile("" : "+v"(acc[i]));
++            }
++        }
++
++#pragma unroll
++        for (int q = 0; q < nq; ++q) {
++            const float4 t0 = s_t[q*4 + h*2 + 0];
++            const float4 t1 = s_t[q*4 + h*2 + 1];
++            const float t[8] = {t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w};
++#pragma unroll
++            for (int j = 0; j < nm; ++j) {
++                const float2 sb = j == 0 ? sb0 : sb1;
++#pragma unroll
++                for (int v = 0; v < 8; ++v) {
++                    sum[j*nres + q*8 + v] = fmaf(sb.x, acc[j*nres + q*8 + v], fmaf(sb.y, t[v], sum[j*nres + q*8 + v]));
++                    acc[j*nres + q*8 + v] = 0.0f;
++                }
++            }
++        }
++    }
++
++    // SwiGLU and write-back: silu(gate)*up, the operands in the order of unary_gated_op_kernel.
++    const int row = tile_r*tile::nr + row_tile;
++    if constexpr (nm == GLF_PAIR) {
++#pragma unroll
++        for (int q = 0; q < nq; ++q) {
++#pragma unroll
++            for (int v = 0; v < 8; ++v) {
++                const int col = (tile_c*tile::ng + q)*MMQ_FEW_WMMA_NCOLS + 2*v + h;
++                if (row < nrows && col < ncols) {
++                    dst[int64_t(col)*stride_col_dst + row] = ggml_cuda_op_silu_single(sum[nres + q*8 + v]) * sum[q*8 + v];
++                }
++            }
++        }
++    } else {
++        // The stages are free now: the 32 results of the 32 lanes of 4 gate waves fill them exactly. A gate wave and the up wave of the same rows
++        // have the same lanes, so lane l of wave w reads what lane l of wave w + 4 wrote.
++        float * xg = (float *) s_yq + ((wave & 3)*32 + (tid & 31))*32;
++        __syncthreads(); // every wave is done with the last half
++        if (mat == 1) {
++#pragma unroll
++            for (int i = 0; i < nres; ++i) {
++                xg[i] = sum[i];
++            }
++        }
++        __syncthreads();
++        if (mat == 0) {
++#pragma unroll
++            for (int q = 0; q < nq; ++q) {
++#pragma unroll
++                for (int v = 0; v < 8; ++v) {
++                    const int col = (tile_c*tile::ng + q)*MMQ_FEW_WMMA_NCOLS + 2*v + h;
++                    if (row < nrows && col < ncols) {
++                        dst[int64_t(col)*stride_col_dst + row] = ggml_cuda_op_silu_single(xg[q*8 + v]) * sum[q*8 + v];
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(w_qs_up, w_sb_up, w_qs_gate, w_sb_gate, y, dst, s_yq, s_a, s_t, group_stride, nunits, nrows, ncols, stride_col_dst, tile_r, tile_c);
++    NO_DEVICE_CODE;
++#endif // defined(AMD_WMMA_256B_AVAILABLE)
++}
++
++// Grid: x = column tiles, y = row tiles, so that the workgroups that read the same weights start one after another.
++// group_stride: blocks per row group, the same for both matrices.
++template <int nm>
++__launch_bounds__(GLF_NTHREADS, 1)
++static __global__ void glimmer_q4k_wfuse_kernel(
++        const uint4 * GGML_CUDA_RESTRICT w_qs_up, const float2 * GGML_CUDA_RESTRICT w_sb_up,
++        const uint4 * GGML_CUDA_RESTRICT w_qs_gate, const float2 * GGML_CUDA_RESTRICT w_sb_gate,
++        const int4 * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst, const int64_t group_stride, const int nunits,
++        const int nrows, const int ncols, const int stride_col_dst) {
++    using tile = glf_tile<nm>;
++    __shared__ __align__(16) int4   s_yq[2*tile::ng*GLF_HALF_PAIRS*2];
++    __shared__ __align__(16) float4 s_a[2*tile::ng*GLF_HALF_PAIRS/4];
++    __shared__ __align__(16) float4 s_t[tile::ng*4];
++    static_assert(nm != GLF_SPLIT || sizeof(s_yq) == 4*32*32*sizeof(float), "the gate results of GLF_SPLIT need the two stages");
++
++    const int tile_c  = blockIdx.x;
++    const int tile_r  = blockIdx.y;
++    const int ncg     = (ncols + MMQ_FEW_WMMA_NCOLS - 1) / MMQ_FEW_WMMA_NCOLS;
++    const int ng_live = min(ncg - tile_c*tile::ng, tile::ng);
++
++    // the branch is the same for the whole workgroup, so every wave meets the same barriers
++#define GLF_TILE(NQ) \
++    glimmer_q4k_wfuse_tile<nm, NQ>(w_qs_up, w_sb_up, w_qs_gate, w_sb_gate, y, dst, s_yq, s_a, s_t, group_stride, nunits, \
++        nrows, ncols, stride_col_dst, tile_r, tile_c)
++    if constexpr (nm == GLF_PAIR) {
++        if (ng_live >= 2) {
++            GLF_TILE(2);
++        } else {
++            GLF_TILE(1);
++        }
++    } else {
++        if (ng_live >= 4) {
++            GLF_TILE(4);
++        } else if (ng_live == 3) {
++            GLF_TILE(3);
++        } else if (ng_live == 2) {
++            GLF_TILE(2);
++        } else {
++            GLF_TILE(1);
++        }
++    }
++#undef GLF_TILE
++}
++
++// nrows: rows of each matrix and of dst. The two packed copies have the same shape.
++static void glimmer_q4k_wfuse_launch(
++        const ggml_cuda_glimmer_q4k_entry & up, const ggml_cuda_glimmer_q4k_entry & gate, const int4 * y, float * dst,
++        const int nrows, const int ncols, const int stride_col_dst, const int nm, cudaStream_t stream) {
++    const ggml_cuda_glimmer_q4k_layout & lu = up.layout;
++    const ggml_cuda_glimmer_q4k_layout & lg = gate.layout;
++    GGML_ASSERT(lu.nunits == lg.nunits && lu.nrows == lg.nrows && lu.nrows_pad == lg.nrows_pad);
++    const uint4 *  w_qs_up   = (const uint4 *)  ((const char *) up.packed   + lu.qs_offset);
++    const float2 * w_sb_up   = (const float2 *) ((const char *) up.packed   + lu.meta_offset);
++    const uint4 *  w_qs_gate = (const uint4 *)  ((const char *) gate.packed + lg.qs_offset);
++    const float2 * w_sb_gate = (const float2 *) ((const char *) gate.packed + lg.meta_offset);
++
++    const int     nr           = nm == GLF_PAIR ? glf_tile<GLF_PAIR>::nr : glf_tile<GLF_SPLIT>::nr;
++    const int     ng           = nm == GLF_PAIR ? glf_tile<GLF_PAIR>::ng : glf_tile<GLF_SPLIT>::ng;
++    const int     ntr          = (nrows + nr - 1) / nr;
++    const int     ntc          = (ncols + ng*MMQ_FEW_WMMA_NCOLS - 1) / (ng*MMQ_FEW_WMMA_NCOLS);
++    const int64_t group_stride = lu.nunits*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++
++    const dim3 block_nums(ntc, ntr, 1);
++    const dim3 block_dims(GLF_NTHREADS, 1, 1);
++    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++    if (nm == GLF_PAIR) {
++        ggml_cuda_kernel_launch(glimmer_q4k_wfuse_kernel<GLF_PAIR>, params, w_qs_up, w_sb_up, w_qs_gate, w_sb_gate, y, dst,
++            group_stride, (int) lu.nunits, nrows, ncols, stride_col_dst);
++    } else {
++        ggml_cuda_kernel_launch(glimmer_q4k_wfuse_kernel<GLF_SPLIT>, params, w_qs_up, w_sb_up, w_qs_gate, w_sb_gate, y, dst,
++            group_stride, (int) lu.nunits, nrows, ncols, stride_col_dst);
++    }
++}
++
++// the rounding of glimmer_q4k_wide_round
++static void glimmer_q4k_wfuse_round(const ggml_tensor * src1, void * y, cudaStream_t stream) {
++    const size_t ts = ggml_type_size(src1->type);
++    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, y, MMQ_Q8_1_DS_LAYOUT_DS4,
++        src1->ne[0], src1->nb[1]/ts, src1->nb[2]/ts, src1->nb[3]/ts, src1->ne[1], 1, 1, stream);
++}
++
++#endif // defined(GGML_USE_HIP)
++
++static std::atomic<uint64_t> glf_fused_count{0};
++static std::atomic<int>      glf_test_tile{-1}; // tests: -1 the environment decides, 0 off, GLF_PAIR or GLF_SPLIT
++
++// the whole text must be a number, else the default holds
++static int glimmer_q4k_wfuse_env_int(const char * name, const int default_value) {
++    const char * env = getenv(name);
++    if (env == nullptr || *env == '\0') {
++        return default_value;
++    }
++    char * end = nullptr;
++    const long v = strtol(env, &end, 10);
++    if (*end != '\0' || v < -1000000 || v > 1000000) {
++        GGML_LOG_WARN("%s: %s=%s is not a number, using %d\n", __func__, name, env, default_value);
++        return default_value;
++    }
++    return (int) v;
++}
++
++// 0: off. Else the tile: GGML_HIP_GLIMMER_Q4K_WIDE_FUSE=1 turns it on, GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_TILE=1 or 2 picks the tile.
++static int glimmer_q4k_wfuse_tile_kind() {
++#if defined(GGML_USE_HIP)
++    static const bool on   = ggml_cuda_glimmer_q4k_wide_enabled() && glimmer_q4k_wfuse_env_int("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE", 0) == 1;
++    static const int  tile = glimmer_q4k_wfuse_env_int("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_TILE", GLF_PAIR) == GLF_SPLIT ? GLF_SPLIT : GLF_PAIR;
++    if (!ggml_cuda_glimmer_q4k_wide_enabled()) {
++        return 0;
++    }
++    const int test = glf_test_tile.load(std::memory_order_relaxed);
++    if (test >= 0) {
++        return test == GLF_PAIR || test == GLF_SPLIT ? test : 0;
++    }
++    return on ? tile : 0;
++#else
++    return 0;
++#endif
++}
++
++bool ggml_cuda_glimmer_q4k_wide_fuse_glu(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
++#if defined(GGML_USE_HIP)
++    const int nm = glimmer_q4k_wfuse_tile_kind();
++    if (nm == 0) {
++        return false;
++    }
++    // GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_MIN_COLS and _MAX_COLS narrow the range of the wide kernel
++    static const int min_cols = glimmer_q4k_wfuse_env_int("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_MIN_COLS", GGML_CUDA_GLIMMER_Q4K_WIDE_MIN_COLS);
++    static const int max_cols = glimmer_q4k_wfuse_env_int("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_MAX_COLS", GGML_CUDA_GLIMMER_Q4K_WIDE_MAX_COLS);
++
++    // The caller has checked that gate and up are read by glu only and are no outputs, and that glu does not overlap a
++    // computed input (ggml_cuda_can_fuse; leaf sources are not compared there: src1 is rounded into the scratch buffer
++    // before anything is stored, and the weights are read from their packed copies). Here: two plain products of one
++    // src1 and a SwiGLU of the two.
++    if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
++            glu->src[0] != gate || glu->src[1] != up || up == gate || up->src[1] != gate->src[1]) {
++        return false;
++    }
++    const ggml_tensor * x = up->src[1];
++    // what ggml_cuda_mul_mat does before it asks for the packed kernel: a hint or a weight scale goes another way
++    if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE ||
++            ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(gate, 0) != nullptr) {
++        return false;
++    }
++    if (x->ne[1] < std::max(min_cols, GGML_CUDA_GLIMMER_Q4K_WIDE_MIN_COLS) || x->ne[1] > std::min(max_cols, GGML_CUDA_GLIMMER_Q4K_WIDE_MAX_COLS)) {
++        return false;
++    }
++    // the GLU kernel wants its three tensors of one type and contiguous; here they are F32 (the products are, see _supported)
++    if (glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || !ggml_are_same_shape(glu, up) || !ggml_are_same_shape(glu, gate) ||
++            glu->nb[0] != sizeof(float) || glu->nb[1] / sizeof(float) > (size_t) INT32_MAX) {
++        return false;
++    }
++    // Each product must be one that the wide packed kernel would run now: the same questions as in ggml_cuda_mul_mat.
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    ggml_cuda_glimmer_q4k_entry e_up, e_gate;
++    for (int i = 0; i < 2; ++i) {
++        const ggml_tensor * mm = i == 0 ? up : gate;
++        ggml_cuda_glimmer_q4k_entry & e = i == 0 ? e_up : e_gate;
++        if (mm->src[0]->type != GGML_TYPE_Q4_K || ggml_cuda_glimmer_q4k_supported(mm->src[0], x, mm, cc) != GGML_CUDA_GLIMMER_Q4K_OK ||
++                !ggml_cuda_glimmer_q4k_wide_ready(ctx, x) || !ggml_cuda_glimmer_q4k_lookup(mm->src[0], &e) ||
++                e.status != GGML_CUDA_GLIMMER_Q4K_OK || e.packed == nullptr || e.device != ctx.device) {
++            return false; // the three nodes run one by one, and the product says in the statistics why it was refused
++        }
++    }
++    if (e_up.ne00 != e_gate.ne00 || e_up.ne01 != e_gate.ne01 || e_up.layout.nunits != e_gate.layout.nunits ||
++            e_up.layout.nrows != e_gate.layout.nrows || e_up.layout.nrows_pad != e_gate.layout.nrows_pad) {
++        return false;
++    }
++    GGML_ASSERT(e_up.ne00 == x->ne[0] && e_up.ne01 == glu->ne[0] && x->ne[1] == glu->ne[1]);
++
++    // The scratch buffer of the context, as in ggml_cuda_glimmer_q4k_wide_mul_mat. What it held is overwritten.
++    cudaStream_t stream = ctx.stream();
++    void * y = ctx.glimmer_wide_scratch;
++    glimmer_q4k_wfuse_round(x, y, stream);
++    glimmer_q4k_wfuse_launch(e_up, e_gate, (const int4 *) y, (float *) glu->data, (int) glu->ne[0], (int) x->ne[1],
++        (int) (glu->nb[1]/sizeof(float)), nm, stream);
++
++    ggml_cuda_glimmer_q4k_stat_dispatch(e_up.ne01, x->ne[1], e_up.ne00);
++    ggml_cuda_glimmer_q4k_stat_dispatch(e_gate.ne01, x->ne[1], e_gate.ne00);
++    if (glf_fused_count.fetch_add(1, std::memory_order_relaxed) == 0) {
++        // a warning, so that llama-server shows it
++        GGML_LOG_WARN("%s: GGML_HIP_GLIMMER_Q4K_WIDE_FUSE: first fused gate/up/SwiGLU, %d x %d at %d columns, tile %s\n", __func__,
++            (int) e_up.ne01, (int) e_up.ne00, (int) x->ne[1], nm == GLF_PAIR ? "128 x 32, both matrices in a wave" : "64 + 64 x 64");
++    }
++    return true;
++#else
++    GGML_UNUSED_VARS(ctx, up, gate, glu);
++    return false;
++#endif
++}
++
++void ggml_cuda_glimmer_q4k_wide_fuse_print_stats() {
++    // host code does not run when a captured graph is replayed, so this counts the evaluations that were not replays
++    fprintf(stderr, "ggml_glimmer_q4k_wide_fuse: fused=%llu\n", (unsigned long long) glf_fused_count.load(std::memory_order_relaxed));
++    fflush(stderr);
++}
++
++// Hooks for tests/test-glimmer-q4k-wide.cpp.
++extern "C" {
++
++__attribute__((visibility("default")))
++uint64_t ggml_cuda_glimmer_q4k_wide_fused_count(void) {
++    return glf_fused_count.load(std::memory_order_relaxed);
++}
++
++// -1: the environment decides (the default). 0: no fusion. 1, 2: fusion with that tile. A graph that was evaluated with one
++// setting must not be evaluated with another one: its captured copy would be replayed.
++__attribute__((visibility("default")))
++void ggml_cuda_glimmer_q4k_test_wfuse_set(int tile) {
++    glf_test_tile.store(tile, std::memory_order_relaxed);
++}
++
++// The rounding and the fused kernel without dispatch and side table, for 1 to 512 columns. tile: 1 or 2. mode 2: only the
++// rounding of src1.
++__attribute__((visibility("default")))
++void ggml_cuda_glimmer_q4k_test_wfuse(
++        ggml_backend_t backend, const void * entry_up, const void * entry_gate, const ggml_tensor * src1, ggml_tensor * dst,
++        int tile, int mode) {
++#if defined(GGML_USE_HIP)
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(ctx->device);
++    const ggml_cuda_glimmer_q4k_entry & up   = *(const ggml_cuda_glimmer_q4k_entry *) entry_up;
++    const ggml_cuda_glimmer_q4k_entry & gate = *(const ggml_cuda_glimmer_q4k_entry *) entry_gate;
++    GGML_ASSERT(tile == GLF_PAIR || tile == GLF_SPLIT);
++    GGML_ASSERT(up.packed != nullptr && gate.packed != nullptr && up.ne00 == src1->ne[0] && gate.ne00 == src1->ne[0]);
++    GGML_ASSERT(up.ne01 == dst->ne[0] && gate.ne01 == dst->ne[0]);
++    GGML_ASSERT(src1->ne[1] >= 1 && src1->ne[1] <= GGML_CUDA_GLIMMER_Q4K_WIDE_MAX_COLS && dst->ne[1] == src1->ne[1]);
++
++    cudaStream_t stream = ctx->stream();
++    const size_t ncg = (src1->ne[1] + MMQ_FEW_WMMA_NCOLS - 1) / MMQ_FEW_WMMA_NCOLS;
++    ggml_cuda_pool_alloc<char> y(ctx->pool(), size_t(src1->ne[0]/256)*ncg*MMQ_FEW_WMMA_Q8_1_INT4*sizeof(int4));
++    glimmer_q4k_wfuse_round(src1, y.get(), stream);
++    if (mode == 2) {
++        return;
++    }
++    glimmer_q4k_wfuse_launch(up, gate, (const int4 *) y.get(), (float *) dst->data, (int) dst->ne[0], (int) dst->ne[1],
++        (int) (dst->nb[1]/sizeof(float)), tile, stream);
++#else
++    GGML_UNUSED_VARS(backend, entry_up, entry_gate, src1, dst, tile, mode);
++#endif
++}
++
++} // extern "C"
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+index 600ea0c80..e0af8468e 100644
+--- a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+@@ -157,6 +157,17 @@ void ggml_cuda_glimmer_q4k_wide_mul_mat(
+ // scratch buffer of the context. If not, the product stays on stock.
+ bool ggml_cuda_glimmer_q4k_wide_ready(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
+ 
++// Gate, up and SwiGLU of one FFN in one kernel, mmq-glimmer-q4k-wfuse.cu: GGML_HIP_GLIMMER_Q4K_WIDE_FUSE=1 on top of
++// GGML_HIP_GLIMMER_Q4K_WIDE=1. up and gate are MUL_MAT nodes, glu is GLU(gate, up); the caller has checked with
++// ggml_cuda_can_fuse that the two products have no other reader. Returns true if it ran the three nodes: then both products
++// are ones that the wide packed kernel would have run, and glu has the bits of the three nodes run one by one. Returns false,
++// and does nothing, in every other case: switch off, another GLU, different src1, a hint or a weight scale, columns outside
++// the range, a tensor that is not packed or was refused, no scratch.
++bool ggml_cuda_glimmer_q4k_wide_fuse_glu(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
++// one line on stderr with the number of fused triples, for GGML_HIP_GLIMMER_Q4K_STATS=1
++void ggml_cuda_glimmer_q4k_wide_fuse_print_stats();
++
+ // Bytes of scratch of the widest product with ne00 weights per row.
+ size_t ggml_cuda_glimmer_q4k_wide_scratch_max(int64_t ne00);
+ 

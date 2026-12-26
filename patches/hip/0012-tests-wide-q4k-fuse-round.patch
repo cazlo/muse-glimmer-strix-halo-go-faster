@@ -1,0 +1,397 @@
+From f73dcaf1dc6f23745e86a594b1a95752b502ad06 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:20:10 -0800
+Subject: [PATCH] tests: the fused wide Q4_K kernel that rounds its result for
+ down (rbits, rgraph, ftime --down)
+
+rbits compares the rounded bytes with quantize.cu on the result of the
+unfused nodes, rgraph runs gate, up, SwiGLU and down through the dispatch
+with the cases that must keep the floats, ftime --down times a layer with
+its down product.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ tests/test-glimmer-q4k-wide.cpp | 279 ++++++++++++++++++++++++++++++--
+ 1 file changed, 264 insertions(+), 15 deletions(-)
+
+diff --git a/tests/test-glimmer-q4k-wide.cpp b/tests/test-glimmer-q4k-wide.cpp
+index 4975a8550..1614551ae 100644
+--- a/tests/test-glimmer-q4k-wide.cpp
++++ b/tests/test-glimmer-q4k-wide.cpp
+@@ -22,6 +22,13 @@
+ //                                            GGML_HIP_GLIMMER_Q4K_WIDE_FUSE decides what is expected
+ //   ftime  --rows M --k K [--mats N] [--cols LIST] [--layers L] [--repeats R] [--ms T] [--variants u,p,s]
+ //          one FFN input per layer through the dispatch: rounding, gate, up and SwiGLU. u unfused, p and s the fused tiles.
++//          --down 1: with the rounding of the SwiGLU result and the down product in every layer; variant r: tile p that rounds its
++//          result itself (needs GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND=1 for the scratch memory)
++//
++// The second step (GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND=1): the fused kernel rounds its result for the down product.
++//   rbits  [--gguf F] [--layers LIST]        the rounded bytes against quantize.cu on the result of the unfused nodes
++//   rgraph                                   gate, up, SwiGLU, down through the dispatch, with the cases that must not skip the floats;
++//                                            GGML_HIP_GLIMMER_Q4K_WIDE_FUSE and _FUSE_ROUND decide what is expected
+ 
+ #define main glimmer_q4k_kernel_main
+ #include "test-glimmer-q4k-kernel.cpp"
+@@ -46,6 +53,7 @@ static count_fn  hook_dispatched;
+ static wfuse_fn     hook_wfuse;     // these three may be missing in a library without the fused kernel
+ static wfuse_set_fn hook_wfuse_set;
+ static count_fn     hook_fused;
++static count_fn     hook_rounded;   // may be missing: fused triples whose result was rounded for down
+ static set_hooks_fn hook_set;
+ static int n_replays = 0;
+ static void count_replay(void *) { n_replays++; }
+@@ -60,6 +68,7 @@ static void init_wide() {
+     hook_wfuse      = (wfuse_fn)     dlsym(lib, "ggml_cuda_glimmer_q4k_test_wfuse");
+     hook_wfuse_set  = (wfuse_set_fn) dlsym(lib, "ggml_cuda_glimmer_q4k_test_wfuse_set");
+     hook_fused      = (count_fn)     dlsym(lib, "ggml_cuda_glimmer_q4k_wide_fused_count");
++    hook_rounded    = (count_fn)     dlsym(lib, "ggml_cuda_glimmer_q4k_wide_fused_round_count");
+     if (!hook_wide || !hook_group0 || !hook_dispatched || !hook_set) { die("libggml-hip.so has no hooks for the wide kernel"); }
+ }
+ 
+@@ -902,32 +911,266 @@ static int fgraph_test(env_t & e) {
+     return fails;
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// The second step: the fused kernel rounds its result for the down product
++// ---------------------------------------------------------------------------------------------------------------------
++static size_t rounded_bytes(int64_t rows, int N) { return (size_t) (rows/256)*((N + 15)/16)*288*16; }
++
++// mode 3: the rounded result of the fused kernel, x is the input of gate and up (K values per column).
++// mode 4: quantize.cu on x, the floats to round (K = rows values per column). 64 guard bytes behind the result.
++static bool rounded(env_t & e, int mode, const void * up, const void * gate, const std::vector<float> & x, int64_t rows, int64_t K, int N, std::vector<uint8_t> & out) {
++    tensors_t t; t.ctx = new_ctx(4);
++    ggml_tensor * xt = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, K, N);
++    const size_t nb = rounded_bytes(rows, N);
++    ggml_tensor * yt = ggml_new_tensor_1d(t.ctx, GGML_TYPE_I8, nb + 64);
++    t.alloc(e.backend, false);
++    ggml_backend_tensor_set(xt, x.data(), 0, (size_t) K*N*sizeof(float));
++    ggml_backend_tensor_memset(yt, 0x7F, 0, nb + 64);
++    hook_wfuse(e.backend, up, gate, xt, yt, FUSE_PAIR, mode);
++    ggml_backend_synchronize(e.backend);
++    out.resize(nb + 64); ggml_backend_tensor_get(yt, out.data(), 0, nb + 64);
++    t.free();
++    bool ok = true; for (size_t i = nb; i < nb + 64; i++) { ok = ok && out[i] == 0x7F; }
++    out.resize(nb);
++    return ok;
++}
++
++static int rbits(env_t & e, const std::string & gguf, const std::vector<std::string> & layers) {
++    if (!hook_wfuse || !hook_fused || !hook_rounded) { die("the library has no fused kernel that rounds"); }
++    int fails = 0; int64_t runs = 0, nbytes = 0;
++    // bytes that differ between the kernel's rounding and quantize.cu on the unfused result; -1: a guard is broken.
++    // nf: values of the unfused result that are not finite, zeros: 1 if the reference is all zero (it would prove nothing)
++    const auto one = [&](const void * up, const void * gate, const std::vector<float> & x, const std::vector<float> & x_ref, int64_t M, int64_t K, int N, int64_t & nf, int & zeros) -> int64_t {
++        std::vector<float> ref; unfused_ref(e, up, gate, std::vector<float>(x_ref.begin(), x_ref.begin() + (int64_t) N*K), M, K, N, ref);
++        nf = count_nonfinite(ref);
++        std::vector<uint8_t> a, b;
++        const bool ga = rounded(e, 4, up, gate, ref, M, M, N, a), gb = rounded(e, 3, up, gate, x, M, K, N, b);
++        int64_t d = 0, nz = 0; for (size_t i = 0; i < a.size(); i++) { d += a[i] != b[i]; nz += a[i] != 0; }
++        zeros = nz == 0; nbytes += (int64_t) a.size();
++        return ga && gb ? d : -1;
++    };
++
++    { // the comparison must see one changed value of the input
++        const int64_t M = 512, K = 2048; const int N = 65;
++        std::vector<uint8_t> wd[2]; weights_t w[2];
++        for (int i = 0; i < 2; i++) { rng_state = 3 + i; fill_uniform(wd[i], M*(K/256), 0); w[i].make(e, wd[i], M, K, true); }
++        std::vector<float> x, x2; rng_state = 77; make_x(x, K, N); x2 = x;
++        const int64_t at = (int64_t) (N - 1)*K + K - 1; x2[at] = x2[at] == 0.0f ? 1.0f : -2.0f*x2[at];
++        int64_t nf; int zeros;
++        const int64_t d = one(w[0].entry, w[1].entry, x2, x, M, K, N, nf, zeros);
++        if (d <= 0) { printf("FAIL control: a changed input value gives %" PRId64 " differing bytes\n", d); fails++; }
++        for (auto & t : w) { t.free(e); }
++    }
++
++    const int cols[] = { 1, 15, 16, 17, 18, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 80, 96, 113, 128, 129, 256, 449, 496, 504, 508, 512 };
++    const int64_t shapes[][2] = { {256, 2048}, {512, 2304}, {768, 2048}, {1280, 4096} };
++    for (const auto & sh : shapes) {
++        for (int kind = 0; kind < 4; kind++) { // as in fbits
++            const int64_t M = sh[0], K = sh[1];
++            std::vector<uint8_t> wd[2]; weights_t w[2];
++            for (int i = 0; i < 2; i++) { rng_state = 7 + M + 1000*i; fill_uniform(wd[i], M*(K/256), kind == 1 ? (i == 0) : 0); w[i].make(e, wd[i], M, K, true); }
++            std::vector<float> x; rng_state = 11 + M + kind; make_x(x, K, CMAX, kind == 1);
++            if (kind == 2) { for (int64_t i = 0; i < (int64_t) x.size(); i++) { x[i] *= 1e-2f/(1 << (i/32 % 7)); } }
++            if (kind == 3) { for (float & v : x) { v *= 300.0f; } }
++            for (int N : cols) {
++                int64_t nf; int zeros;
++                const int64_t d = one(w[0].entry, w[1].entry, x, x, M, K, N, nf, zeros);
++                runs++;
++                if (d != 0 || nf != 0 || zeros) { fails++; printf("FAIL rows %" PRId64 " k %" PRId64 " kind %d cols %d: %" PRId64 " bytes differ (-1: guard), %" PRId64 " not finite in the reference, reference all zero %d\n", M, K, kind, N, d, nf, zeros); }
++            }
++            for (auto & t : w) { t.free(e); }
++            printf("rows %" PRId64 " k %" PRId64 " kind %d done, %d failed so far\n", M, K, kind, fails); fflush(stdout);
++        }
++    }
++    printf("rbits small: %" PRId64 " rounded results, %" PRId64 " bytes, %d failed\n", runs, nbytes, fails);
++    if (runs != 4*4*26) { die("not every case ran"); }
++
++    if (!gguf.empty()) {
++        const int64_t M = 19968, K = 6656; const int rcols[] = { 17, 24, 32, 64, 256, 504, 512 };
++        int64_t rruns = 0;
++        printf("layer,input,cols,bytes,differing,not_finite_in_reference,verdict\n");
++        for (const std::string & l : layers) {
++            std::vector<uint8_t> wd[2]; weights_t w[2];
++            if (!load_named(gguf, "blk." + l + ".ffn_up.weight", M, K, wd[0]) || !load_named(gguf, "blk." + l + ".ffn_gate.weight", M, K, wd[1])) { die("no ffn_up and ffn_gate of that layer and shape in the file"); }
++            for (int i = 0; i < 2; i++) { w[i].make(e, wd[i], M, K, true); std::vector<uint8_t>().swap(wd[i]); }
++            for (int kind = 0; kind < 2; kind++) {
++                std::vector<float> x; rng_state = seed_of("fbits:" + l) + kind; make_x(x, K, CMAX, kind);
++                for (int N : rcols) {
++                    int64_t nf; int zeros;
++                    const int64_t d = one(w[0].entry, w[1].entry, x, x, M, K, N, nf, zeros);
++                    const bool ok = d == 0 && nf == 0 && !zeros;
++                    printf("%s,%s,%d,%zu,%" PRId64 ",%" PRId64 ",%s\n", l.c_str(), kind ? "signs" : "random", N, rounded_bytes(M, N), d, nf, ok ? "ok" : "FAIL");
++                    fflush(stdout); fails += !ok; rruns++;
++                }
++            }
++            for (auto & t : w) { t.free(e); }
++        }
++        if (rruns != (int64_t) layers.size()*2*7) { die("not every case of the real weights ran"); }
++    }
++    return fails;
++}
++
++// gate, up, SwiGLU and down through graph, side table and dispatch. Every run has new inputs and poisoned outputs.
++static int rgraph_test(env_t & e) {
++    if (!hook_wfuse || !hook_fused || !hook_rounded) { die("the library has no fused kernel that rounds"); }
++    const char * on = getenv("GGML_HIP_GLIMMER_Q4K_WIDE");
++    if (on == nullptr || atoi(on) != 1) { die("rgraph needs GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_GLIMMER_Q4K_WIDE=1"); }
++    const auto is1 = [](const char * n) { const char * v = getenv(n); return v != nullptr && strcmp(v, "1") == 0; };
++    const char * tl = getenv("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_TILE");
++    const bool fuse_on  = is1("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE");
++    const bool round_on = fuse_on && is1("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND") && (tl == nullptr || strcmp(tl, "2") == 0);
++    const int64_t M = 2304, K = 2048, MD = 2048; // gate and up: M x K, down: MD x M (at least 2048 rows, or the dispatch leaves it to stock; as many as x has values per column, so that its result fits into the memory of x)
++    int fails = 0; int64_t fused_seen = 0, rounded_seen = 0;
++    std::vector<uint8_t> wd[3]; weights_t w[3], plain_down; // 0 up, 1 gate, 2 down
++    for (int i = 0; i < 3; i++) { rng_state = 41 + i; fill_uniform(wd[i], (i == 2 ? MD*(M/256) : M*(K/256)), 0); w[i].make(e, wd[i], i == 2 ? MD : M, i == 2 ? M : K, true); }
++    plain_down.make(e, wd[2], MD, M, false); ggml_backend_buffer_set_usage(plain_down.t.buf, GGML_BACKEND_BUFFER_USAGE_ANY);
++    const auto expect = [&](const std::string & what, int N, bool ok) { if (!ok) { fails++; } printf("%-98s %4d  %s\n", what.c_str(), N, ok ? "ok" : "FAIL"); fflush(stdout); };
++    const auto product = [&](int i, bool packed, const std::vector<float> & xd, int N, std::vector<float> & y) {
++        static const variant v = parse_variant("w128o7");
++        const int64_t rows = i == 2 ? MD : M, k = i == 2 ? M : K;
++        if (!packed)      { stock_product(e, plain_down.w, xd, k, N, y); }
++        else if (N <= 16) { narrow_products(e, w[i].entry, w[i].w, xd, rows, k, N, y); }
++        else if (!wide_product(e, w[i].entry, xd, rows, k, N, v, 0, y)) { die("the wide kernel broke a guard"); }
++    };
++    enum { PLAIN, GLU_READ_TWICE, GLU_IS_OUTPUT, DOWN_NOT_PACKED, DOWN_NOT_NEXT, NKINDS };
++    const char * names[] = { "gate, up, SwiGLU, down", "SwiGLU has a second reader", "SwiGLU is an output", "down weights are not packed", "a node between SwiGLU and down" };
++    const bool graphs = getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr;
++    hook_set(nullptr, nullptr, count_replay, nullptr);
++
++    const auto run_case = [&](int kind, int N) {
++        tensors_t t; t.ctx = new_ctx(16, 32);
++        ggml_tensor * x    = ggml_new_tensor_2d(t.ctx, GGML_TYPE_F32, K, N);
++        ggml_tensor * up   = ggml_mul_mat(t.ctx, w[0].w, x);
++        ggml_tensor * gate = ggml_mul_mat(t.ctx, w[1].w, x);
++        ggml_tensor * glu  = ggml_swiglu_split(t.ctx, gate, up);
++        ggml_tensor * down = ggml_mul_mat(t.ctx, kind == DOWN_NOT_PACKED ? plain_down.w : w[2].w, glu);
++        ggml_tensor * more = kind == GLU_READ_TWICE ? ggml_sqr(t.ctx, glu) : kind == DOWN_NOT_NEXT ? ggml_sqr(t.ctx, x) : nullptr;
++        if (kind == GLU_IS_OUTPUT) { ggml_set_output(glu); }
++        ggml_cgraph * gf = ggml_new_graph_custom(t.ctx, 32, false);
++        if (kind == DOWN_NOT_NEXT) { ggml_build_forward_expand(gf, glu); ggml_build_forward_expand(gf, more); }
++        ggml_build_forward_expand(gf, down);
++        if (kind == GLU_READ_TWICE) { ggml_build_forward_expand(gf, more); }
++        t.alloc(e.backend, false);
++        const bool wide_range = N >= 17 && N <= 512;
++        const int  want_fused = fuse_on && wide_range ? 1 : 0;
++        const int  want_round = round_on && wide_range && kind == PLAIN ? 1 : 0;
++        const int  want_disp  = kind == DOWN_NOT_PACKED ? 2 : 3;
++        for (int run = 0; run < 4; run++) { // direct, captured, replayed, replayed
++            rng_state = 9 + 10*N + run + 100*kind; std::vector<float> xd; make_x(xd, K, N);
++            std::vector<float> eu, eg, want_glu, want, got(MD*N), got_glu(M*N);
++            product(0, true, xd, N, eu); product(1, true, xd, N, eg);
++            glu_node(e, eg, eu, M, N, want_glu);
++            product(2, kind != DOWN_NOT_PACKED, want_glu, N, want);
++            const uint64_t d0 = hook_dispatched(), f0 = hook_fused(), q0 = hook_rounded();
++            ggml_backend_tensor_set(x, xd.data(), 0, xd.size()*sizeof(float));
++            for (ggml_tensor * o : { up, gate, glu, down, more }) { if (o) { ggml_backend_tensor_memset(o, 0x7F, 0, ggml_nbytes(o)); } }
++            const int r0 = n_replays;
++            if (ggml_backend_graph_compute(e.backend, gf) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++            const int dr = n_replays - r0;
++            ggml_backend_tensor_get(down, got.data(), 0, got.size()*sizeof(float));
++            ggml_backend_tensor_get(glu, got_glu.data(), 0, got_glu.size()*sizeof(float));
++            const int dd = (int) (hook_dispatched() - d0), df = (int) (hook_fused() - f0), dq = (int) (hook_rounded() - q0);
++            bool ok = differing(got, want) == 0;
++            // the floats of SwiGLU: stored whenever the result is not rounded in the kernel, and then NOT stored
++            int64_t poison = 0; for (float f : got_glu) { uint32_t u; memcpy(&u, &f, 4); poison += u == 0x7F7F7F7Fu; }
++            if (want_round) { ok = ok && poison == M*N; } else { ok = ok && differing(got_glu, want_glu) == 0; }
++            const bool replay = graphs && run >= 2;
++            ok = ok && dr == (replay ? 1 : 0) && dd == (replay ? 0 : want_disp) && df == (replay ? 0 : want_fused) && dq == (replay ? 0 : want_round);
++            if (run == 0) { fused_seen += df; rounded_seen += dq; }
++            char what[160]; snprintf(what, sizeof(what), "%-32s run %d: dispatched %d fused %d rounded %d replays %d, SwiGLU floats %s", names[kind], run, dd, df, dq, dr, poison == M*N ? "not stored" : "stored");
++            expect(what, N, ok);
++        }
++        t.free();
++    };
++
++    // As in a model: x is computed, the allocator gives its memory away after its last reader, and the result of down can
++    // get it. The four nodes must still run in the two kernels: x is rounded before anything is written.
++    int reused = 0;
++    const auto run_reuse = [&](int N) {
++        ggml_context * ctx = new_ctx(16, 32);
++        ggml_tensor * inp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N); ggml_set_input(inp);
++        ggml_tensor * x    = ggml_sqr(ctx, inp);
++        ggml_tensor * up   = ggml_mul_mat(ctx, w[0].w, x);
++        ggml_tensor * gate = ggml_mul_mat(ctx, w[1].w, x);
++        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
++        ggml_tensor * down = ggml_mul_mat(ctx, w[2].w, glu); ggml_set_output(down);
++        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 32, false);
++        ggml_build_forward_expand(gf, down);
++        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(e.backend));
++        if (!ggml_gallocr_alloc_graph(ga, gf)) { die("graph allocation failed"); }
++        const char * xa = (const char *) x->data, * da = (const char *) down->data;
++        const bool overlap = da < xa + ggml_nbytes(x) && xa < da + ggml_nbytes(down);
++        reused += overlap;
++        for (int run = 0; run < 4; run++) {
++            rng_state = 13 + 10*N + run; std::vector<float> xi, xd; make_x(xi, K, N); xd = xi; for (float & v : xd) { v = v*v; }
++            std::vector<float> eu, eg, want_glu, want, got(MD*N);
++            product(0, true, xd, N, eu); product(1, true, xd, N, eg);
++            glu_node(e, eg, eu, M, N, want_glu);
++            product(2, true, want_glu, N, want);
++            const uint64_t d0 = hook_dispatched(), f0 = hook_fused(), q0 = hook_rounded();
++            ggml_backend_tensor_set(inp, xi.data(), 0, xi.size()*sizeof(float));
++            const int r0 = n_replays;
++            if (ggml_backend_graph_compute(e.backend, gf) != GGML_STATUS_SUCCESS) { die("graph compute failed"); }
++            const int dr = n_replays - r0;
++            ggml_backend_tensor_get(down, got.data(), 0, got.size()*sizeof(float));
++            const int dd = (int) (hook_dispatched() - d0), df = (int) (hook_fused() - f0), dq = (int) (hook_rounded() - q0);
++            const bool replay = graphs && run >= 2;
++            const bool ok = differing(got, want) == 0 && dr == (replay ? 1 : 0) && dd == (replay ? 0 : 3) && df == (replay || !fuse_on ? 0 : 1) && dq == (replay || !round_on ? 0 : 1);
++            if (run == 0) { fused_seen += df; rounded_seen += dq; }
++            char what[160]; snprintf(what, sizeof(what), "%-32s run %d: dispatched %d fused %d rounded %d replays %d, down %s the memory of x", "x computed, memory reused", run, dd, df, dq, dr, overlap ? "has" : "does not have");
++            expect(what, N, ok);
++        }
++        ggml_gallocr_free(ga); ggml_free(ctx);
++    };
++
++    run_case(PLAIN, 8); // packs the tensors
++    for (int N : { 512, 16, 17, 24, 32, 33, 64, 256, 500, 504 }) { run_case(PLAIN, N); }
++    for (int kind = GLU_READ_TWICE; kind < NKINDS; kind++) { for (int N : { 17, 64, 512 }) { run_case(kind, N); } }
++    for (int N : { 32, 512 }) { run_reuse(N); }
++    printf("rgraph: in %d of 2 graphs with a computed x the result of down has the memory of x\n", reused);
++    if (reused != 2) { printf("FAIL: the allocator did not reuse the memory of x, the case is not tested\n"); fails++; }
++    hook_set(nullptr, nullptr, nullptr, nullptr);
++    for (auto & t : w) { t.free(e); }
++    plain_down.free(e);
++    printf("rgraph: FUSE %s, FUSE_ROUND %s: %" PRId64 " fused triples and %" PRId64 " rounded results seen on first runs\n", fuse_on ? "on" : "off", round_on ? "on" : "off", fused_seen, rounded_seen);
++    if (fused_seen != (fuse_on ? 9 + 4*3 + 2 : 0) || rounded_seen != (round_on ? 9 + 2 : 0)) { printf("FAIL: expected %d and %d\n", fuse_on ? 23 : 0, round_on ? 11 : 0); fails++; }
++    return fails;
++}
++
+ // One FFN input per layer through the dispatch: rounding of src1, gate, up and SwiGLU, as the model's graph has them. Every variant
+ // has its own graph, which is only ever evaluated with its own setting (a captured graph keeps what it was captured with).
+ // The allocator reuses memory between the layers as it does in the model.
+-static int ftime(env_t & e, int64_t M, int64_t K, int mats, const std::vector<int> & cols, const std::vector<std::string> & names, int layers, int repeats, double ms) {
++// down: every layer also has the down product (K rows x M) on the SwiGLU result, with its rounding; variant r rounds in the fused kernel.
++static int ftime(env_t & e, int64_t M, int64_t K, int mats, const std::vector<int> & cols, const std::vector<std::string> & names, int layers, int repeats, double ms, bool down) {
+     if (!hook_wfuse_set || !hook_fused) { die("the library has no fused kernel"); }
++    if (down && (!hook_rounded || M % 256 != 0)) { die("--down needs a library with the rounding kernel and rows that are a multiple of 256"); }
+     const char * on = getenv("GGML_HIP_GLIMMER_Q4K_WIDE");
+     if (on == nullptr || atoi(on) != 1) { die("ftime needs GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_GLIMMER_Q4K_WIDE=1"); }
+     if (getenv("GGML_HIP_GLIMMER_Q4K_WIDE_FUSE") != nullptr) { die("ftime sets the fusion itself: unset GGML_HIP_GLIMMER_Q4K_WIDE_FUSE"); }
+     std::vector<weights_t> w(2*mats); // 2i up, 2i + 1 gate
+     for (int i = 0; i < 2*mats; i++) { std::vector<uint8_t> wd; rng_state = 31 + i; fill_uniform(wd, M*(K/256), 0); w[i].make(e, wd, M, K, false); }
+-    printf("# rows %" PRId64 " k %" PRId64 " weight pairs %d layers %d repeats %d; per layer: rounding of src1, gate, up, SwiGLU\ncols,variant,repeat,us_per_layer,MHz\n", M, K, mats, layers, repeats);
++    std::vector<weights_t> wdn(down ? mats : 0);
++    for (int i = 0; i < (int) wdn.size(); i++) { std::vector<uint8_t> wd; rng_state = 61 + i; fill_uniform(wd, K*(M/256), 0); wdn[i].make(e, wd, K, M, false); }
++    const std::string sfx = down ? "+down" : "";
++    const int64_t out_rows = down ? K : M;
++    printf("# rows %" PRId64 " k %" PRId64 " weight pairs %d layers %d repeats %d; per layer: rounding of src1, gate, up, SwiGLU%s\ncols,variant,repeat,us_per_layer,MHz\n", M, K, mats, layers, repeats,
++        down ? ", rounding of the result, down" : "");
+     int bad = 0;
+     for (int N : cols) {
+         struct side { std::string name; int tile; tensors_t t; ggml_gallocr_t ga; ggml_cgraph * gf; ggml_tensor * x, * last; std::vector<double> us; std::vector<float> out; };
+         std::vector<side> S;
+         std::vector<float> xd; rng_state = 900 + N; make_x(xd, K, N);
+         for (const std::string & n : names) {
+-            side s; s.name = n; s.tile = n == "u" ? 0 : n == "p" ? FUSE_PAIR : n == "s" ? FUSE_SPLIT : -1;
+-            if (s.tile < 0) { die("ftime variants: u, p, s"); }
+-            s.t.ctx = new_ctx(4*layers + 4, 4*layers + 16);
++            side s; s.name = n; s.tile = n == "u" ? 0 : n == "p" ? FUSE_PAIR : n == "s" ? FUSE_SPLIT : n == "r" && down ? 3 : -1;
++            if (s.tile < 0) { die("ftime variants: u, p, s, and r with --down 1"); }
++            s.t.ctx = new_ctx(5*layers + 4, 5*layers + 16);
+             s.x = ggml_new_tensor_2d(s.t.ctx, GGML_TYPE_F32, K, N); ggml_set_input(s.x);
+-            s.gf = ggml_new_graph_custom(s.t.ctx, 4*layers + 16, false);
++            s.gf = ggml_new_graph_custom(s.t.ctx, 5*layers + 16, false);
+             for (int l = 0; l < layers; l++) {
+                 ggml_tensor * up   = ggml_mul_mat(s.t.ctx, w[2*(l % mats)].w, s.x);
+                 ggml_tensor * gate = ggml_mul_mat(s.t.ctx, w[2*(l % mats) + 1].w, s.x);
+                 s.last = ggml_swiglu_split(s.t.ctx, gate, up);
++                if (down) { s.last = ggml_mul_mat(s.t.ctx, wdn[l % mats].w, s.last); }
+                 ggml_build_forward_expand(s.gf, s.last);
+             }
+             ggml_set_output(s.last);
+@@ -944,11 +1187,13 @@ static int ftime(env_t & e, int64_t M, int64_t K, int mats, const std::vector<in
+         };
+         // The first evaluation runs the host code: it must fuse every layer, or none. Then two more, so that the graph is captured.
+         for (side & s : S) {
+-            const uint64_t f0 = hook_fused(), d0 = hook_dispatched();
++            const uint64_t f0 = hook_fused(), d0 = hook_dispatched(), q0 = hook_rounded ? hook_rounded() : 0;
+             compute(s, 1);
+-            const int df = (int) (hook_fused() - f0), dd = (int) (hook_dispatched() - d0);
+-            if (df != (s.tile ? layers : 0) || dd != 2*layers) { printf("FAIL cols %d %s: %d fused, %d packed products in %d layers\n", N, s.name.c_str(), df, dd, layers); bad++; }
+-            s.out.resize(M*N); ggml_backend_tensor_get(s.last, s.out.data(), 0, s.out.size()*sizeof(float));
++            const int df = (int) (hook_fused() - f0), dd = (int) (hook_dispatched() - d0), dq = (int) ((hook_rounded ? hook_rounded() : 0) - q0);
++            if (df != (s.tile ? layers : 0) || dd != (down ? 3 : 2)*layers || dq != (s.tile == 3 ? layers : 0)) {
++                printf("FAIL cols %d %s: %d fused, %d rounded in the kernel, %d packed products in %d layers\n", N, s.name.c_str(), df, dq, dd, layers); bad++;
++            }
++            s.out.resize(out_rows*N); ggml_backend_tensor_get(s.last, s.out.data(), 0, s.out.size()*sizeof(float));
+             if (differing(s.out, S[0].out) != 0) { printf("FAIL cols %d %s: the last layer differs from %s in %" PRId64 " values\n", N, s.name.c_str(), S[0].name.c_str(), differing(s.out, S[0].out)); bad++; }
+             compute(s, 2);
+         }
+@@ -961,11 +1206,11 @@ static int ftime(env_t & e, int64_t M, int64_t K, int mats, const std::vector<in
+                 clock_sampler cs;
+                 t0 = now_us(); compute(s, times);
+                 const double us = (now_us() - t0)/times/layers, f = cs.stop();
+-                if (r > 0) { s.us.push_back(us); printf("%d,%s,%d,%.2f,%.0f\n", N, s.name.c_str(), r, us, f/1e6); fflush(stdout); }
++                if (r > 0) { s.us.push_back(us); printf("%d,%s%s,%d,%.2f,%.0f\n", N, s.name.c_str(), sfx.c_str(), r, us, f/1e6); fflush(stdout); }
+             }
+         }
+         for (side & s : S) {
+-            printf("MEDIAN %" PRId64 "x%" PRId64 " cols %d %s %.2f us per layer", M, K, N, s.name.c_str(), median(s.us));
++            printf("MEDIAN %" PRId64 "x%" PRId64 " cols %d %s%s %.2f us per layer", M, K, N, s.name.c_str(), sfx.c_str(), median(s.us));
+             if (s.name != S[0].name && S[0].name == "u") { // median of the paired differences
+                 std::vector<double> d; for (int r = 0; r < repeats; r++) { d.push_back(S[0].us[r] - s.us[r]); }
+                 printf(", saves %.2f us per layer, %.2f ms in 51 layers", median(d), median(d)*51/1e3);
+@@ -976,14 +1221,15 @@ static int ftime(env_t & e, int64_t M, int64_t K, int mats, const std::vector<in
+         for (side & s : S) { ggml_gallocr_free(s.ga); ggml_free(s.t.ctx); }
+     }
+     for (auto & x : w) { x.free(e); }
++    for (auto & x : wdn) { x.free(e); }
+     return bad;
+ }
+ 
+ int main(int argc, char ** argv) {
+-    if (argc < 2) { die("usage: test-glimmer-q4k-wide cycles|limits|check|bits|graph|scratch|time|fbits|fgraph|ftime [options]"); }
++    if (argc < 2) { die("usage: test-glimmer-q4k-wide cycles|limits|check|bits|graph|scratch|time|fbits|fgraph|ftime|rbits|rgraph [options]"); }
+     const std::string cmd = argv[1];
+     int64_t M = 0, K = 0; int mats = 4, repeats = 3; double ms = 400;
+-    std::string gguf, only, out, lim, cols_s = "512", variants, gate, layers_s; double max_us = 0, max_cycles = 0;
++    std::string gguf, only, out, lim, cols_s = "512", variants, gate, layers_s; double max_us = 0, max_cycles = 0; bool down = false;
+     if (argc % 2 != 0) { die("an option has no value"); }
+     for (int i = 2; i + 1 < argc; i += 2) {
+         const std::string a = argv[i]; const char * v = argv[i + 1];
+@@ -1002,6 +1248,7 @@ int main(int argc, char ** argv) {
+         else if (a == "--max-us")   { max_us = atof(v); }
+         else if (a == "--max-cycles") { max_cycles = atof(v); }
+         else if (a == "--layers")   { layers_s = v; }
++        else if (a == "--down")     { down = atoi(v) == 1; }
+         else { die("unknown option"); }
+     }
+     env_t e = init(); init_wide();
+@@ -1015,12 +1262,14 @@ int main(int argc, char ** argv) {
+     else if (cmd == "scratch") { fails = scratch_test(e); }
+     else if (cmd == "fbits")  { fails = fbits(e, gguf, split(layers_s.empty() ? "0,25,51" : layers_s)); }
+     else if (cmd == "fgraph") { fails = fgraph_test(e); }
++    else if (cmd == "rbits")  { fails = rbits(e, gguf, split(layers_s.empty() ? "0,25,51" : layers_s)); }
++    else if (cmd == "rgraph") { fails = rgraph_test(e); }
+     else if (cmd == "ftime") {
+         if (M <= 0 || K <= 0) { die("ftime needs --rows and --k"); }
+         std::vector<int> cols; for (const auto & s : split(cols_s)) { cols.push_back(atoi(s.c_str())); }
+         const int layers = layers_s.empty() ? 8 : atoi(layers_s.c_str());
+         if (layers < 1 || mats < 1) { die("ftime needs at least one layer and one pair of weights"); }
+-        fails = ftime(e, M, K, mats, cols, split(variants.empty() ? "u,p,s" : variants), layers, repeats, ms);
++        fails = ftime(e, M, K, mats, cols, split(variants.empty() ? (down ? "u,p,r" : "u,p,s") : variants), layers, repeats, ms, down);
+         if (fails == 0) { printf("DONE\n"); }
+         ggml_backend_free(e.backend);
+         return fails == 0 ? 0 : 1;
