@@ -1,0 +1,5 @@
+test,series,cases,passed,failed,max_score,tokens_after_eog,note
+test-server-spec-draft (without 0012 fix),0008+0009+0013+0014+0015 (resume reverted),2,0,2,,,Test 1 fails (draft after resume did not continue stream) and Test 2 fails (got slice 0 after slice 1 - reseeded on resume)
+test-server-spec-draft (with 0012 fix),0008+0009+0012..0015,3,3,0,,0,"resume RNG continuity, unified-KV preemption resume (atomic post_tasks, p==q==1/6), unused temp-table warnings (incl. p_min > 0) and help text"
+test-spec-draft-rejection (with 0014),0008+0009+0012..0015,252,252,0,3.38,0,"1 to 8 drafts, 10,000 seqs/case, full-seq + per-pos chi-square; 8-draft default table acc 6.07 score 1.51; neg ctrls pos 4+ (25.7) and pos 7+ (16.6)"
+test-server-component,0008+0009+0012..0015,83,83,0,,,517 assertions, 0 skipped

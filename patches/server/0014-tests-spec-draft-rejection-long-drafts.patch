@@ -1,0 +1,264 @@
+From 4a3f94945ae169aabcdb9d942ebeb19245f45992 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:21:51 -0800
+Subject: [PATCH] tests: cover drafts beyond 3 tokens in
+ test-spec-draft-rejection
+
+Extend test-spec-draft-rejection to drafts of up to 8 tokens (N_POS = 9,
+draft lengths 1, 2, 3, 4, 7, 8) with per-position chi-square alongside
+full-sequence chi-square so the default temperature table's rows at
+positions 4 and 7 are tested directly. Add an 8-draft default-table walk
+check and a high-acceptance 8-draft distribution test with negative controls
+corrupting q from position 4 on and from position 7 on.
+
+Assisted-by: Gemini 4 Neon
+---
+ tests/test-spec-draft-rejection.cpp | 167 +++++++++++++++++++++++++++-
+ 1 file changed, 161 insertions(+), 6 deletions(-)
+
+diff --git a/tests/test-spec-draft-rejection.cpp b/tests/test-spec-draft-rejection.cpp
+index 8a9776fd4..c8f51132c 100644
+--- a/tests/test-spec-draft-rejection.cpp
++++ b/tests/test-spec-draft-rejection.cpp
+@@ -32,7 +32,7 @@ static const llama_token TOK_EOG = 2; // </s>
+ static const llama_token TOK_A   = 4; // a, b, c, ...
+ 
+ static const int N_LETTERS = 26;
+-static const int N_POS     = 4;       // at most 3 drafts and the token after them
++static const int N_POS     = 9;       // up to 8 drafts and the token after them, covering all rows of the default table (pos 1, 2, 4, 7)
+ 
+ using dist_t = std::vector<llama_token_data>;
+ using seq_t  = std::vector<llama_token>;
+@@ -106,7 +106,8 @@ static llama_token draw(const dist_t & q, std::mt19937 & rng) {
+ }
+ 
+ // two samples of the same size: standard normal score of the chi-square statistic, large if they come from different distributions
+-static double compare(const std::map<seq_t, std::pair<int, int>> & counts) {
++template <typename Key>
++static double compare(const std::map<Key, std::pair<int, int>> & counts) {
+     double chi2 = 0.0;
+     int    df   = -1;
+     double rest_a = 0.0;
+@@ -163,6 +164,7 @@ struct fixture {
+         std::iota(idxs.begin(), idxs.end(), 0);
+ 
+         std::map<seq_t, std::pair<int, int>> counts;
++        std::vector<std::map<llama_token, std::pair<int, int>>> pos_counts(n_draft + 1);
+         std::mt19937 rng_draft(4711);
+ 
+         common_params_sampling sampling = c.sampling;
+@@ -177,6 +179,9 @@ struct fixture {
+                 seq_t result;
+                 sample_rest(smpl.get(), result, n_draft + 1);
+                 counts[result].first++;
++                for (size_t p = 0; p < n_draft + 1; ++p) {
++                    pos_counts[p][p < result.size() ? result[p] : LLAMA_TOKEN_NULL].first++;
++                }
+             }
+             sampling.seed++;
+             {
+@@ -197,9 +202,16 @@ struct fixture {
+                 }
+                 sample_rest(smpl.get(), result, n_draft + 1);
+                 counts[result].second++;
++                for (size_t p = 0; p < n_draft + 1; ++p) {
++                    pos_counts[p][p < result.size() ? result[p] : LLAMA_TOKEN_NULL].second++;
++                }
+             }
+         }
+-        return compare(counts);
++        double score = compare(counts);
++        for (size_t p = 0; p < n_draft + 1; ++p) {
++            score = std::max(score, compare(pos_counts[p]));
++        }
++        return score;
+     }
+ 
+     // what is left of position i after the filters, without history
+@@ -276,7 +288,7 @@ static dist_t random_q(int kind, const dist_t & p, std::mt19937 & rng) {
+     return q;
+ }
+ 
+-static const char * TABLES[] = { "", "default", "1:0.7@3.5", "1:0.8@3.5;2:0.75@3.5;3:0.45@3.5", "1:0.3@1e9" };
++static const char * TABLES[] = { "", "default", "1:0.7@3.5", "1:0.8@3.5;2:0.75@3.5;4:0.55@3.5;7:0.4@2.5", "1:0.3@1e9" };
+ 
+ static const int TOP_K = 16;
+ 
+@@ -394,6 +406,77 @@ static void test_walk() {
+     }
+     assert(n_greedy > 1000 && n_drawn > 1000);
+ 
++    // verify every row of the default table across 8 positions (rows at pos 1, 2, 4, 7)
++    {
++        const auto def_table = common_speculative_parse_temp_table("default");
++        assert(def_table.size() == 4 && def_table[0].pos == 1 && def_table[1].pos == 2 && def_table[2].pos == 4 && def_table[3].pos == 7);
++        int def_drawn[8]  = {};
++        int def_greedy[8] = {};
++        for (int trial = 0; trial < 2000; ++trial) {
++            const int n = 8;
++            std::vector<float> lattice;
++            for (int i = 0; i < n; ++i) {
++                std::vector<float> ids(TOP_K);
++                std::iota(ids.begin(), ids.end(), 0.0f);
++                std::shuffle(ids.begin(), ids.end(), rng);
++                lattice.insert(lattice.end(), ids.begin(), ids.end());
++                for (int k = 0; k < TOP_K*TOP_K; ++k) {
++                    lattice.push_back(uniform(rng, -6.0f, 6.0f));
++                }
++                // boost one candidate in 30% of rows so gaps above 5.0 (row 1 greedy cutoff) are also well covered
++                if (uniform(rng) < 0.3f) {
++                    const int pick = (int) (rng() % TOP_K);
++                    for (int a = 0; a < TOP_K; ++a) {
++                        lattice[lattice.size() - TOP_K*TOP_K + a*TOP_K + pick] += 8.0f;
++                    }
++                }
++            }
++            const float temp = uniform(rng, 0.5f, 1.5f);
++            llama_tokens draft;
++            std::vector<dist_t> q;
++            common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), n, TOP_K, 0.0f, temp, def_table, &rng, draft, &q);
++            assert((int) draft.size() == n && (int) q.size() == n);
++
++            int prev = 0;
++            for (int i = 0; i < n; ++i) {
++                const float * row = lattice.data() + i*TOP_K*(TOP_K + 1);
++                const float * s   = row + TOP_K + prev*TOP_K;
++                std::vector<float> sorted(s, s + TOP_K);
++                std::sort(sorted.rbegin(), sorted.rend());
++                const float gap = (sorted[0] - sorted[1])/temp;
++                const int   pos = i + 1;
++                float t = 0.0f;
++                if (pos >= 7) {
++                    t = gap < 1.2f ? 0.5f : gap < 2.5f ? 0.3f : 0.0f;
++                } else if (pos >= 4) {
++                    t = gap < 0.5f ? 0.6f : gap < 2.5f ? 0.7f : 0.0f;
++                } else if (pos >= 2) {
++                    t = gap < 0.5f ? 0.7f : gap < 2.5f ? 0.8f : 0.0f;
++                } else {
++                    t = gap < 0.5f ? 0.8f : gap < 2.5f ? 0.9f : gap < 5.0f ? 0.8f : 0.0f;
++                }
++                double sum = 0.0;
++                for (int k = 0; k < TOP_K; ++k) {
++                    sum += t > 0.0f ? std::exp((s[k] - sorted[0])/(t*temp)) : s[k] == sorted[0];
++                }
++                int drawn = -1;
++                for (int k = 0; k < TOP_K; ++k) {
++                    const double want = (t > 0.0f ? std::exp((s[k] - sorted[0])/(t*temp)) : s[k] == sorted[0])/sum;
++                    assert(q[i][k].id == (llama_token) row[k] && std::fabs(q[i][k].p - want) < 1e-5);
++                    if (q[i][k].id == draft[i]) {
++                        drawn = k;
++                    }
++                }
++                assert(drawn >= 0 && q[i][drawn].p > 0.0f);
++                (t > 0.0f ? def_drawn[i] : def_greedy[i])++;
++                prev = drawn;
++            }
++        }
++        for (int i = 0; i < 8; ++i) {
++            assert(def_drawn[i] > 100 && def_greedy[i] > 100);
++        }
++    }
++
+     // the product of both temperatures is 0 as a float: greedy, also with two best candidates
+     {
+         std::vector<float> lattice(TOP_K*(TOP_K + 1), 1.0f);
+@@ -452,7 +535,8 @@ static test_case random_case(const fixture & f, int i, bool use_lattice, std::mt
+     }
+     if (kind == 5) { s.top_k = 4; s.top_p = 0.9f; }
+ 
+-    c.n_draft = 1 + i/7 % 3;
++    static const size_t N_DRAFTS[] = { 1, 2, 3, 4, 7, 8 };
++    c.n_draft = N_DRAFTS[(i / 7) % 6];
+     if (use_lattice) {
+         c.make_draft = random_walk(f, i, c, rng);
+     } else {
+@@ -537,7 +621,7 @@ int main(int argc, char ** argv) {
+ 
+     common_batch batch(ctx.get());
+     for (int i = 0; i < N_POS; ++i) {
+-        batch.add(TOK_A + 3*i, i, 0, true);
++        batch.add(TOK_A + (3*i) % N_LETTERS, i, 0, true);
+     }
+     assert(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+ 
+@@ -589,6 +673,77 @@ int main(int argc, char ** argv) {
+         }
+     }
+ 
++    // high-acceptance 8-draft case with the default table so rows at positions 4 and 7 are hit heavily,
++    // plus negative controls that corrupt q only from position 4 on and only from position 7 on
++    {
++        test_case c;
++        c.n_draft = 8;
++        c.sampling.temp  = 1.0f;
++        c.sampling.top_k = 0;
++        c.sampling.top_p = 1.0f;
++        c.sampling.min_p = 0.0f;
++        c.sampling.ignore_eos = true;
++        for (llama_token id = 0; id < TOK_A + N_LETTERS; ++id) {
++            const float bias = id == TOK_A ? 0.35f : id == TOK_A + 1 ? 0.0f : id == TOK_A + 2 ? -0.6f : -INFINITY;
++            c.sampling.logit_bias.push_back({ id, bias });
++        }
++
++        // build a deterministic 8-row lattice whose scores match the target log-probs so drafts accept past pos 4 and pos 7,
++        // with a gap < 0.5 between top-1 and top-2 so default's rows 1:, 2:, 4:, and 7: all draw at sharper temperatures
++        std::vector<float> lattice;
++        std::vector<dist_t> p_pos(c.n_draft);
++        for (size_t i = 0; i < c.n_draft; ++i) {
++            p_pos[i] = f.target(c.sampling, (int) i);
++            for (int k = 0; k < TOP_K; ++k) {
++                lattice.push_back((float) (TOK_A + k));
++            }
++            for (int a = 0; a < TOP_K; ++a) {
++                for (int k = 0; k < TOP_K; ++k) {
++                    float s = -12.0f;
++                    for (const auto & e : p_pos[i]) {
++                        if (e.id == TOK_A + k && e.p > 0.0f) {
++                            s = std::log(e.p);
++                        }
++                    }
++                    lattice.push_back(s);
++                }
++            }
++        }
++        const auto def_table = common_speculative_parse_temp_table("default");
++        const int  n         = (int) c.n_draft;
++
++        // exact q from default table: must pass with high acceptance reaching pos 4..8
++        c.make_draft = [=](std::mt19937 & r, llama_tokens & draft, std::vector<dist_t> & q) {
++            common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), n, TOP_K, 0.0f, 1.0f, def_table, &r, draft, &q);
++        };
++        double n_accepted = 0.0;
++        int    n_after_eog = 0;
++        const double score_ok = f.run(c, n_trials, n_accepted, n_after_eog);
++        printf("default table 8 drafts: accepted %.2f, score %5.2f, tokens after the end %d%s\n",
++               n_accepted, score_ok, n_after_eog, (score_ok < 5.0 && n_after_eog == 0 && n_accepted >= 5.0) ? "" : "  FAILED");
++        if (score_ok >= 5.0 || n_after_eog != 0 || n_accepted < 5.0) {
++            n_failed++;
++        }
++
++        // negative controls: report temp-1.0 q instead of default's sharpened q starting at pos 4 (idx 3) and pos 7 (idx 6)
++        for (const int bad_from : { 3, 6 }) {
++            c.make_draft = [=](std::mt19937 & r, llama_tokens & draft, std::vector<dist_t> & q) {
++                common_speculative_walk_lattice(lattice.data(), TOP_K*(TOP_K + 1), n, TOP_K, 0.0f, 1.0f, def_table, &r, draft, &q);
++                for (int k = bad_from; k < n; ++k) {
++                    q[k] = p_pos[k];
++                }
++            };
++            double nc_acc = 0.0;
++            int    nc_eog = 0;
++            const double nc_score = f.run(c, n_trials, nc_acc, nc_eog);
++            printf("wrong q on purpose from pos %d on (default table vs temp 1.0): score %.1f%s\n",
++                   bad_from + 1, nc_score, nc_score >= 8.0 ? "" : "  FAILED");
++            if (nc_score < 8.0) {
++                n_failed++;
++            }
++        }
++    }
++
+     printf("%d cases, highest score %.2f, tokens after the end %d, failed %d\n", 2*n_cases, score_max, n_eog, n_failed);
+ 
+     llama_backend_free();
+-- 
+2.56.1
+

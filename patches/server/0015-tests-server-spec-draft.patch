@@ -1,0 +1,812 @@
+From 501ab9125c029becaaa0377b23d564d6e1cf31b4 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:23:27 -0800
+Subject: [PATCH] tests: add CPU server tests for sampled-draft resume RNG and
+ temp-table warnings
+
+Add standalone test-server-spec-draft covering:
+- common_speculative_begin(..., resume=true) preserving the DFlash2 draft RNG
+  stream across a pause while resume=false resets for a new request;
+- real server unified-KV preemption pause/resume continuing the draft RNG
+  stream without reseeding (atomic post_tasks on a synthetic fair-coin
+  target+DFlash2 pair with p == q == 1/6);
+- startup warnings when --spec-draft-temp-table is given but unused (greedy
+  sampling, ngram-simple, draft-simple, no drafter, or --spec-draft-p-min > 0),
+  silence when active, and help text noting Glimmer 1.5 at temperature 1.
+
+Assisted-by: Gemini 4 Neon
+---
+ tests/CMakeLists.txt             |   3 +
+ tests/test-server-spec-draft.cpp | 766 +++++++++++++++++++++++++++++++
+ 2 files changed, 769 insertions(+)
+ create mode 100644 tests/test-server-spec-draft.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ea5e6da57..0fd86e708 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -198,6 +198,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-server-component.cpp  LABEL behavior)
+     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+     target_link_libraries(test-server-component PRIVATE server-context)
++    llama_build_and_test(test-server-spec-draft.cpp  LABEL behavior)
++    target_include_directories(test-server-spec-draft PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
++    target_link_libraries(test-server-spec-draft PRIVATE server-context)
+     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
+ 
+     if (NOT GGML_BACKEND_DL)
+diff --git a/tests/test-server-spec-draft.cpp b/tests/test-server-spec-draft.cpp
+new file mode 100644
+index 000000000..a7a863fb5
+--- /dev/null
++++ b/tests/test-server-spec-draft.cpp
+@@ -0,0 +1,766 @@
++// CPU server-context integration tests for sampled DFlash2 drafts:
++// - Test 1: common_speculative_begin(..., resume=true) preserves the draft RNG stream across a pause,
++//   while resume=false resets it for a new request on the same slot.
++// - Test 2: Real server unified-KV preemption pause/resume continues the draft RNG stream without reseeding
++//   (verified on a synthetic fair-coin target+DFlash2 pair where p == q == 1/6, 100% draft acceptance).
++// - Test 3: Server startup warns when --spec-draft-temp-table is given but unused (greedy sampling, another
++//   drafter, or --spec-draft-p-min > 0), stays silent when active, and help mentions Glimmer 1.5 at temperature 1.
++
++#include "arg.h"
++#include "common.h"
++#include "ggml-cpp.h"
++#include "ggml.h"
++#include "gguf.h"
++#include "llama-cpp.h"
++#include "llama.h"
++#include "log.h"
++#include "server-context.h"
++#include "server-queue.h"
++#include "server-task.h"
++#include "speculative.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <memory>
++#include <random>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t T_N_VOCAB   = 8;
++constexpr uint32_t T_N_EMBD    = 64;
++constexpr uint32_t T_N_HEAD    = 4;
++constexpr uint32_t T_N_HEAD_KV = 2;
++constexpr uint32_t T_N_FF      = 96;
++constexpr uint32_t T_N_LAYER   = 2;
++constexpr uint32_t T_N_SWA     = 64;
++constexpr uint32_t T_N_CTX     = 512;
++
++constexpr uint32_t D_N_LAYER     = 1;
++constexpr uint32_t D_BLOCK_SIZE  = 8;
++constexpr uint32_t D_RANK        = 8;
++constexpr uint32_t D_TOP_K       = 6; // 6 * 7 = 42 <= T_N_EMBD (64)
++constexpr uint32_t D_CONV_KERNEL = 2;
++constexpr uint32_t D_CONV_GROUP  = 16;
++
++constexpr llama_token TOK_BOS  = 1;
++constexpr llama_token TOK_EOS  = 2;
++constexpr llama_token TOK_MASK = 3;
++
++[[noreturn]] void fail(const std::string & msg) {
++    fprintf(stderr, "FAIL: %s\n", msg.c_str());
++    std::exit(1);
++}
++
++#define CHECK(cond, ...) \
++    do { \
++        if (!(cond)) { \
++            char _buf[512]; \
++            snprintf(_buf, sizeof(_buf), __VA_ARGS__); \
++            fail(std::string(#cond) + " : " + _buf); \
++        } \
++    } while (0)
++
++struct gguf_builder {
++    gguf_context_ptr gctx;
++    std::vector<ggml_context_ptr> ctxs;
++    std::mt19937 rng;
++
++    explicit gguf_builder(uint32_t seed)
++        : gctx(gguf_init_empty()), rng(seed) {}
++
++    void add_u32(const std::string & k, uint32_t v)     { gguf_set_val_u32(gctx.get(), k.c_str(), v); }
++    void add_f32(const std::string & k, float v)        { gguf_set_val_f32(gctx.get(), k.c_str(), v); }
++    void add_str(const std::string & k, const char * v) { gguf_set_val_str(gctx.get(), k.c_str(), v); }
++
++    void add_u32_arr(const std::string & k, const std::vector<uint32_t> & v) {
++        gguf_set_arr_data(gctx.get(), k.c_str(), GGUF_TYPE_UINT32, v.data(), v.size());
++    }
++    void add_i32_arr(const std::string & k, const std::vector<int32_t> & v) {
++        gguf_set_arr_data(gctx.get(), k.c_str(), GGUF_TYPE_INT32, v.data(), v.size());
++    }
++    void add_f32_arr(const std::string & k, const std::vector<float> & v) {
++        gguf_set_arr_data(gctx.get(), k.c_str(), GGUF_TYPE_FLOAT32, v.data(), v.size());
++    }
++    void add_str_arr(const std::string & k, const std::vector<std::string> & v) {
++        std::vector<const char *> ptrs(v.size());
++        for (size_t i = 0; i < v.size(); ++i) {
++            ptrs[i] = v[i].c_str();
++        }
++        gguf_set_arr_str(gctx.get(), k.c_str(), ptrs.data(), ptrs.size());
++    }
++
++    void add_vocab(uint32_t n_vocab) {
++        std::vector<std::string> toks(n_vocab);
++        std::vector<float> scores(n_vocab, 0.0f);
++        std::vector<int32_t> ttypes(n_vocab, 1); // LLAMA_TOKEN_TYPE_NORMAL
++        for (uint32_t i = 0; i < n_vocab; ++i) {
++            toks[i] = "t" + std::to_string(i);
++        }
++        toks[TOK_BOS]  = "<bos>";
++        toks[TOK_EOS]  = "<eos>";
++        toks[TOK_MASK] = "<mask>";
++        ttypes[TOK_BOS]  = 3; // CONTROL
++        ttypes[TOK_EOS]  = 3; // CONTROL
++        ttypes[TOK_MASK] = 3; // CONTROL
++
++        add_str("tokenizer.ggml.model", "llama");
++        add_str_arr("tokenizer.ggml.tokens", toks);
++        add_f32_arr("tokenizer.ggml.scores", scores);
++        add_i32_arr("tokenizer.ggml.token_type", ttypes);
++        add_u32("tokenizer.ggml.bos_token_id", TOK_BOS);
++        add_u32("tokenizer.ggml.eos_token_id", TOK_EOS);
++        add_u32("tokenizer.ggml.mask_token_id", TOK_MASK);
++        gguf_set_val_bool(gctx.get(), "tokenizer.ggml.add_bos_token", false);
++        gguf_set_val_bool(gctx.get(), "tokenizer.ggml.add_eos_token", false);
++    }
++
++    void add_tensor_fill(const std::string & name, const std::vector<int64_t> & ne, const std::function<float(size_t)> & fn) {
++        size_t n_elem = 1;
++        for (int64_t d : ne) {
++            n_elem *= (size_t) d;
++        }
++        const size_t mem_sz = ggml_tensor_overhead() + n_elem * sizeof(float) + 1024;
++        ggml_init_params ip = { mem_sz, nullptr, false };
++        ggml_context_ptr ctx(ggml_init(ip));
++        CHECK(ctx != nullptr, "ggml_init failed");
++
++        ggml_tensor * t = nullptr;
++        if (ne.size() == 1) {
++            t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, ne[0]);
++        } else if (ne.size() == 2) {
++            t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne[0], ne[1]);
++        } else if (ne.size() == 3) {
++            t = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        } else {
++            fail("unsupported tensor rank");
++        }
++        ggml_set_name(t, name.c_str());
++
++        float * data = (float *) t->data;
++        for (size_t i = 0; i < n_elem; ++i) {
++            data[i] = fn(i);
++        }
++
++        gguf_add_tensor(gctx.get(), t);
++        ctxs.push_back(std::move(ctx));
++    }
++
++    void add_tensor(const std::string & name, const std::vector<int64_t> & ne, bool is_norm = false) {
++        std::normal_distribution<float> dist(is_norm ? 1.0f : 0.0f, is_norm ? 0.05f : 0.15f);
++        add_tensor_fill(name, ne, [&](size_t) { return dist(rng); });
++    }
++
++    void write(const std::string & path) {
++        CHECK(gguf_write_to_file(gctx.get(), path.c_str(), false), "gguf_write_to_file failed: %s", path.c_str());
++    }
++};
++
++static void write_tiny_glimmer_gguf(const std::string & path, uint32_t seed) {
++    gguf_builder b(seed);
++    const std::string a = "muse-glimmer";
++    auto kv = [&](const char * suffix) { return a + "." + suffix; };
++
++    b.add_str("general.architecture", a.c_str());
++    b.add_str("general.name", "tiny-glimmer-test");
++    b.add_u32(kv("vocab_size"),                       T_N_VOCAB);
++    b.add_u32(kv("context_length"),                   T_N_CTX);
++    b.add_u32(kv("embedding_length"),                 T_N_EMBD);
++    b.add_u32(kv("block_count"),                      T_N_LAYER);
++    b.add_u32(kv("feed_forward_length"),              T_N_FF);
++    b.add_u32(kv("attention.head_count"),             T_N_HEAD);
++    b.add_u32(kv("attention.head_count_kv"),          T_N_HEAD_KV);
++    b.add_f32(kv("attention.layer_norm_rms_epsilon"), 1e-5f);
++    b.add_u32(kv("attention.sliding_window"),         T_N_SWA);
++    b.add_u32_arr(kv("attention.sliding_window_pattern"), { 0u, 1u });
++    b.add_f32(kv("logit_scale"),                      1.0f);
++    b.add_f32(kv("final_logit_softcapping"),          30.0f);
++    b.add_f32(kv("rope.freq_base"),                   10000.0f);
++    b.add_f32(kv("rope.freq_base_swa"),               10000.0f);
++    b.add_vocab(T_N_VOCAB);
++
++    const int64_t head_dim = T_N_EMBD / T_N_HEAD;
++    const int64_t kv_dim   = head_dim * T_N_HEAD_KV;
++
++    b.add_tensor("token_embd.weight",  { T_N_EMBD, T_N_VOCAB });
++    b.add_tensor("output_norm.weight", { T_N_EMBD }, true);
++    b.add_tensor("output.weight",      { T_N_EMBD, T_N_VOCAB });
++
++    for (uint32_t i = 0; i < T_N_LAYER; ++i) {
++        const std::string p = "blk." + std::to_string(i) + ".";
++        b.add_tensor(p + "attn_norm.weight",           { T_N_EMBD }, true);
++        b.add_tensor(p + "post_attention_norm.weight", { T_N_EMBD }, true);
++        b.add_tensor(p + "attn_q.weight",              { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "attn_k.weight",              { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_v.weight",              { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_output.weight",         { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "attn_q_norm.weight",         { head_dim }, true);
++        b.add_tensor(p + "attn_k_norm.weight",         { head_dim }, true);
++        b.add_tensor(p + "attn_gate.weight",           { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "ffn_norm.weight",            { T_N_EMBD }, true);
++        b.add_tensor(p + "post_ffw_norm.weight",       { T_N_EMBD }, true);
++        b.add_tensor(p + "ffn_gate.weight",            { T_N_EMBD, T_N_FF });
++        b.add_tensor(p + "ffn_down.weight",            { T_N_FF, T_N_EMBD });
++        b.add_tensor(p + "ffn_up.weight",              { T_N_EMBD, T_N_FF });
++    }
++
++    b.write(path);
++}
++
++static void write_tiny_dflash2_gguf(const std::string & path, uint32_t seed) {
++    gguf_builder b(seed);
++    const std::string a = "dflash";
++    auto kv = [&](const char * suffix) { return a + "." + suffix; };
++
++    b.add_str("general.architecture", a.c_str());
++    b.add_str("general.name", "tiny-dflash2-test");
++    b.add_u32(kv("vocab_size"),                       T_N_VOCAB);
++    b.add_u32(kv("context_length"),                   T_N_CTX);
++    b.add_u32(kv("embedding_length"),                 T_N_EMBD);
++    b.add_u32(kv("block_count"),                      D_N_LAYER);
++    b.add_u32(kv("feed_forward_length"),              T_N_FF);
++    b.add_u32(kv("attention.head_count"),             T_N_HEAD);
++    b.add_u32(kv("attention.head_count_kv"),          T_N_HEAD_KV);
++    b.add_f32(kv("attention.layer_norm_rms_epsilon"), 1e-5f);
++    b.add_f32(kv("rope.freq_base"),                   10000.0f);
++    b.add_u32(kv("block_size"),                       D_BLOCK_SIZE);
++    b.add_u32(kv("conv_kernel_size"),                 D_CONV_KERNEL);
++    b.add_u32(kv("conv_group_size"),                  D_CONV_GROUP);
++    b.add_u32(kv("selector_rank"),                    D_RANK);
++    b.add_u32(kv("selector_top_k"),                   D_TOP_K);
++    b.add_i32_arr(kv("target_layers"),                { 0, 1 });
++    b.add_vocab(T_N_VOCAB);
++
++    const int64_t head_dim = T_N_EMBD / T_N_HEAD;
++    const int64_t kv_dim   = head_dim * T_N_HEAD_KV;
++    const int64_t n_embd_enc = 2 * T_N_EMBD;
++    const int64_t conv_proj  = 2 * D_CONV_KERNEL * (T_N_EMBD / D_CONV_GROUP);
++
++    b.add_tensor("fc.weight",                   { n_embd_enc, T_N_EMBD });
++    b.add_tensor("enc.output_norm.weight",      { T_N_EMBD }, true);
++    b.add_tensor("output_norm.weight",          { T_N_EMBD }, true);
++    b.add_tensor("selector_predecessor.weight", { D_RANK, T_N_VOCAB });
++    b.add_tensor("selector_successor.weight",   { D_RANK, T_N_VOCAB });
++    b.add_tensor("selector_hidden.weight",      { T_N_EMBD, D_RANK });
++
++    for (uint32_t i = 0; i < D_N_LAYER; ++i) {
++        const std::string p = "blk." + std::to_string(i) + ".";
++        b.add_tensor(p + "attn_norm.weight",      { T_N_EMBD }, true);
++        b.add_tensor(p + "attn_q.weight",         { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "attn_k.weight",         { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_v.weight",         { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_output.weight",    { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "ffn_norm.weight",       { T_N_EMBD }, true);
++        b.add_tensor(p + "ffn_gate.weight",       { T_N_EMBD, T_N_FF });
++        b.add_tensor(p + "ffn_down.weight",       { T_N_FF, T_N_EMBD });
++        b.add_tensor(p + "ffn_up.weight",         { T_N_EMBD, T_N_FF });
++        b.add_tensor(p + "attn_conv_base",        { T_N_EMBD, D_CONV_KERNEL, 2 });
++        b.add_tensor(p + "attn_conv_proj.weight", { T_N_EMBD, conv_proj });
++        b.add_tensor(p + "ffn_conv_base",         { T_N_EMBD, D_CONV_KERNEL, 2 });
++        b.add_tensor(p + "ffn_conv_proj.weight",  { T_N_EMBD, conv_proj });
++    }
++
++    b.write(path);
++}
++
++// Synthetic fair-coin target + DFlash2 pair:
++// - residual stream stays [1, ..., 1], output.weight is 0 for the 6 non-EOS tokens and -1 for TOK_EOS (logit -30)
++// - DFlash2 selector weights are all 0, so top_k=6 picks the 6 non-EOS tokens with equal score 0
++// - therefore p == q == 1/6 uniformly on {0, 1, 3, 4, 5, 6}, giving 100% draft acceptance on every step
++static void write_fair_coin_ggufs(const std::string & tgt_path, const std::string & dft_path) {
++    constexpr uint32_t FC_VOCAB = 7; // {0, 1=BOS, 2=EOS, 3=MASK, 4, 5, 6} -> 6 non-EOS tokens == D_TOP_K
++
++    const int64_t head_dim = T_N_EMBD / T_N_HEAD;
++    const int64_t kv_dim   = head_dim * T_N_HEAD_KV;
++    auto zero = [](size_t) { return 0.0f; };
++    auto ones = [](size_t) { return 1.0f; };
++
++    {
++        gguf_builder b(1);
++        const std::string a = "muse-glimmer";
++        auto kv = [&](const char * suffix) { return a + "." + suffix; };
++
++        b.add_str("general.architecture", a.c_str());
++        b.add_str("general.name", "fair-coin-glimmer");
++        b.add_u32(kv("vocab_size"),                       FC_VOCAB);
++        b.add_u32(kv("context_length"),                   T_N_CTX);
++        b.add_u32(kv("embedding_length"),                 T_N_EMBD);
++        b.add_u32(kv("block_count"),                      T_N_LAYER);
++        b.add_u32(kv("feed_forward_length"),              T_N_FF);
++        b.add_u32(kv("attention.head_count"),             T_N_HEAD);
++        b.add_u32(kv("attention.head_count_kv"),          T_N_HEAD_KV);
++        b.add_f32(kv("attention.layer_norm_rms_epsilon"), 1e-5f);
++        b.add_u32(kv("attention.sliding_window"),         T_N_SWA);
++        b.add_u32_arr(kv("attention.sliding_window_pattern"), { 0u, 1u });
++        b.add_f32(kv("logit_scale"),                      1.0f);
++        b.add_f32(kv("final_logit_softcapping"),          30.0f);
++        b.add_f32(kv("rope.freq_base"),                   10000.0f);
++        b.add_f32(kv("rope.freq_base_swa"),               10000.0f);
++        b.add_vocab(FC_VOCAB);
++
++        b.add_tensor_fill("token_embd.weight",  { T_N_EMBD, FC_VOCAB }, ones);
++        b.add_tensor_fill("output_norm.weight", { T_N_EMBD }, ones);
++        b.add_tensor_fill("output.weight",      { T_N_EMBD, FC_VOCAB }, [](size_t idx) {
++            const size_t tok = idx / T_N_EMBD;
++            return tok == (size_t) TOK_EOS ? -1.0f : 0.0f;
++        });
++
++        for (uint32_t i = 0; i < T_N_LAYER; ++i) {
++            const std::string p = "blk." + std::to_string(i) + ".";
++            b.add_tensor_fill(p + "attn_norm.weight",           { T_N_EMBD }, ones);
++            b.add_tensor_fill(p + "post_attention_norm.weight", { T_N_EMBD }, ones);
++            b.add_tensor_fill(p + "attn_q.weight",              { T_N_EMBD, T_N_EMBD }, zero);
++            b.add_tensor_fill(p + "attn_k.weight",              { T_N_EMBD, kv_dim }, zero);
++            b.add_tensor_fill(p + "attn_v.weight",              { T_N_EMBD, kv_dim }, zero);
++            b.add_tensor_fill(p + "attn_output.weight",         { T_N_EMBD, T_N_EMBD }, zero);
++            b.add_tensor_fill(p + "attn_q_norm.weight",         { head_dim }, ones);
++            b.add_tensor_fill(p + "attn_k_norm.weight",         { head_dim }, ones);
++            b.add_tensor_fill(p + "attn_gate.weight",           { T_N_EMBD, T_N_EMBD }, zero);
++            b.add_tensor_fill(p + "ffn_norm.weight",            { T_N_EMBD }, ones);
++            b.add_tensor_fill(p + "post_ffw_norm.weight",       { T_N_EMBD }, ones);
++            b.add_tensor_fill(p + "ffn_gate.weight",            { T_N_EMBD, T_N_FF }, zero);
++            b.add_tensor_fill(p + "ffn_down.weight",            { T_N_FF, T_N_EMBD }, zero);
++            b.add_tensor_fill(p + "ffn_up.weight",              { T_N_EMBD, T_N_FF }, zero);
++        }
++        b.write(tgt_path);
++    }
++
++    {
++        gguf_builder b(2);
++        const std::string a = "dflash";
++        auto kv = [&](const char * suffix) { return a + "." + suffix; };
++
++        b.add_str("general.architecture", a.c_str());
++        b.add_str("general.name", "fair-coin-dflash2");
++        b.add_u32(kv("vocab_size"),                       FC_VOCAB);
++        b.add_u32(kv("context_length"),                   T_N_CTX);
++        b.add_u32(kv("embedding_length"),                 T_N_EMBD);
++        b.add_u32(kv("block_count"),                      D_N_LAYER);
++        b.add_u32(kv("feed_forward_length"),              T_N_FF);
++        b.add_u32(kv("attention.head_count"),             T_N_HEAD);
++        b.add_u32(kv("attention.head_count_kv"),          T_N_HEAD_KV);
++        b.add_f32(kv("attention.layer_norm_rms_epsilon"), 1e-5f);
++        b.add_f32(kv("rope.freq_base"),                   10000.0f);
++        b.add_u32(kv("block_size"),                       D_BLOCK_SIZE);
++        b.add_u32(kv("conv_kernel_size"),                 D_CONV_KERNEL);
++        b.add_u32(kv("conv_group_size"),                  D_CONV_GROUP);
++        b.add_u32(kv("selector_rank"),                    D_RANK);
++        b.add_u32(kv("selector_top_k"),                   D_TOP_K);
++        b.add_i32_arr(kv("target_layers"),                { 0, 1 });
++        b.add_vocab(FC_VOCAB);
++
++        const int64_t n_embd_enc = 2 * T_N_EMBD;
++        const int64_t conv_proj  = 2 * D_CONV_KERNEL * (T_N_EMBD / D_CONV_GROUP);
++
++        b.add_tensor_fill("fc.weight",                   { n_embd_enc, T_N_EMBD }, zero);
++        b.add_tensor_fill("enc.output_norm.weight",      { T_N_EMBD }, ones);
++        b.add_tensor_fill("output_norm.weight",          { T_N_EMBD }, ones);
++        b.add_tensor_fill("selector_predecessor.weight", { D_RANK, FC_VOCAB }, zero);
++        b.add_tensor_fill("selector_successor.weight",   { D_RANK, FC_VOCAB }, zero);
++        b.add_tensor_fill("selector_hidden.weight",      { T_N_EMBD, D_RANK }, zero);
++
++        for (uint32_t i = 0; i < D_N_LAYER; ++i) {
++            const std::string p = "blk." + std::to_string(i) + ".";
++            b.add_tensor_fill(p + "attn_norm.weight",      { T_N_EMBD }, ones);
++            b.add_tensor_fill(p + "attn_q.weight",         { T_N_EMBD, T_N_EMBD }, zero);
++            b.add_tensor_fill(p + "attn_k.weight",         { T_N_EMBD, kv_dim }, zero);
++            b.add_tensor_fill(p + "attn_v.weight",         { T_N_EMBD, kv_dim }, zero);
++            b.add_tensor_fill(p + "attn_output.weight",    { T_N_EMBD, T_N_EMBD }, zero);
++            b.add_tensor_fill(p + "ffn_norm.weight",       { T_N_EMBD }, ones);
++            b.add_tensor_fill(p + "ffn_gate.weight",       { T_N_EMBD, T_N_FF }, zero);
++            b.add_tensor_fill(p + "ffn_down.weight",       { T_N_FF, T_N_EMBD }, zero);
++            b.add_tensor_fill(p + "ffn_up.weight",         { T_N_EMBD, T_N_FF }, zero);
++            b.add_tensor_fill(p + "attn_conv_base",        { T_N_EMBD, D_CONV_KERNEL, 2 }, zero);
++            b.add_tensor_fill(p + "attn_conv_proj.weight", { T_N_EMBD, conv_proj }, zero);
++            b.add_tensor_fill(p + "ffn_conv_base",         { T_N_EMBD, D_CONV_KERNEL, 2 }, zero);
++            b.add_tensor_fill(p + "ffn_conv_proj.weight",  { T_N_EMBD, conv_proj }, zero);
++        }
++        b.write(dft_path);
++    }
++}
++
++static std::string read_file_text(const std::string & path) {
++    std::ifstream in(path);
++    std::ostringstream ss;
++    ss << in.rdbuf();
++    return ss.str();
++}
++
++static common_params make_server_params(
++        const std::string & tgt_path,
++        const std::string & dft_path,
++        int32_t n_parallel,
++        bool probabilistic,
++        bool kv_unified,
++        int32_t n_batch = 128,
++        int32_t n_ubatch = 128) {
++    common_params p;
++    p.model.path = tgt_path;
++    p.n_gpu_layers = 0;
++    p.n_parallel = n_parallel;
++    p.n_ctx = n_parallel * (int32_t) T_N_CTX;
++    p.n_batch = n_batch;
++    p.n_ubatch = n_ubatch;
++    p.kv_unified = kv_unified;
++    p.ctx_shift = false;
++    p.cpuparams.n_threads = 2;
++    p.cpuparams_batch.n_threads = 2;
++    p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
++    p.speculative.draft.mparams.path = dft_path;
++    p.speculative.draft.n_gpu_layers = 0;
++    p.speculative.draft.n_max = D_BLOCK_SIZE - 1;
++    p.speculative.draft.n_min = 0;
++    p.speculative.draft.probabilistic = probabilistic;
++    p.speculative.draft.cpuparams.n_threads = 2;
++    p.speculative.draft.cpuparams_batch.n_threads = 2;
++    return p;
++}
++
++static server_task make_cmpl_task(
++        int id,
++        const llama_tokens & prompt,
++        int32_t n_predict,
++        float temp,
++        uint32_t seed) {
++    server_task t(SERVER_TASK_TYPE_COMPLETION);
++    t.id = id;
++    t.id_slot = -1;
++    t.tokens = server_tokens(prompt, false);
++    t.params.n_predict = n_predict;
++    t.params.stream = false;
++    t.params.return_tokens = true;
++    t.params.cache_prompt = true;
++    t.params.sampling.temp = temp;
++    t.params.sampling.seed = seed;
++    t.params.sampling.top_k = 40;
++    t.params.sampling.top_p = 1.0f;
++    t.params.sampling.min_p = 0.0f;
++    return t;
++}
++
++struct running_server {
++    server_context srv;
++    std::thread th;
++    bool running = false;
++
++    bool start(common_params & params) {
++        if (!srv.load_model(params)) {
++            return false;
++        }
++        th = std::thread([this]() { srv.start_loop(); });
++        running = true;
++        return true;
++    }
++
++    ~running_server() {
++        stop();
++    }
++
++    void stop() {
++        if (running) {
++            srv.terminate();
++            if (th.joinable()) {
++                th.join();
++            }
++            running = false;
++        }
++    }
++};
++
++static void check_begin_resume_stream(const std::string & tgt_path, const std::string & dft_path, const llama_tokens & prompt) {
++    common_params p = make_server_params(tgt_path, dft_path, 1, /*probabilistic=*/true, /*kv_unified=*/false);
++    auto init = common_init_from_params(p);
++    CHECK(init && init->model() && init->context(), "failed to init target for resume stream test");
++
++    common_params p_dft = common_base_params_to_speculative(p);
++    auto spec_init = common_speculative_init_from_params(p_dft, init->model(), init->context());
++    CHECK(spec_init && spec_init->model() && spec_init->context(), "failed to init draft for resume stream test");
++
++    p.speculative.draft.ctx_tgt = init->context();
++    p.speculative.draft.ctx_dft = spec_init->context();
++    common_speculative_ptr spec(common_speculative_init(p.speculative, 1));
++    CHECK(spec != nullptr, "common_speculative_init failed");
++
++    common_batch batch(init->context());
++    for (size_t i = 0; i < prompt.size(); ++i) {
++        batch.add(prompt[i], (llama_pos) i, 0, i + 1 == prompt.size());
++    }
++    CHECK(llama_process(init->context(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "target prefill failed");
++    CHECK(common_speculative_process(spec.get(), batch), "speculative process failed");
++
++    const llama_pos   pos0    = (llama_pos) prompt.size();
++    const llama_token id_last = prompt.back();
++    const uint32_t    seed    = 42;
++
++    auto run_draft = [&](llama_tokens & out_toks) {
++        out_toks.clear();
++        std::vector<std::vector<llama_token_data>> q;
++        auto & dp = common_speculative_get_draft_params(spec.get(), 0);
++        dp = {};
++        dp.drafting = true;
++        dp.n_max    = D_BLOCK_SIZE - 1;
++        dp.pos0     = pos0;
++        dp.id_last  = id_last;
++        dp.prompt   = &prompt;
++        dp.result   = &out_toks;
++        dp.result_q = &q;
++        dp.temp     = 1.0f;
++        dp.seed     = seed;
++        common_speculative_draft(spec.get());
++        CHECK(llama_memory_seq_rm(llama_get_memory(spec_init->context()), 0, pos0, -1), "seq_rm after draft failed");
++    };
++
++    // Uninterrupted reference: begin(new), draft 1, draft 2
++    llama_tokens s1_ref, s2_ref;
++    common_speculative_begin(spec.get(), 0, prompt, /*resume=*/false);
++    run_draft(s1_ref);
++    run_draft(s2_ref);
++    CHECK(!s1_ref.empty() && !s2_ref.empty(), "expected non-empty drafts");
++    CHECK(s1_ref != s2_ref, "expected distinct consecutive draws");
++
++    // Pause and resume: begin(new), draft 1, begin(resume=true), draft 2 -> must match s2_ref, not repeat s1_ref
++    llama_tokens s1_res, s2_res;
++    common_speculative_begin(spec.get(), 0, prompt, /*resume=*/false);
++    run_draft(s1_res);
++    CHECK(s1_res == s1_ref, "first draft after fresh begin mismatch");
++
++    common_speculative_begin(spec.get(), 0, prompt, /*resume=*/true);
++    run_draft(s2_res);
++    CHECK(s2_res == s2_ref, "draft after resume did not continue random stream");
++
++    // New request on the same seq_id: begin(resume=false) must reseed and match s1_ref again
++    llama_tokens s1_new;
++    common_speculative_begin(spec.get(), 0, prompt, /*resume=*/false);
++    run_draft(s1_new);
++    CHECK(s1_new == s1_ref, "new request after resume did not reset RNG");
++}
++
++} // namespace
++
++int main() {
++    ggml_backend_load_all();
++
++    char tmpl[] = "/tmp/test-server-spec-draft-XXXXXX";
++    char * dir_c = mkdtemp(tmpl);
++    CHECK(dir_c != nullptr, "mkdtemp failed");
++    const std::filesystem::path tmp_dir(dir_c);
++    const std::string tgt_path = (tmp_dir / "tiny-glimmer.gguf").string();
++    const std::string dft_path = (tmp_dir / "tiny-dflash2.gguf").string();
++
++    write_tiny_glimmer_gguf(tgt_path, 101);
++    write_tiny_dflash2_gguf(dft_path, 202);
++
++    const llama_tokens prompt_a = { TOK_BOS, 0, 4, 5, 6, 7, 4, 5 };
++
++    //
++    // Test 1: common_speculative_begin(..., resume=true) preserves draft RNG stream
++    //
++    check_begin_resume_stream(tgt_path, dft_path, prompt_a);
++    fprintf(stderr, "PASS Test 1: common_speculative_begin resume keeps draft RNG going\n");
++
++    //
++    // Test 2: Real server unified-KV preemption pause/resume must continue draft RNG stream (not repeat initial draws)
++    // Uses the fair-coin target+DFlash2 pair where p == q == 1/6 on {0, 1, 3, 4, 5, 6}, so every 7-token draft
++    // accepts 100% and directly exposes the mt19937(seed ^ 0x85ebca6bu) draw slices in generated tokens.
++    // Both tasks are submitted atomically via post_tasks so preemption is deterministic regardless of scheduling.
++    //
++    {
++        const std::string fc_tgt = (tmp_dir / "fair-coin-glimmer.gguf").string();
++        const std::string fc_dft = (tmp_dir / "fair-coin-dflash2.gguf").string();
++        write_fair_coin_ggufs(fc_tgt, fc_dft);
++
++        const std::string preempt_log = (tmp_dir / "preempt.log").string();
++        common_log_set_file(common_log_main(), preempt_log.c_str());
++
++        common_params p = make_server_params(fc_tgt, fc_dft, 2, /*probabilistic=*/true,
++                /*kv_unified=*/true, /*n_batch=*/256, /*n_ubatch=*/256);
++        p.n_ctx              = 256; // unified KV pool = 256: both prompts (120+100=220) fit, growing generation overflows -> preempts req 2
++        p.kv_unified_preempt = true;
++
++        running_server rs;
++        CHECK(rs.start(p), "unified-KV preemption server start failed");
++
++        const llama_tokens long_p1(120, 4);
++        const llama_tokens long_p2(100, 5);
++        const uint32_t     seed2 = 12345;
++
++        // Post both requests atomically so req 1 gets the lower task ID and req 2 gets the higher task ID
++        // (chosen as preemption victim when the unified KV pool fills) without scheduling races.
++        auto rd = rs.srv.get_response_reader();
++        std::vector<server_task> tasks;
++        tasks.push_back(make_cmpl_task(rd.get_new_id(), long_p1, 72, 1.0f, /*seed=*/111));
++        tasks.push_back(make_cmpl_task(rd.get_new_id(), long_p2, 40, 1.0f, /*seed=*/seed2));
++        rd.post_tasks(std::move(tasks));
++
++        auto br = rd.wait_for_all([]() { return false; });
++        CHECK(!br.is_terminated && br.error == nullptr && br.results.size() == 2,
++              "preemption test batch failed");
++        CHECK(br.results[0] && !br.results[0]->is_error(), "preemption test req 1 failed");
++        CHECK(br.results[1] && !br.results[1]->is_error(), "preemption test req 2 failed");
++
++        auto * f2 = dynamic_cast<server_task_result_cmpl_final *>(br.results[1].get());
++        CHECK(f2 != nullptr && f2->tokens.size() == 40, "unexpected req 2 length: %zu", f2 ? f2->tokens.size() : 0);
++        rs.stop();
++
++        common_log_flush(common_log_main());
++        common_log_set_file(common_log_main(), nullptr);
++        const std::string log_text = read_file_text(preempt_log);
++        const size_t resume_pos = log_text.find("recomputed ");
++        CHECK(resume_pos != std::string::npos && log_text.find("resuming the request", resume_pos) != std::string::npos,
++              "expected unified-KV preemption and resume in server log");
++        int n_recomputed = 0;
++        CHECK(sscanf(log_text.c_str() + resume_pos, "recomputed %d tokens, resuming the request", &n_recomputed) == 1,
++              "failed to parse recomputed token count from server log");
++        const int resume_tok_off = n_recomputed - (int) long_p2.size();
++        // slot.prompt holds the recomputed prefix (prompt + tokens[0 .. resume_tok_off-1]);
++        // slot.sampled is tokens[resume_tok_off] (the anchor), so the resumed 7-token draft lands at resume_tok_off + 1.
++        const int resumed_draft_off = resume_tok_off + 1;
++        CHECK(resumed_draft_off >= 17 && resumed_draft_off + 15 <= (int) f2->tokens.size(),
++              "unexpected resume draft offset %d (n_recomputed=%d, generated=%zu)",
++              resumed_draft_off, n_recomputed, f2->tokens.size());
++
++        // Precompute the exact 7-token draw slices from mt19937(seed2 ^ 0x85ebca6bu) for uniform 1/6 on {0,1,3,4,5,6}
++        const llama_token fc_toks[6] = { 0, 1, 3, 4, 5, 6 };
++        std::mt19937 expected_rng(seed2 ^ 0x85ebca6bu);
++        std::vector<llama_tokens> slices(16);
++        for (auto & sl : slices) {
++            sl.resize(7);
++            for (int k = 0; k < 7; ++k) {
++                double u = std::uniform_real_distribution<double>(0.0, 1.0)(expected_rng);
++                int pick = 0;
++                for (int j = 0; j < 6; ++j) {
++                    u -= 1.0 / 6.0;
++                    if (u < 0.0) {
++                        pick = j;
++                        break;
++                    }
++                }
++                sl[k] = fc_toks[pick];
++            }
++        }
++
++        auto match_slice = [&](int tok_off) -> int {
++            const llama_tokens blk(f2->tokens.begin() + tok_off, f2->tokens.begin() + tok_off + 7);
++            for (int idx = 0; idx < (int) slices.size(); ++idx) {
++                if (blk == slices[idx]) {
++                    return idx;
++                }
++            }
++            return -1;
++        };
++
++        // Pre-preemption steps: 7-token drafts at offsets 1 and 9 must match slices 0 and 1
++        CHECK(match_slice(1) == 0, "first draft block before preemption did not match slice 0");
++        CHECK(match_slice(9) == 1, "second draft block before preemption did not match slice 1");
++
++        // Post-resume steps: the first 7-token draft right after resume must continue past slice 1 (never reset to slice 0)
++        const int resumed_slice = match_slice(resumed_draft_off);
++        CHECK(resumed_slice >= 0, "first draft block after resume (offset %d) did not match any expected RNG slice", resumed_draft_off);
++        CHECK(resumed_slice > 1,
++              "draft after resume repeated/rewound RNG stream (got slice %d after slice 1 - reseeded on resume!)",
++              resumed_slice);
++        CHECK(match_slice(resumed_draft_off + 8) == resumed_slice + 1,
++              "second draft block after resume did not advance to slice %d", resumed_slice + 1);
++    }
++    fprintf(stderr, "PASS Test 2: unified-KV preemption resume continues draft RNG stream without reseeding\n");
++
++    //
++    // Test 3: Server warns when --spec-draft-temp-table is given but unused, and help mentions Glimmer 1.5 at temperature 1
++    //
++    {
++        const auto def_table = common_speculative_parse_temp_table("default");
++
++        auto check_table_warning = [&](const char * label, common_params & p, bool expect_warn) {
++            const std::string log_path = (tmp_dir / (std::string("warn-") + label + ".log")).string();
++            common_log_set_file(common_log_main(), log_path.c_str());
++            {
++                server_context srv;
++                CHECK(srv.load_model(p), "load_model failed for temp-table warning case: %s", label);
++            }
++            common_log_flush(common_log_main());
++            common_log_set_file(common_log_main(), nullptr);
++            const std::string txt = read_file_text(log_path);
++            const bool has_warn = txt.find("--spec-draft-temp-table is unused") != std::string::npos;
++            CHECK(has_warn == expect_warn, "case %s: expect_warn=%d got=%d", label, (int) expect_warn, (int) has_warn);
++        };
++
++        // 1) Greedy sampling with DFlash2 -> warns
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*probabilistic=*/false, false);
++            p.speculative.draft.temp_table = def_table;
++            check_table_warning("greedy-dflash2", p, true);
++        }
++        // 2) Another drafter (ngram-simple) with probabilistic -> warns
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*probabilistic=*/true, false);
++            p.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
++            p.speculative.draft.mparams.path.clear();
++            p.speculative.draft.temp_table = def_table;
++            check_table_warning("prob-ngram", p, true);
++        }
++        // 3) Another neural drafter (draft-simple) with probabilistic -> warns
++        {
++            common_params p = make_server_params(tgt_path, tgt_path, 1, /*probabilistic=*/true, false);
++            p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
++            p.speculative.draft.temp_table = def_table;
++            check_table_warning("prob-draft-simple", p, true);
++        }
++        // 4) No drafter + greedy -> warns
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*probabilistic=*/false, false);
++            p.speculative.types.clear();
++            p.speculative.draft.mparams.path.clear();
++            p.speculative.draft.temp_table = def_table;
++            check_table_warning("greedy-none", p, true);
++        }
++        // 5) Probabilistic sampling with DFlash2 and positive --spec-draft-p-min -> warns (server forces greedy)
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*probabilistic=*/true, false);
++            p.speculative.draft.p_min = 0.1f;
++            p.speculative.draft.temp_table = def_table;
++            check_table_warning("prob-dflash2-pmin", p, true);
++        }
++        // 6) Probabilistic sampling with DFlash2 and p_min == 0 -> no warning
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*probabilistic=*/true, false);
++            p.speculative.draft.temp_table = def_table;
++            check_table_warning("prob-dflash2", p, false);
++        }
++
++        // 7) Help text mentions Glimmer 1.5 at temperature 1
++        {
++            common_params p;
++            auto ctx = common_params_parser_init(p, LLAMA_EXAMPLE_SERVER);
++            bool found_opt = false;
++            for (const auto & opt : ctx.options) {
++                for (const char * a : opt.args) {
++                    if (std::strcmp(a, "--spec-draft-temp-table") == 0) {
++                        found_opt = true;
++                        CHECK(opt.help.find("Glimmer 1.5") != std::string::npos,
++                              "help text for --spec-draft-temp-table must mention Glimmer 1.5");
++                        CHECK(opt.help.find("temperature 1") != std::string::npos,
++                              "help text for --spec-draft-temp-table must mention temperature 1");
++                    }
++                }
++            }
++            CHECK(found_opt, "--spec-draft-temp-table option not found in server parser");
++        }
++    }
++    fprintf(stderr, "PASS Test 3: unused --spec-draft-temp-table warnings (incl. p_min > 0) and help text\n");
++
++    std::error_code ec;
++    std::filesystem::remove_all(tmp_dir, ec);
++
++    fprintf(stderr, "ALL SERVER SPEC DRAFT TESTS PASSED\n");
++    return 0;
++}
+-- 
+2.56.1
+
