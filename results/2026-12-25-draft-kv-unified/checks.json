@@ -1,0 +1,78 @@
+{
+ "cache": [
+  {"drafter": "separate", "checkpoints": "default", "shortened_prompt": {"reused": {"tokens": 300, "steps": 60, "drafted": 866, "accepted": 240, "prompt_n": 1}, "fresh": {"tokens": 300, "steps": 60, "drafted": 859, "accepted": 240, "prompt_n": 3951}, "equal_leading_tokens": 300}, "slot_restore": {"original": {"tokens": 300, "steps": 66, "drafted": 973, "accepted": 234, "prompt_n": 40}, "restored": {"tokens": 300, "steps": 65, "drafted": 956, "accepted": 235, "prompt_n": 40}, "equal_leading_tokens": 115}, "server_exit": 0},
+  {"drafter": "joined", "checkpoints": "default", "shortened_prompt": {"reused": {"tokens": 300, "steps": 63, "drafted": 911, "accepted": 237, "prompt_n": 1}, "fresh": {"tokens": 300, "steps": 62, "drafted": 889, "accepted": 238, "prompt_n": 3951}, "equal_leading_tokens": 300}, "slot_restore": {"original": {"tokens": 300, "steps": 66, "drafted": 973, "accepted": 234, "prompt_n": 40}, "restored": {"tokens": 300, "steps": 66, "drafted": 972, "accepted": 234, "prompt_n": 40}, "equal_leading_tokens": 115}, "server_exit": 0, "file_of_the_other_cache_kind": {"tokens": 300, "steps": 83, "drafted": 1224, "accepted": 217, "prompt_n": 40, "equal_leading_tokens": 159, "warning": "draft state does not match the draft context - dropped"}},
+  {"drafter": "separate", "checkpoints": "none", "shortened_prompt": {"reused": {"tokens": 300, "steps": 44, "drafted": 642, "accepted": 256, "prompt_n": 1}, "fresh": {"tokens": 300, "steps": 43, "drafted": 627, "accepted": 257, "prompt_n": 3951}, "equal_leading_tokens": 300}, "slot_restore": {"original": {"tokens": 300, "steps": 54, "drafted": 794, "accepted": 246, "prompt_n": 40}, "restored": {"tokens": 300, "steps": 54, "drafted": 794, "accepted": 246, "prompt_n": 40}, "equal_leading_tokens": 300}, "server_exit": 0},
+  {"drafter": "joined", "checkpoints": "none", "shortened_prompt": {"reused": {"tokens": 300, "steps": 51, "drafted": 731, "accepted": 249, "prompt_n": 1}, "fresh": {"tokens": 300, "steps": 52, "drafted": 763, "accepted": 248, "prompt_n": 3951}, "equal_leading_tokens": 18}, "slot_restore": {"original": {"tokens": 300, "steps": 54, "drafted": 794, "accepted": 246, "prompt_n": 40}, "restored": {"tokens": 300, "steps": 54, "drafted": 794, "accepted": 246, "prompt_n": 40}, "equal_leading_tokens": 300}, "server_exit": 0}
+ ],
+ "running_child": [
+  {"drafter": "separate", "child_tokens": 500, "child_tokens_equal_to_undisturbed_run": 500, "child_pieces_after_the_other_request_began": 490, "cache_shifts": 1, "refused_shifts": 0, "server_exit": 0},
+  {"drafter": "joined", "child_tokens": 500, "child_tokens_equal_to_undisturbed_run": 500, "child_pieces_after_the_other_request_began": 490, "cache_shifts": 0, "refused_shifts": 1, "server_exit": 0}
+ ],
+ "injected_failure": [
+  {"failed": "30th injection of several slots", "rounds": [["error", "error", "error"], ["length", "length", "length"], ["length", "length", "length"]], "health_after": "ok", "server_exit": 0},
+  {"failed": "3rd injection of one slot", "rounds": [["error", "error", "error"], ["length", "length", "length"], ["length", "length", "length"]], "health_after": "ok", "server_exit": 0}
+ ],
+ "secret_words": [
+  {"backend": "HIP", "slots": 2, "slot": 0, "drafts": 198, "drafts_with_own_token_pair": 168, "drafts_with_foreign_token_pair": 0, "own_in_answer": 43, "foreign_in_answer": 0},
+  {"backend": "HIP", "slots": 2, "slot": 1, "drafts": 183, "drafts_with_own_token_pair": 152, "drafts_with_foreign_token_pair": 0, "own_in_answer": 43, "foreign_in_answer": 0},
+  {"backend": "HIP", "slots": 5, "slot": 0, "drafts": 201, "drafts_with_own_token_pair": 162, "drafts_with_foreign_token_pair": 0, "own_in_answer": 44, "foreign_in_answer": 0},
+  {"backend": "HIP", "slots": 5, "slot": 1, "drafts": 211, "drafts_with_own_token_pair": 182, "drafts_with_foreign_token_pair": 0, "own_in_answer": 42, "foreign_in_answer": 0},
+  {"backend": "HIP", "slots": 5, "slot": 2, "drafts": 206, "drafts_with_own_token_pair": 179, "drafts_with_foreign_token_pair": 0, "own_in_answer": 43, "foreign_in_answer": 0},
+  {"backend": "HIP", "slots": 5, "slot": 3, "drafts": 197, "drafts_with_own_token_pair": 172, "drafts_with_foreign_token_pair": 0, "own_in_answer": 42, "foreign_in_answer": 0},
+  {"backend": "HIP", "slots": 5, "slot": 4, "drafts": 226, "drafts_with_own_token_pair": 198, "drafts_with_foreign_token_pair": 0, "own_in_answer": 42, "foreign_in_answer": 0},
+  {"backend": "Vulkan", "slots": 3, "slot": 0, "drafts": 177, "drafts_with_own_token_pair": 154, "drafts_with_foreign_token_pair": 0, "own_in_answer": 42, "foreign_in_answer": 0},
+  {"backend": "Vulkan", "slots": 3, "slot": 1, "drafts": 212, "drafts_with_own_token_pair": 187, "drafts_with_foreign_token_pair": 0, "own_in_answer": 42, "foreign_in_answer": 0},
+  {"backend": "Vulkan", "slots": 3, "slot": 2, "drafts": 245, "drafts_with_own_token_pair": 219, "drafts_with_foreign_token_pair": 0, "own_in_answer": 42, "foreign_in_answer": 0}
+ ],
+ "refused_at_start": [
+  {"types": "draft-dflash,ngram-simple", "added": "", "slots": 5, "drafts": 15, "exit": 1, "message": "--spec-draft-kv-unified: it needs draft-dflash or draft-dflash2 as the only type of speculative decoding"},
+  {"types": "draft-dflash", "added": "--cache-reuse 64", "slots": 5, "drafts": 15, "exit": 1, "message": "--spec-draft-kv-unified: it does not work with --context-shift and --cache-reuse, slots can share the shifted cells"},
+  {"types": "draft-dflash", "added": "--context-shift", "slots": 5, "drafts": 15, "exit": 1, "message": "--spec-draft-kv-unified: it does not work with --context-shift and --cache-reuse, slots can share the shifted cells"},
+  {"types": "draft-dflash", "added": "-ub 79", "slots": 5, "drafts": 15, "exit": 1, "message": "--spec-draft-kv-unified: the drafts of all slots do not fit in the physical batch of the draft context"},
+  {"types": "draft-dflash", "added": "-b 79 -ub 79", "slots": 5, "drafts": 15, "exit": 1, "message": "--spec-draft-kv-unified: the drafts of all slots do not fit in the physical batch of the draft context"},
+  {"types": "draft-dflash", "added": "--spec-draft-n-max 2147483647", "slots": 5, "drafts": 2147483647, "exit": 1, "message": "--spec-draft-kv-unified: the drafts of all slots do not fit in the physical batch of the draft context"}
+ ],
+ "drafter_passes_5_slots_15_drafts_ub_80": [
+  {"drafter": "separate", "slots_in_pass": 1, "rows": 16, "passes_in_step": 5, "count": 70, "ms_each_with_a_wait": 12.23},
+  {"drafter": "separate", "slots_in_pass": 1, "rows": 16, "passes_in_step": 4, "count": 68, "ms_each_with_a_wait": 12.27},
+  {"drafter": "separate", "slots_in_pass": 1, "rows": 16, "passes_in_step": 3, "count": 48, "ms_each_with_a_wait": 12.3},
+  {"drafter": "separate", "slots_in_pass": 1, "rows": 16, "passes_in_step": 2, "count": 32, "ms_each_with_a_wait": 12.48},
+  {"drafter": "separate", "slots_in_pass": 1, "rows": 16, "passes_in_step": 1, "count": 19, "ms_each_with_a_wait": 18.62},
+  {"drafter": "joined", "slots_in_pass": 1, "rows": 16, "passes_in_step": 1, "count": 23, "ms_each_with_a_wait": 17.96},
+  {"drafter": "joined", "slots_in_pass": 4, "rows": 64, "passes_in_step": 1, "count": 18, "ms_each_with_a_wait": 32.78},
+  {"drafter": "joined", "slots_in_pass": 2, "rows": 32, "passes_in_step": 1, "count": 16, "ms_each_with_a_wait": 22.58},
+  {"drafter": "joined", "slots_in_pass": 5, "rows": 80, "passes_in_step": 1, "count": 13, "ms_each_with_a_wait": 41.42},
+  {"drafter": "joined", "slots_in_pass": 3, "rows": 48, "passes_in_step": 1, "count": 12, "ms_each_with_a_wait": 29.36}
+ ],
+ "cancel_and_reuse": [
+  {"prompt_cache": false, "round": 0, "slot": 0, "tokens": 500, "steps": 99, "drafted": 1455, "accepted": 401, "prompt_n": 196, "finish": "length"},
+  {"prompt_cache": false, "round": 0, "slot": 2, "tokens": 500, "steps": 87, "drafted": 1278, "accepted": 413, "prompt_n": 295, "finish": "length"},
+  {"prompt_cache": false, "round": 1, "slot": 0, "tokens": 500, "steps": 126, "drafted": 1835, "accepted": 374, "prompt_n": 196, "finish": "length"},
+  {"prompt_cache": false, "round": 1, "slot": 1, "tokens": 500, "steps": 84, "drafted": 1208, "accepted": 416, "prompt_n": 223, "finish": "length"},
+  {"prompt_cache": false, "round": 1, "slot": 2, "tokens": 500, "steps": 105, "drafted": 1546, "accepted": 395, "prompt_n": 295, "finish": "length"},
+  {"prompt_cache": false, "round": 1, "slot": 3, "tokens": 500, "steps": 101, "drafted": 1490, "accepted": 399, "prompt_n": 205, "finish": "length"},
+  {"prompt_cache": false, "round": 2, "slot": 0, "tokens": 500, "steps": 95, "drafted": 1397, "accepted": 405, "prompt_n": 196, "finish": "length"},
+  {"prompt_cache": false, "round": 2, "slot": 1, "tokens": 500, "steps": 91, "drafted": 1301, "accepted": 409, "prompt_n": 223, "finish": "length"},
+  {"prompt_cache": false, "round": 2, "slot": 2, "tokens": 500, "steps": 93, "drafted": 1366, "accepted": 407, "prompt_n": 295, "finish": "length"},
+  {"prompt_cache": false, "round": 2, "slot": 3, "tokens": 500, "steps": 107, "drafted": 1516, "accepted": 393, "prompt_n": 205, "finish": "length"},
+  {"prompt_cache": true, "round": 0, "slot": 0, "tokens": 500, "steps": 106, "drafted": 1560, "accepted": 394, "prompt_n": 51, "finish": "length"},
+  {"prompt_cache": true, "round": 0, "slot": 2, "tokens": 500, "steps": 84, "drafted": 1243, "accepted": 416, "prompt_n": 150, "finish": "length"},
+  {"prompt_cache": true, "round": 1, "slot": 0, "tokens": 500, "steps": 96, "drafted": 1410, "accepted": 404, "prompt_n": 5, "finish": "length"},
+  {"prompt_cache": true, "round": 1, "slot": 1, "tokens": 500, "steps": 99, "drafted": 1458, "accepted": 401, "prompt_n": 5, "finish": "length"},
+  {"prompt_cache": true, "round": 1, "slot": 2, "tokens": 500, "steps": 85, "drafted": 1248, "accepted": 415, "prompt_n": 5, "finish": "length"},
+  {"prompt_cache": true, "round": 1, "slot": 3, "tokens": 500, "steps": 106, "drafted": 1516, "accepted": 394, "prompt_n": 5, "finish": "length"},
+  {"prompt_cache": true, "round": 2, "slot": 0, "tokens": 500, "steps": 96, "drafted": 1410, "accepted": 404, "prompt_n": 5, "finish": "length"},
+  {"prompt_cache": true, "round": 2, "slot": 1, "tokens": 500, "steps": 99, "drafted": 1458, "accepted": 401, "prompt_n": 5, "finish": "length"},
+  {"prompt_cache": true, "round": 2, "slot": 2, "tokens": 500, "steps": 90, "drafted": 1327, "accepted": 410, "prompt_n": 5, "finish": "length"},
+  {"prompt_cache": true, "round": 2, "slot": 3, "tokens": 500, "steps": 98, "drafted": 1432, "accepted": 402, "prompt_n": 5, "finish": "length"}
+ ],
+ "full_slots_1024_tokens": [
+  {"round": 0, "slot": 0, "tokens": 828, "steps": 154, "drafted": 2273, "accepted": 674, "prompt_n": 196, "finish": "length"},
+  {"round": 0, "slot": 1, "tokens": 798, "steps": 118, "drafted": 1780, "accepted": 680, "prompt_n": 223, "finish": "length"},
+  {"round": 0, "slot": 2, "tokens": 639, "steps": 108, "drafted": 1605, "accepted": 531, "prompt_n": 295, "finish": "stop"},
+  {"round": 1, "slot": 0, "tokens": 819, "steps": 125, "drafted": 1989, "accepted": 694, "prompt_n": 196, "finish": "length"},
+  {"round": 1, "slot": 1, "tokens": 787, "steps": 111, "drafted": 1859, "accepted": 676, "prompt_n": 223, "finish": "length"},
+  {"round": 1, "slot": 2, "tokens": 697, "steps": 108, "drafted": 1605, "accepted": 589, "prompt_n": 295, "finish": "stop"}
+ ]
+}

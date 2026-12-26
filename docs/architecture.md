@@ -14,12 +14,13 @@ Status: plan of 2026-12-24, updated on 2026-12-25. A Vulkan prototype, its build
 | `bench/` | Now: runners for `llama-server` and `test-backend-ops`, with tables and intervals. Planned: a runner for any OpenAI-compatible server | now, M1 |
 | `profiles/` | Tested settings per backend and build | M1 |
 | `patches/vulkan/`, `patches/hip/` | Two short patch series on one pinned llama.cpp tag | Vulkan now, as a prototype on b13489; HIP now as an experimental series of five patches, a tested one with H1 |
+| `patches/server/` | An experiment with several slots, off by default | now, outside the [boundary](#boundary-to-llamacpp-and-ggml) below and not planned for a release |
 | `reference/` | Now: the correctness harness for Vulkan, with a CPU reference for one matrix product. Planned: unpacking, and test vectors for both backends | now, V1 |
 | `packaging/` | Now: a pinned development build for Vulkan. Planned: archive, manifest, self-test, later a container | now, V1 |
 
 ## Boundary to llama.cpp and ggml
 
-llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, HTTP server, vision and tool calls. A patch may touch one ggml backend: its matrix kernels, the choice between them, and a private copy of the weights in GPU memory. The one planned addition outside this boundary is the [supervision](#supervision) of the HIP build.
+llama.cpp keeps the model loader, graphs, drafting, KV cache, slots, sampling, HTTP server, vision and tool calls. A patch may touch one ggml backend: its matrix kernels, the choice between them, and a private copy of the weights in GPU memory. The one planned addition outside this boundary is the [supervision](#supervision) of the HIP build. The [server patch](../patches/server/README.md) changes drafting and the drafter's KV cache, so it is outside too: it is an experiment, not a part of either series.
 
 **Two kinds of change.** A better tile size or choice of path works on ordinary `Q4_K` and needs no special checks beyond llama.cpp's own. The Vulkan prototype's shader is between the two: it uses uniform blocks for speed, but tests every block while it runs, has a full path for the others and keeps no copy of the weights. So the first and third point below do not apply to it. A specialised kernel that relies on this model's uniform blocks needs these:
 
