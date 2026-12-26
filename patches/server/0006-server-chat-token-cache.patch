@@ -1,0 +1,260 @@
+From ed8837d7f400189c399d28b8f4158ebee616e5af Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:01:19 -0800
+Subject: [PATCH] server: opt-in per-model part token cache for chat
+ prompts
+
+---
+ tools/server/server-common.cpp  | 127 +++++++++++++++++++++++++++++++-
+ tools/server/server-common.h    |  13 +++-
+ tools/server/server-context.cpp |   8 +-
+ 3 files changed, 144 insertions(+), 4 deletions(-)
+
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6ccf52007..7f30c1a47 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -27,7 +27,10 @@
+ #include <atomic>
+ #include <chrono>
+ #include <iostream>
++#include <list>
++#include <string_view>
+ #include <thread>
++#include <unordered_map>
+ 
+ #ifdef _WIN32
+ // windows.h defines min and max as macros, which breaks std::min and std::max
+@@ -1149,7 +1152,7 @@ server_tokens process_mtmd_prompt(
+     return result;
+ }
+ 
+-server_tokens tokenize_chat_prompt(
++static server_tokens tokenize_chat_prompt_uncached(
+         const llama_vocab * vocab,
+         mtmd_context * mctx,
+         const common_chat_session & session,
+@@ -1233,6 +1236,128 @@ server_tokens tokenize_chat_prompt(
+     return server_tokens(chunks, true);
+ }
+ 
++static int chat_tok_mode(size_t & max_bytes) { // 0=off, 1=on, 2=verify
++    const char * env = std::getenv("LLAMA_SERVER_TOK_CACHE");
++    const int m = !env ? 0 : (!std::strcmp(env, "1") || !std::strcmp(env, "on") || !std::strcmp(env, "true")) ? 1 : !std::strcmp(env, "verify") ? 2 : 0;
++    if (!m) return 0;
++    max_bytes = 32ULL << 20;
++    if (const char * eb = std::getenv("LLAMA_SERVER_TOK_CACHE_BYTES"); eb && eb[0] >= '0' && eb[0] <= '9') {
++        errno = 0; char * end = nullptr;
++        if (const auto v = std::strtoull(eb, &end, 10); errno == 0 && end != eb && *end == '\0' && v > 0) max_bytes = (size_t) v;
++    }
++    return m;
++}
++
++struct server_chat_token_cache::impl {
++    using key = std::pair<bool, std::string_view>;
++    struct key_hash { size_t operator()(const key & k) const { return std::hash<std::string_view>{}(k.second) ^ (k.first ? 0x9e3779b97f4a7c15ULL : 0ULL); } };
++    struct entry { bool ps; std::string text; std::shared_ptr<const llama_tokens> tokens; size_t bytes; };
++
++    mutable std::mutex mu;
++    int mtmd_ok = -1;
++    std::list<entry> lru; // declared before by_key so by_key destroys first
++    std::unordered_map<key, std::list<entry>::iterator, key_hash> by_key;
++    size_t total_bytes = 0;
++    uint64_t stat_hits = 0, stat_misses = 0;
++
++    void evict_locked(size_t max_bytes) {
++        while (total_bytes > max_bytes && !lru.empty()) {
++            by_key.erase({ lru.back().ps, lru.back().text }); total_bytes -= lru.back().bytes; lru.pop_back();
++        }
++    }
++
++    bool mtmd_compatible(const llama_vocab * vocab, mtmd_context * mctx) {
++        { std::lock_guard<std::mutex> lock(mu); if (mtmd_ok >= 0) return mtmd_ok != 0; }
++        mtmd::input_chunks probe(mtmd_input_chunks_init());
++        bool ok = mtmd_tokenize_from_parts(mctx, probe.ptr.get(), nullptr, 0, true) == 0;
++        llama_tokens exp, got;
++        if (llama_vocab_get_add_bos(vocab)) exp.push_back(llama_vocab_bos(vocab));
++        if (llama_vocab_get_add_eos(vocab)) exp.push_back(llama_vocab_eos(vocab));
++        for (size_t i = 0; ok && i < probe.size(); ++i) {
++            size_t n = 0;
++            ok = mtmd_input_chunk_get_type(probe[i]) == MTMD_INPUT_CHUNK_TYPE_TEXT;
++            if (ok) { auto * p = mtmd_input_chunk_get_tokens_text(probe[i], &n); got.insert(got.end(), p, p + n); }
++        }
++        std::lock_guard<std::mutex> lock(mu);
++        return (mtmd_ok = (ok && got == exp) ? 1 : 0) != 0;
++    }
++
++    llama_tokens tokenize_parts(const llama_vocab * vocab, const common_chat_prompt & prompt, size_t max_bytes) {
++        const size_t n = prompt.parts.size();
++        std::vector<std::shared_ptr<const llama_tokens>> resolved(n);
++        bool any_miss = false;
++        {
++            std::lock_guard<std::mutex> lock(mu);
++            evict_locked(max_bytes);
++            for (size_t i = 0; i < n; ++i) {
++                if (auto it = by_key.find({ !prompt.parts[i].is_input(), prompt.parts[i].text }); it != by_key.end()) {
++                    lru.splice(lru.begin(), lru, it->second); resolved[i] = it->second->tokens; stat_hits++;
++                } else { any_miss = true; stat_misses++; }
++            }
++        }
++        if (any_miss) {
++            std::unordered_map<key, size_t, key_hash> seen;
++            for (size_t i = 0; i < n; ++i) {
++                if (resolved[i]) continue;
++                const bool ps = !prompt.parts[i].is_input();
++                if (auto [it, ins] = seen.emplace(key{ ps, prompt.parts[i].text }, i); !ins) { resolved[i] = resolved[it->second]; continue; }
++                auto t = std::make_shared<llama_tokens>(common_tokenize(vocab, prompt.parts[i].text, false, ps));
++                t->shrink_to_fit(); resolved[i] = std::move(t);
++            }
++            std::lock_guard<std::mutex> lock(mu);
++            for (const auto & [k, i] : seen) {
++                if (auto it = by_key.find(k); it != by_key.end()) { lru.splice(lru.begin(), lru, it->second); continue; }
++                std::string text(k.second); text.shrink_to_fit();
++                const size_t eb = sizeof(entry) + 96 + text.capacity() + resolved[i]->capacity() * sizeof(llama_token);
++                if (eb > max_bytes) continue;
++                lru.push_front({ k.first, std::move(text), resolved[i], eb });
++                try { by_key.emplace(key{ k.first, lru.front().text }, lru.begin()); } catch (...) { lru.pop_front(); throw; }
++                total_bytes += eb; evict_locked(max_bytes);
++            }
++        }
++        size_t n_tok = 2; for (const auto & r : resolved) n_tok += r->size();
++        llama_tokens tokens; tokens.reserve(n_tok);
++        if (llama_vocab_get_add_bos(vocab)) tokens.push_back(llama_vocab_bos(vocab));
++        for (const auto & r : resolved) tokens.insert(tokens.end(), r->begin(), r->end());
++        if (llama_vocab_get_add_eos(vocab)) tokens.push_back(llama_vocab_eos(vocab));
++        return tokens;
++    }
++};
++
++server_chat_token_cache::server_chat_token_cache() : pimpl(std::make_unique<impl>()) {}
++server_chat_token_cache::~server_chat_token_cache() = default;
++server_chat_token_cache::stats server_chat_token_cache::get_stats() const {
++    std::lock_guard<std::mutex> lock(pimpl->mu);
++    return { pimpl->stat_hits, pimpl->stat_misses, pimpl->total_bytes, pimpl->lru.size() };
++}
++
++server_tokens tokenize_chat_prompt(
++        const llama_vocab * vocab, mtmd_context * mctx, const common_chat_session & session,
++        const std::vector<raw_buffer> & files, bool chat_input_special,
++        const mtmd_helper_init_opt & init_opt, bool is_placeholder, server_chat_token_cache * tok_cache) {
++    size_t max_bytes = 0;
++    const int mode = tok_cache ? chat_tok_mode(max_bytes) : 0;
++    const bool has_mtmd = mctx != nullptr;
++    if (mode && (!has_mtmd || files.empty())) {
++        common_chat_prompt flat;
++        const common_chat_prompt & prompt = chat_input_special ? (flat = common_chat_prompt(session.prompt().str())) : session.prompt();
++        const bool has_marker = has_mtmd && !session.media_marker().empty() && std::any_of(prompt.parts.begin(), prompt.parts.end(),
++            [&](const auto & p) { return p.text.find(session.media_marker()) != std::string::npos; });
++        if (!has_marker && (!has_mtmd || tok_cache->pimpl->mtmd_compatible(vocab, mctx))) {
++            server_tokens cached(tok_cache->pimpl->tokenize_parts(vocab, prompt, max_bytes), has_mtmd);
++            if (mode == 2) {
++                server_tokens full = tokenize_chat_prompt_uncached(vocab, mctx, session, files, chat_input_special, init_opt, is_placeholder);
++                if (cached.has_mtmd != full.has_mtmd || cached.size() != full.size() || cached.get_text_tokens() != full.get_text_tokens()) {
++                    SRV_ERR("%s: token cache mismatch (has_mtmd=%d/%d, size=%zu/%zu)\n", __func__, (int) cached.has_mtmd, (int) full.has_mtmd, cached.size(), full.size());
++                    throw std::runtime_error("chat token cache verify mismatch");
++                }
++            }
++            return cached;
++        }
++    }
++    return tokenize_chat_prompt_uncached(vocab, mctx, session, files, chat_input_special, init_opt, is_placeholder);
++}
++
+ /**
+  * tokenize a single input "prompt" object
+  * use tokenize_input_prompts() if the input could be an array.
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 3fc319a7d..501a880f3 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -18,6 +18,7 @@
+ #include <cstdio>
+ #include <filesystem>
+ #include <functional>
++#include <memory>
+ #include <mutex>
+ #include <thread>
+ #include <queue>
+@@ -334,6 +335,15 @@ server_tokens process_mtmd_prompt(
+ // decode one media url (http/file/data-uri) into out_files; throws on failure
+ void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
+ 
++struct server_chat_token_cache {
++    struct stats { uint64_t hits = 0, misses = 0; size_t bytes = 0, entries = 0; };
++    struct impl;
++    std::unique_ptr<impl> pimpl;
++    server_chat_token_cache();
++    ~server_chat_token_cache();
++    stats get_stats() const;
++};
++
+ // tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
+ // only the session's media marker is replaced by files, other markers are normal text
+ // see process_mtmd_prompt() for is_placeholder
+@@ -344,7 +354,8 @@ server_tokens tokenize_chat_prompt(
+                                         const std::vector<raw_buffer> & files,
+                                         bool chat_input_special,
+                                         const mtmd_helper_init_opt & init_opt,
+-                                        bool is_placeholder = false);
++                                        bool is_placeholder = false,
++                                        server_chat_token_cache * tok_cache = nullptr);
+ 
+ /**
+  * break the input "prompt" object into multiple prompt if needed, then tokenize them
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d466f47eb..38a74ffcb 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1118,6 +1118,7 @@ public:
+     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
+     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+     const llama_vocab * vocab = nullptr;
++    std::unique_ptr<server_chat_token_cache> chat_tok_cache;
+ 
+     // prompt of the "asr" chat template, for live ASR
+     llama_tokens asr_prompt;
+@@ -1254,6 +1255,7 @@ private:
+     }
+ 
+     void destroy() {
++        chat_tok_cache.reset();
+         flush_prompt_cache();
+ 
+         spec.reset();
+@@ -1485,6 +1487,7 @@ private:
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
++        chat_tok_cache.reset();
+         llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+@@ -1599,6 +1602,7 @@ private:
+         }
+ 
+         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
++        chat_tok_cache = std::make_unique<server_chat_token_cache>();
+         // the helper only knows about the built-in video decoder
+         mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
+ 
+@@ -5887,7 +5891,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+ 
+         if (chat_session.has_template()) {
+             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
+-            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
++            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt, false, ctx_server.chat_tok_cache.get()));
+         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
+             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+@@ -7838,7 +7842,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+             files,
+             session);
+ 
+-    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
++    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true, ctx_server.chat_tok_cache.get()).size();
+ 
+     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
+     if (is_oai) {
+-- 
+2.56.1
+

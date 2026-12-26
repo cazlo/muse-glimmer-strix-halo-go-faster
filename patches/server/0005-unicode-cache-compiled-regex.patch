@@ -1,0 +1,104 @@
+From 94ff50bc84c70c76560b1afb55cd899ed2bc3d8e Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:38:41 -0800
+Subject: [PATCH] unicode: cache compiled std::regex patterns in
+ unicode_regex_split_stl
+
+---
+ src/unicode.cpp | 65 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/src/unicode.cpp b/src/unicode.cpp
+index bbbf424a0..c288863a3 100644
+--- a/src/unicode.cpp
++++ b/src/unicode.cpp
+@@ -6,7 +6,12 @@
+ #include <cassert>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <list>
+ #include <map>
++#include <memory>
++#include <mutex>
+ #include <regex>
+ #include <stdexcept>
+ #include <string>
+@@ -891,6 +896,63 @@ static std::vector<size_t> unicode_regex_split_custom_qwen35(const std::string &
+     return bpe_offsets;
+ }
+ 
++template <typename CharT>
++static std::shared_ptr<const std::basic_regex<CharT>> unicode_get_compiled_regex(
++        const std::basic_string<CharT> & pattern,
++        std::regex_constants::syntax_option_type flags) {
++    const char * env = std::getenv("LLAMA_UNICODE_REGEX_CACHE");
++    if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0)) {
++        return std::make_shared<const std::basic_regex<CharT>>(pattern, flags);
++    }
++
++    constexpr size_t k_max_entries = 64;
++    struct entry {
++        std::basic_string<CharT>                     pattern;
++        std::shared_ptr<const std::basic_regex<CharT>> regex;
++    };
++    using lru_list = std::list<entry>;
++
++    struct regex_cache {
++        std::mutex                                                       mu;
++        lru_list                                                         lru;
++        std::unordered_map<std::basic_string<CharT>, typename lru_list::iterator> by_pat;
++    };
++    static regex_cache cache;
++
++    {
++        std::lock_guard<std::mutex> lock(cache.mu);
++        auto it = cache.by_pat.find(pattern);
++        if (it != cache.by_pat.end()) {
++            cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
++            return it->second->regex;
++        }
++    }
++
++    auto compiled = std::make_shared<const std::basic_regex<CharT>>(pattern, flags);
++
++    {
++        std::lock_guard<std::mutex> lock(cache.mu);
++        auto it = cache.by_pat.find(pattern);
++        if (it != cache.by_pat.end()) {
++            cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
++            return it->second->regex;
++        }
++        cache.lru.push_front(entry{ pattern, compiled });
++        try {
++            cache.by_pat.emplace(cache.lru.front().pattern, cache.lru.begin());
++        } catch (...) {
++            cache.lru.pop_front();
++            throw;
++        }
++        while (cache.lru.size() > k_max_entries) {
++            cache.by_pat.erase(cache.lru.back().pattern);
++            cache.lru.pop_back();
++        }
++    }
++
++    return compiled;
++}
++
+ template <typename CharT>
+ static std::vector<size_t> unicode_regex_split_stl(const std::basic_string<CharT> & text, const std::basic_string<CharT> & regex, const std::vector<size_t> & offsets) {
+     using BidirIt = typename std::basic_string<CharT>::const_iterator;
+@@ -900,7 +962,8 @@ static std::vector<size_t> unicode_regex_split_stl(const std::basic_string<CharT
+ #else
+     constexpr auto regex_flags = std::regex_constants::optimize | std::regex_constants::nosubs;
+ #endif
+-    std::basic_regex<CharT> expr(regex, regex_flags);
++    const auto expr_ptr = unicode_get_compiled_regex(regex, regex_flags);
++    const auto & expr = *expr_ptr;
+     std::vector<size_t> bpe_offsets; // store the offset of each word
+     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+     size_t start = 0;
+-- 
+2.56.1
+

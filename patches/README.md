@@ -1,6 +1,6 @@
 # Patches, and how the HIP series work together
 
-For llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`). **All are prototypes and off by default.** With no switch set, stock's code paths run.
+For llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`). **All are prototypes, and nearly all are off by default.** The [server patches](server/README.md) name those that act without a switch. Without them, and with no switch set, stock's code paths run.
 
 | Folder | What it speeds up |
 | --- | --- |

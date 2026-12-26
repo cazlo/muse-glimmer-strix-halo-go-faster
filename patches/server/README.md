@@ -1,6 +1,6 @@
-# Server patches for several slots (experiments)
+# Server patches (experiments)
 
-**Three experiments for `--parallel` above 1, all off by default, with few runs each.** With any of them replies can differ from stock's. With the first, isolation between requests has not been established. Use them only for trusted concurrent work.
+**0001 to 0004 are three experiments for `--parallel` above 1, off by default, with few runs each. What the later patches do, and which of them act without a switch, is in the table.** With 0001 to 0003 replies can differ from stock's. With the first, isolation between requests has not been established. Use them only for trusted concurrent work.
 
 | Patch | Purpose | Switch |
 | --- | --- | --- |
@@ -8,8 +8,11 @@
 | `0002-server-spec-draft-n-by-slots.patch` | [Draft length by busy slots](#draft-length-by-busy-slots-0002) | `--spec-draft-n-by-slots 15,7,3,3` with `--spec-draft-rows-max 16` |
 | `0003-kv-cache-stream-gaps.patch` | [No split at slot gaps](#no-split-at-slot-gaps-0003) | `LLAMA_KV_STREAM_GAPS=1` |
 | `0004-tests-kv-stream-gaps.patch` | A test for 0003 | test only |
+| `0005-unicode-cache-compiled-regex.patch` | [Compiled regex cache](#host-tokenization-0005-to-0007): caches compiled `std::regex` objects in `src/unicode.cpp` | **on by default** (`LLAMA_UNICODE_REGEX_CACHE=0` turns it off) |
+| `0006-server-chat-token-cache.patch` | [Chat part token cache](#host-tokenization-0005-to-0007): per-model LRU cache for tokenized chat prompt parts | `LLAMA_SERVER_TOK_CACHE=1` |
+| `0007-tests-chat-token-cache.patch` | Unit, `--mmproj` and reload tests for 0006 | test only |
 
-For llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`). They apply in this order; 0002 and 0003 were made on top of 0001. We ran 0002 and 0003 with HIP only. `SHA256SUMS` lists the files.
+For llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`). 0001 to 0004 apply in this order; 0002 and 0003 were made on top of 0001. The sections of the later patches say what those need. We ran 0002 and 0003 with HIP only. `SHA256SUMS` lists the files.
 
 # One drafter pass for all slots (0001)
 
@@ -106,6 +109,16 @@ GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_FEW_WIDE=1 LLAMA_KV_STREAM_GAPS=1 out/hip/llama-
 ```
 
 **Exactly this build is untested.** Ours also held test-only patches.
+
+# Host tokenization (0005 to 0007)
+
+**CPU-only measurements, single run on one machine.** Across 145 recorded agent chat requests with `--mmproj`, pre-step tokenization drops from 22.52 s to 6.33 s with `0005` alone and to 0.14 s with `0005` + `0006` (total host time 24.41 s to 7.72 s and 1.46 s). [Results](../../results/2026-12-26-host-latency/README.md).
+
+- **`0005-unicode-cache-compiled-regex.patch` (on by default):** caches up to 64 compiled `std::basic_regex` patterns per character type in `src/unicode.cpp` so pre-tokenization does not recompile the same regular expression on every chat part. Set `LLAMA_UNICODE_REGEX_CACHE=0` (or `off`) to run stock's uncached compilation. **Changes `src/`, the library.**
+- **`0006-server-chat-token-cache.patch` (off by default):** enables a per-model LRU cache of tokenized chat parts (`LLAMA_SERVER_TOK_CACHE=1`, `on` or `true`; `verify` compares every result against the uncached path and throws `std::runtime_error` on any difference; `LLAMA_SERVER_TOK_CACHE_BYTES` overrides the default 32 MiB budget). Owned by `server_context_impl` (`std::unique_ptr`), destroyed on sleep, shutdown and model reload, and recreated after `vocab` and `mctx` load. Requests with non-empty media `files` or prompts containing the session media marker bypass the cache and take stock `mtmd_tokenize_from_parts`.
+- **`0007-tests-chat-token-cache.patch` (test only):** adds `test-chat-tokenize-cache` covering disabled/enabled/verify switches, edits, tool changes, special tokens, template kwargs, byte caps, 4-thread concurrency, `--mmproj`, identical-tokens changed-merges reload at a reused vocab address, and negative verify failure. Matches model file name only when checking whether the GGUF is Glimmer.
+- **Applies:** `0005` and `0006` apply cleanly alone on b13489 or after `0001` to `0004`. `0007` needs [`patches/hip/`](../hip/README.md) `0001` to `0008` for its `tests/CMakeLists.txt` context.
+- **Published and tested:** the code is that of our tested build, which also held other patches. The exact published set has not been built.
 
 # Origin and licence
 
