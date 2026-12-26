@@ -1,0 +1,313 @@
+run,nodes,rows,setting,repeat,us_per_layer
+1,"gate, up, SwiGLU",512,separate,1,7595.48
+1,"gate, up, SwiGLU",512,pair,1,7114.72
+1,"gate, up, SwiGLU",512,split,1,7360.51
+1,"gate, up, SwiGLU",512,split,2,7138.25
+1,"gate, up, SwiGLU",512,pair,2,7135.79
+1,"gate, up, SwiGLU",512,separate,2,7579.01
+1,"gate, up, SwiGLU",512,separate,3,7670.60
+1,"gate, up, SwiGLU",512,pair,3,7181.85
+1,"gate, up, SwiGLU",512,split,3,7163.63
+1,"gate, up, SwiGLU",512,split,4,7094.42
+1,"gate, up, SwiGLU",512,pair,4,7032.05
+1,"gate, up, SwiGLU",512,separate,4,7607.76
+1,"gate, up, SwiGLU",512,separate,5,7799.93
+1,"gate, up, SwiGLU",512,pair,5,7256.61
+1,"gate, up, SwiGLU",512,split,5,7238.40
+1,"gate, up, SwiGLU",17,separate,1,655.46
+1,"gate, up, SwiGLU",17,pair,1,650.47
+1,"gate, up, SwiGLU",17,split,1,643.80
+1,"gate, up, SwiGLU",17,split,2,647.29
+1,"gate, up, SwiGLU",17,pair,2,647.74
+1,"gate, up, SwiGLU",17,separate,2,653.72
+1,"gate, up, SwiGLU",17,separate,3,653.92
+1,"gate, up, SwiGLU",17,pair,3,649.59
+1,"gate, up, SwiGLU",17,split,3,642.92
+1,"gate, up, SwiGLU",17,split,4,640.95
+1,"gate, up, SwiGLU",17,pair,4,649.92
+1,"gate, up, SwiGLU",17,separate,4,654.15
+1,"gate, up, SwiGLU",17,separate,5,655.11
+1,"gate, up, SwiGLU",17,pair,5,648.53
+1,"gate, up, SwiGLU",17,split,5,642.71
+1,"gate, up, SwiGLU",24,separate,1,668.59
+1,"gate, up, SwiGLU",24,pair,1,664.88
+1,"gate, up, SwiGLU",24,split,1,646.84
+1,"gate, up, SwiGLU",24,split,2,647.21
+1,"gate, up, SwiGLU",24,pair,2,654.36
+1,"gate, up, SwiGLU",24,separate,2,671.54
+1,"gate, up, SwiGLU",24,separate,3,669.94
+1,"gate, up, SwiGLU",24,pair,3,659.40
+1,"gate, up, SwiGLU",24,split,3,645.56
+1,"gate, up, SwiGLU",24,split,4,648.72
+1,"gate, up, SwiGLU",24,pair,4,652.95
+1,"gate, up, SwiGLU",24,separate,4,668.64
+1,"gate, up, SwiGLU",24,separate,5,670.74
+1,"gate, up, SwiGLU",24,pair,5,656.11
+1,"gate, up, SwiGLU",24,split,5,646.10
+1,"gate, up, SwiGLU",32,separate,1,689.89
+1,"gate, up, SwiGLU",32,pair,1,659.76
+1,"gate, up, SwiGLU",32,split,1,654.43
+1,"gate, up, SwiGLU",32,split,2,654.11
+1,"gate, up, SwiGLU",32,pair,2,658.02
+1,"gate, up, SwiGLU",32,separate,2,689.59
+1,"gate, up, SwiGLU",32,separate,3,689.77
+1,"gate, up, SwiGLU",32,pair,3,660.10
+1,"gate, up, SwiGLU",32,split,3,656.76
+1,"gate, up, SwiGLU",32,split,4,657.78
+1,"gate, up, SwiGLU",32,pair,4,656.78
+1,"gate, up, SwiGLU",32,separate,4,688.47
+1,"gate, up, SwiGLU",32,separate,5,687.19
+1,"gate, up, SwiGLU",32,pair,5,662.06
+1,"gate, up, SwiGLU",32,split,5,653.46
+1,"gate, up, SwiGLU",64,separate,1,985.55
+1,"gate, up, SwiGLU",64,pair,1,991.01
+1,"gate, up, SwiGLU",64,split,1,960.25
+1,"gate, up, SwiGLU",64,split,2,944.28
+1,"gate, up, SwiGLU",64,pair,2,964.58
+1,"gate, up, SwiGLU",64,separate,2,1003.34
+1,"gate, up, SwiGLU",64,separate,3,1031.23
+1,"gate, up, SwiGLU",64,pair,3,984.83
+1,"gate, up, SwiGLU",64,split,3,932.62
+1,"gate, up, SwiGLU",256,separate,1,3855.64
+1,"gate, up, SwiGLU",256,pair,1,3636.85
+1,"gate, up, SwiGLU",256,split,1,3583.71
+1,"gate, up, SwiGLU",256,split,2,3621.42
+1,"gate, up, SwiGLU",256,pair,2,3644.23
+1,"gate, up, SwiGLU",256,separate,2,3810.53
+1,"gate, up, SwiGLU",256,separate,3,3884.76
+1,"gate, up, SwiGLU",256,pair,3,3589.46
+1,"gate, up, SwiGLU",256,split,3,3611.36
+2,"gate, up, SwiGLU",512,separate,1,7663.97
+2,"gate, up, SwiGLU",512,pair,1,7285.03
+2,"gate, up, SwiGLU",512,split,1,7533.20
+2,"gate, up, SwiGLU",512,split,2,7263.13
+2,"gate, up, SwiGLU",512,pair,2,7085.35
+2,"gate, up, SwiGLU",512,separate,2,7673.98
+2,"gate, up, SwiGLU",512,separate,3,7601.15
+2,"gate, up, SwiGLU",512,pair,3,7159.50
+2,"gate, up, SwiGLU",512,split,3,7452.32
+2,"gate, up, SwiGLU",512,split,4,7128.64
+2,"gate, up, SwiGLU",512,pair,4,7004.66
+2,"gate, up, SwiGLU",512,separate,4,7649.50
+2,"gate, up, SwiGLU",512,separate,5,7730.75
+2,"gate, up, SwiGLU",512,pair,5,7257.25
+2,"gate, up, SwiGLU",512,split,5,7277.61
+2,"gate, up, SwiGLU",17,separate,1,651.40
+2,"gate, up, SwiGLU",17,pair,1,649.45
+2,"gate, up, SwiGLU",17,split,1,636.32
+2,"gate, up, SwiGLU",17,split,2,641.51
+2,"gate, up, SwiGLU",17,pair,2,647.06
+2,"gate, up, SwiGLU",17,separate,2,655.18
+2,"gate, up, SwiGLU",17,separate,3,656.06
+2,"gate, up, SwiGLU",17,pair,3,646.99
+2,"gate, up, SwiGLU",17,split,3,640.14
+2,"gate, up, SwiGLU",17,split,4,644.00
+2,"gate, up, SwiGLU",17,pair,4,647.26
+2,"gate, up, SwiGLU",17,separate,4,659.59
+2,"gate, up, SwiGLU",17,separate,5,657.32
+2,"gate, up, SwiGLU",17,pair,5,648.23
+2,"gate, up, SwiGLU",17,split,5,643.68
+2,"gate, up, SwiGLU",24,separate,1,672.71
+2,"gate, up, SwiGLU",24,pair,1,654.13
+2,"gate, up, SwiGLU",24,split,1,650.40
+2,"gate, up, SwiGLU",24,split,2,645.99
+2,"gate, up, SwiGLU",24,pair,2,655.65
+2,"gate, up, SwiGLU",24,separate,2,668.83
+2,"gate, up, SwiGLU",24,separate,3,668.91
+2,"gate, up, SwiGLU",24,pair,3,656.92
+2,"gate, up, SwiGLU",24,split,3,647.86
+2,"gate, up, SwiGLU",24,split,4,649.18
+2,"gate, up, SwiGLU",24,pair,4,654.51
+2,"gate, up, SwiGLU",24,separate,4,672.19
+2,"gate, up, SwiGLU",24,separate,5,670.82
+2,"gate, up, SwiGLU",24,pair,5,656.71
+2,"gate, up, SwiGLU",24,split,5,650.12
+2,"gate, up, SwiGLU",32,separate,1,695.54
+2,"gate, up, SwiGLU",32,pair,1,660.27
+2,"gate, up, SwiGLU",32,split,1,657.05
+2,"gate, up, SwiGLU",32,split,2,653.66
+2,"gate, up, SwiGLU",32,pair,2,656.56
+2,"gate, up, SwiGLU",32,separate,2,696.07
+2,"gate, up, SwiGLU",32,separate,3,691.27
+2,"gate, up, SwiGLU",32,pair,3,658.64
+2,"gate, up, SwiGLU",32,split,3,658.18
+2,"gate, up, SwiGLU",32,split,4,655.91
+2,"gate, up, SwiGLU",32,pair,4,658.63
+2,"gate, up, SwiGLU",32,separate,4,692.17
+2,"gate, up, SwiGLU",32,separate,5,684.95
+2,"gate, up, SwiGLU",32,pair,5,656.88
+2,"gate, up, SwiGLU",32,split,5,653.24
+2,"gate, up, SwiGLU",64,separate,1,991.69
+2,"gate, up, SwiGLU",64,pair,1,966.85
+2,"gate, up, SwiGLU",64,split,1,940.95
+2,"gate, up, SwiGLU",64,split,2,940.57
+2,"gate, up, SwiGLU",64,pair,2,970.29
+2,"gate, up, SwiGLU",64,separate,2,997.74
+2,"gate, up, SwiGLU",64,separate,3,1027.05
+2,"gate, up, SwiGLU",64,pair,3,981.10
+2,"gate, up, SwiGLU",64,split,3,945.58
+2,"gate, up, SwiGLU",256,separate,1,3882.88
+2,"gate, up, SwiGLU",256,pair,1,3657.08
+2,"gate, up, SwiGLU",256,split,1,3685.91
+2,"gate, up, SwiGLU",256,split,2,3698.01
+2,"gate, up, SwiGLU",256,pair,2,3728.97
+2,"gate, up, SwiGLU",256,separate,2,3843.74
+2,"gate, up, SwiGLU",256,separate,3,3817.71
+2,"gate, up, SwiGLU",256,pair,3,3604.78
+2,"gate, up, SwiGLU",256,split,3,3568.22
+3,with down,512,separate,1,10964.32
+3,with down,512,pair,1,10502.75
+3,with down,512,pair+round,1,10363.86
+3,with down,512,pair+round,2,10370.95
+3,with down,512,pair,2,10521.19
+3,with down,512,separate,2,10976.39
+3,with down,512,separate,3,10975.34
+3,with down,512,pair,3,10543.10
+3,with down,512,pair+round,3,10365.69
+3,with down,512,pair+round,4,10327.81
+3,with down,512,pair,4,10489.12
+3,with down,512,separate,4,11012.79
+3,with down,512,separate,5,10959.16
+3,with down,512,pair,5,10485.28
+3,with down,512,pair+round,5,10344.40
+3,with down,17,separate,1,987.47
+3,with down,17,pair,1,975.50
+3,with down,17,pair+round,1,967.19
+3,with down,17,pair+round,2,967.59
+3,with down,17,pair,2,974.81
+3,with down,17,separate,2,981.04
+3,with down,17,separate,3,988.31
+3,with down,17,pair,3,974.87
+3,with down,17,pair+round,3,969.93
+3,with down,17,pair+round,4,971.98
+3,with down,17,pair,4,974.47
+3,with down,17,separate,4,984.09
+3,with down,17,separate,5,988.69
+3,with down,17,pair,5,977.46
+3,with down,17,pair+round,5,968.36
+3,with down,24,separate,1,1007.34
+3,with down,24,pair,1,988.38
+3,with down,24,pair+round,1,965.32
+3,with down,24,pair+round,2,972.50
+3,with down,24,pair,2,983.54
+3,with down,24,separate,2,998.64
+3,with down,24,separate,3,1007.74
+3,with down,24,pair,3,986.73
+3,with down,24,pair+round,3,969.92
+3,with down,24,pair+round,4,974.75
+3,with down,24,pair,4,982.21
+3,with down,24,separate,4,1002.56
+3,with down,24,separate,5,996.51
+3,with down,24,pair,5,982.66
+3,with down,24,pair+round,5,969.04
+3,with down,32,separate,1,1020.34
+3,with down,32,pair,1,991.70
+3,with down,32,pair+round,1,974.98
+3,with down,32,pair+round,2,972.00
+3,with down,32,pair,2,998.25
+3,with down,32,separate,2,1028.82
+3,with down,32,separate,3,1026.58
+3,with down,32,pair,3,990.17
+3,with down,32,pair+round,3,975.56
+3,with down,32,pair+round,4,970.50
+3,with down,32,pair,4,989.86
+3,with down,32,separate,4,1027.81
+3,with down,32,separate,5,1031.21
+3,with down,32,pair,5,992.78
+3,with down,32,pair+round,5,973.60
+3,with down,64,separate,1,1425.42
+3,with down,64,pair,1,1436.95
+3,with down,64,pair+round,1,1417.01
+3,with down,64,pair+round,2,1417.06
+3,with down,64,pair,2,1443.84
+3,with down,64,separate,2,1426.21
+3,with down,64,separate,3,1425.86
+3,with down,64,pair,3,1448.72
+3,with down,64,pair+round,3,1414.58
+3,with down,256,separate,1,5489.77
+3,with down,256,pair,1,5337.76
+3,with down,256,pair+round,1,5187.21
+3,with down,256,pair+round,2,5255.80
+3,with down,256,pair,2,5338.05
+3,with down,256,separate,2,5489.33
+3,with down,256,separate,3,5483.52
+3,with down,256,pair,3,5296.11
+3,with down,256,pair+round,3,5229.72
+3,"gate, up, SwiGLU",512,separate,1,7901.38
+3,"gate, up, SwiGLU",512,pair,1,7153.08
+3,"gate, up, SwiGLU",512,split,1,7090.66
+3,"gate, up, SwiGLU",512,split,2,7101.39
+3,"gate, up, SwiGLU",512,pair,2,7138.62
+3,"gate, up, SwiGLU",512,separate,2,7677.64
+3,"gate, up, SwiGLU",512,separate,3,7684.11
+3,"gate, up, SwiGLU",512,pair,3,7079.87
+3,"gate, up, SwiGLU",512,split,3,7057.72
+3,"gate, up, SwiGLU",512,split,4,7044.73
+3,"gate, up, SwiGLU",512,pair,4,7071.46
+3,"gate, up, SwiGLU",512,separate,4,7706.67
+3,"gate, up, SwiGLU",512,separate,5,7685.42
+3,"gate, up, SwiGLU",512,pair,5,7209.71
+3,"gate, up, SwiGLU",512,split,5,7264.09
+3,"gate, up, SwiGLU",17,separate,1,657.69
+3,"gate, up, SwiGLU",17,pair,1,650.26
+3,"gate, up, SwiGLU",17,split,1,640.21
+3,"gate, up, SwiGLU",17,split,2,644.98
+3,"gate, up, SwiGLU",17,pair,2,649.96
+3,"gate, up, SwiGLU",17,separate,2,647.91
+3,"gate, up, SwiGLU",17,separate,3,652.26
+3,"gate, up, SwiGLU",17,pair,3,651.17
+3,"gate, up, SwiGLU",17,split,3,643.19
+3,"gate, up, SwiGLU",17,split,4,641.62
+3,"gate, up, SwiGLU",17,pair,4,644.08
+3,"gate, up, SwiGLU",17,separate,4,652.99
+3,"gate, up, SwiGLU",17,separate,5,656.95
+3,"gate, up, SwiGLU",17,pair,5,649.58
+3,"gate, up, SwiGLU",17,split,5,644.65
+3,"gate, up, SwiGLU",24,separate,1,672.54
+3,"gate, up, SwiGLU",24,pair,1,654.89
+3,"gate, up, SwiGLU",24,split,1,654.72
+3,"gate, up, SwiGLU",24,split,2,649.10
+3,"gate, up, SwiGLU",24,pair,2,649.04
+3,"gate, up, SwiGLU",24,separate,2,671.31
+3,"gate, up, SwiGLU",24,separate,3,673.63
+3,"gate, up, SwiGLU",24,pair,3,654.83
+3,"gate, up, SwiGLU",24,split,3,645.31
+3,"gate, up, SwiGLU",24,split,4,647.46
+3,"gate, up, SwiGLU",24,pair,4,655.79
+3,"gate, up, SwiGLU",24,separate,4,672.54
+3,"gate, up, SwiGLU",24,separate,5,672.21
+3,"gate, up, SwiGLU",24,pair,5,655.80
+3,"gate, up, SwiGLU",24,split,5,649.15
+3,"gate, up, SwiGLU",32,separate,1,688.44
+3,"gate, up, SwiGLU",32,pair,1,660.05
+3,"gate, up, SwiGLU",32,split,1,656.93
+3,"gate, up, SwiGLU",32,split,2,657.42
+3,"gate, up, SwiGLU",32,pair,2,661.30
+3,"gate, up, SwiGLU",32,separate,2,695.44
+3,"gate, up, SwiGLU",32,separate,3,690.62
+3,"gate, up, SwiGLU",32,pair,3,664.15
+3,"gate, up, SwiGLU",32,split,3,658.68
+3,"gate, up, SwiGLU",32,split,4,656.50
+3,"gate, up, SwiGLU",32,pair,4,658.65
+3,"gate, up, SwiGLU",32,separate,4,681.81
+3,"gate, up, SwiGLU",32,separate,5,689.57
+3,"gate, up, SwiGLU",32,pair,5,660.15
+3,"gate, up, SwiGLU",32,split,5,656.51
+3,"gate, up, SwiGLU",64,separate,1,1017.80
+3,"gate, up, SwiGLU",64,pair,1,983.57
+3,"gate, up, SwiGLU",64,split,1,933.51
+3,"gate, up, SwiGLU",64,split,2,939.64
+3,"gate, up, SwiGLU",64,pair,2,959.69
+3,"gate, up, SwiGLU",64,separate,2,1008.62
+3,"gate, up, SwiGLU",64,separate,3,972.11
+3,"gate, up, SwiGLU",64,pair,3,968.01
+3,"gate, up, SwiGLU",64,split,3,945.33
+3,"gate, up, SwiGLU",256,separate,1,3870.27
+3,"gate, up, SwiGLU",256,pair,1,3580.26
+3,"gate, up, SwiGLU",256,split,1,3643.42
+3,"gate, up, SwiGLU",256,split,2,3589.91
+3,"gate, up, SwiGLU",256,pair,2,3631.31
+3,"gate, up, SwiGLU",256,separate,2,3791.93
+3,"gate, up, SwiGLU",256,separate,3,3831.73
+3,"gate, up, SwiGLU",256,pair,3,3594.69
+3,"gate, up, SwiGLU",256,split,3,3607.81

@@ -1,0 +1,5 @@
+kernel,vector_registers,vector_spills,scalar_spills,scratch_bytes,waves_per_simd,shared_memory_bytes
+pair+round,229,0,0,0,6,25728
+pair,222,0,0,0,6,9344
+split,190,0,0,0,8,18688
+separate (wide kernel),191,0,0,0,8,18688
