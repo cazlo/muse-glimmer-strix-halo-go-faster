@@ -1,0 +1,134 @@
+setting,traffic,slot,number,tokens_asked,tokens,equal_tokens_to_the_build_without_the_patches,only_its_own_code_word,tokens_per_step,hash_of_tokens
+without the patches,read a prompt,0,1,1,1,1,not asked,1.0,1a55941e9b13
+without the patches,read a prompt,1,1,1,1,1,yes,1.0,963a843fd531
+without the patches,read a prompt,2,1,1,1,1,not asked,1.0,afc1690a3312
+without the patches,read a prompt,3,1,1,1,1,not asked,1.0,afc1690a3312
+without the patches,A: four answers that end one after the other,2,1,90,90,90,yes,2.903,05799b44bef1
+without the patches,A: four answers that end one after the other,0,1,180,180,180,yes,2.647,e505bffa0a67
+without the patches,A: four answers that end one after the other,3,1,270,270,270,yes,2.967,ca707f1b3c9a
+without the patches,A: four answers that end one after the other,1,1,360,360,360,yes,3.186,2c001cb314c1
+without the patches,"B: one writer, others asked again",1,1,300,300,300,yes,3.061,d5862becbee7
+without the patches,"B: one writer, others asked again",3,1,8,8,8,yes,1.6,e60dc7d5d6d9
+without the patches,"B: one writer, others asked again",0,1,8,8,8,yes,2.0,fccbd55c57ad
+without the patches,"B: one writer, others asked again",3,2,8,8,8,yes,1.6,36a4692528a2
+without the patches,"B: one writer, others asked again",0,2,8,8,8,yes,2.0,fccbd55c57ad
+without the patches,"B: one writer, others asked again",3,3,8,8,8,yes,1.333,18a34fdf1119
+without the patches,"B: one writer, others asked again",0,3,8,8,8,yes,2.0,fccbd55c57ad
+without the patches,"B: one writer, others asked again",3,4,8,8,8,yes,1.6,36a4692528a2
+without the patches,read a prompt,0,2,1,1,1,not asked,1.0,f4a7dcbed0eb
+without the patches,C: up to the end of the context,0,1,200,49,49,not asked,1.885,82925911ebfe
+without the patches,C: up to the end of the context,2,1,160,160,160,yes,3.137,e1117a7bb091
+off,read a prompt,0,1,1,1,1,not asked,1.0,1a55941e9b13
+off,read a prompt,1,1,1,1,1,yes,1.0,963a843fd531
+off,read a prompt,2,1,1,1,1,not asked,1.0,afc1690a3312
+off,read a prompt,3,1,1,1,1,not asked,1.0,afc1690a3312
+off,A: four answers that end one after the other,2,1,90,90,90,yes,2.903,05799b44bef1
+off,A: four answers that end one after the other,0,1,180,180,180,yes,2.647,e505bffa0a67
+off,A: four answers that end one after the other,3,1,270,270,270,yes,2.967,ca707f1b3c9a
+off,A: four answers that end one after the other,1,1,360,360,360,yes,3.186,2c001cb314c1
+off,"B: one writer, others asked again",1,1,300,300,300,yes,3.061,d5862becbee7
+off,"B: one writer, others asked again",3,1,8,8,8,yes,1.6,e60dc7d5d6d9
+off,"B: one writer, others asked again",0,1,8,8,8,yes,2.0,fccbd55c57ad
+off,"B: one writer, others asked again",3,2,8,8,8,yes,1.6,36a4692528a2
+off,"B: one writer, others asked again",0,2,8,8,8,yes,2.0,fccbd55c57ad
+off,"B: one writer, others asked again",3,3,8,8,8,yes,1.333,18a34fdf1119
+off,"B: one writer, others asked again",0,3,8,8,8,yes,2.0,fccbd55c57ad
+off,"B: one writer, others asked again",3,4,8,8,8,yes,1.6,36a4692528a2
+off,read a prompt,0,2,1,1,1,not asked,1.0,f4a7dcbed0eb
+off,C: up to the end of the context,0,1,200,49,49,not asked,1.885,82925911ebfe
+off,C: up to the end of the context,2,1,160,160,160,yes,3.137,e1117a7bb091
+gaps,read a prompt,0,1,1,1,1,not asked,1.0,1a55941e9b13
+gaps,read a prompt,1,1,1,1,1,yes,1.0,963a843fd531
+gaps,read a prompt,2,1,1,1,1,not asked,1.0,afc1690a3312
+gaps,read a prompt,3,1,1,1,1,not asked,1.0,afc1690a3312
+gaps,A: four answers that end one after the other,2,1,90,90,12,yes,3.214,d6d66d5231e1
+gaps,A: four answers that end one after the other,0,1,180,180,20,yes,3.103,4d6f9c40bac6
+gaps,A: four answers that end one after the other,3,1,270,270,49,yes,2.812,97bd4e166fbd
+gaps,A: four answers that end one after the other,1,1,360,360,360,yes,3.186,2c001cb314c1
+gaps,"B: one writer, others asked again",1,1,300,300,136,yes,2.521,023d13f82edd
+gaps,"B: one writer, others asked again",3,1,8,8,8,yes,1.6,e60dc7d5d6d9
+gaps,"B: one writer, others asked again",0,1,8,8,8,yes,2.0,fccbd55c57ad
+gaps,"B: one writer, others asked again",3,2,8,8,8,yes,1.6,36a4692528a2
+gaps,"B: one writer, others asked again",0,2,8,8,8,yes,2.0,fccbd55c57ad
+gaps,"B: one writer, others asked again",3,3,8,8,8,yes,1.333,18a34fdf1119
+gaps,"B: one writer, others asked again",0,3,8,8,8,yes,2.0,fccbd55c57ad
+gaps,"B: one writer, others asked again",3,4,8,8,8,yes,1.6,36a4692528a2
+gaps,read a prompt,0,2,1,1,1,not asked,1.0,f4a7dcbed0eb
+gaps,C: up to the end of the context,0,1,200,49,49,not asked,1.885,82925911ebfe
+gaps,C: up to the end of the context,2,1,160,160,12,yes,3.265,2767da053501
+table,read a prompt,0,1,1,1,1,not asked,1.0,1a55941e9b13
+table,read a prompt,1,1,1,1,1,yes,1.0,963a843fd531
+table,read a prompt,2,1,1,1,1,not asked,1.0,afc1690a3312
+table,read a prompt,3,1,1,1,1,not asked,1.0,afc1690a3312
+table,A: four answers that end one after the other,2,1,90,90,90,yes,2.903,05799b44bef1
+table,A: four answers that end one after the other,0,1,180,180,180,yes,2.647,e505bffa0a67
+table,A: four answers that end one after the other,3,1,270,270,270,yes,3.14,ca707f1b3c9a
+table,A: four answers that end one after the other,1,1,360,360,360,yes,4.0,2c001cb314c1
+table,"B: one writer, others asked again",1,1,300,300,300,yes,4.615,d5862becbee7
+table,"B: one writer, others asked again",3,1,8,8,8,yes,2.0,e60dc7d5d6d9
+table,"B: one writer, others asked again",0,1,8,8,8,yes,2.0,fccbd55c57ad
+table,"B: one writer, others asked again",3,2,8,8,8,yes,1.6,36a4692528a2
+table,"B: one writer, others asked again",0,2,8,8,8,yes,2.0,fccbd55c57ad
+table,"B: one writer, others asked again",3,3,8,8,8,yes,1.333,18a34fdf1119
+table,"B: one writer, others asked again",0,3,8,8,8,yes,2.0,fccbd55c57ad
+table,"B: one writer, others asked again",3,4,8,8,8,yes,1.6,36a4692528a2
+table,read a prompt,0,2,1,1,1,not asked,1.0,f4a7dcbed0eb
+table,C: up to the end of the context,0,1,200,50,5,not asked,2.941,db63ac3931a6
+table,C: up to the end of the context,2,1,160,160,91,yes,4.444,6a831fb3295b
+"table, separate drafter",read a prompt,0,1,1,1,1,not asked,1.0,1a55941e9b13
+"table, separate drafter",read a prompt,1,1,1,1,1,yes,1.0,963a843fd531
+"table, separate drafter",read a prompt,2,1,1,1,1,not asked,1.0,afc1690a3312
+"table, separate drafter",read a prompt,3,1,1,1,1,not asked,1.0,afc1690a3312
+"table, separate drafter",A: four answers that end one after the other,2,1,90,90,90,yes,2.903,05799b44bef1
+"table, separate drafter",A: four answers that end one after the other,0,1,180,180,180,yes,2.647,e505bffa0a67
+"table, separate drafter",A: four answers that end one after the other,3,1,270,270,134,yes,3.176,89bda8f4ec9b
+"table, separate drafter",A: four answers that end one after the other,1,1,360,360,360,yes,4.0,2c001cb314c1
+"table, separate drafter","B: one writer, others asked again",1,1,300,300,300,yes,4.615,d5862becbee7
+"table, separate drafter","B: one writer, others asked again",3,1,8,8,8,yes,2.0,e60dc7d5d6d9
+"table, separate drafter","B: one writer, others asked again",0,1,8,8,8,yes,2.0,fccbd55c57ad
+"table, separate drafter","B: one writer, others asked again",3,2,8,8,8,yes,1.6,36a4692528a2
+"table, separate drafter","B: one writer, others asked again",0,2,8,8,8,yes,2.0,fccbd55c57ad
+"table, separate drafter","B: one writer, others asked again",3,3,8,8,8,yes,1.333,18a34fdf1119
+"table, separate drafter","B: one writer, others asked again",0,3,8,8,8,yes,2.0,fccbd55c57ad
+"table, separate drafter","B: one writer, others asked again",3,4,8,8,8,yes,1.6,36a4692528a2
+"table, separate drafter",read a prompt,0,2,1,1,1,not asked,1.0,f4a7dcbed0eb
+"table, separate drafter",C: up to the end of the context,0,1,200,50,5,not asked,2.941,db63ac3931a6
+"table, separate drafter",C: up to the end of the context,2,1,160,160,91,yes,4.444,6a831fb3295b
+table and gaps,read a prompt,0,1,1,1,1,not asked,1.0,1a55941e9b13
+table and gaps,read a prompt,1,1,1,1,1,yes,1.0,963a843fd531
+table and gaps,read a prompt,2,1,1,1,1,not asked,1.0,afc1690a3312
+table and gaps,read a prompt,3,1,1,1,1,not asked,1.0,afc1690a3312
+table and gaps,A: four answers that end one after the other,2,1,90,90,90,yes,2.903,05799b44bef1
+table and gaps,A: four answers that end one after the other,0,1,180,180,12,yes,3.158,4d3aa35075be
+table and gaps,A: four answers that end one after the other,3,1,270,270,270,yes,3.253,ca707f1b3c9a
+table and gaps,A: four answers that end one after the other,1,1,360,360,109,yes,4.138,7939051f5657
+table and gaps,"B: one writer, others asked again",1,1,300,300,109,yes,4.762,4b42f0274bf5
+table and gaps,"B: one writer, others asked again",3,1,8,8,8,yes,2.0,e60dc7d5d6d9
+table and gaps,"B: one writer, others asked again",0,1,8,8,8,yes,2.0,fccbd55c57ad
+table and gaps,"B: one writer, others asked again",3,2,8,8,8,yes,1.6,36a4692528a2
+table and gaps,"B: one writer, others asked again",0,2,8,8,8,yes,2.0,fccbd55c57ad
+table and gaps,"B: one writer, others asked again",3,3,8,8,8,yes,1.333,18a34fdf1119
+table and gaps,"B: one writer, others asked again",0,3,8,8,8,yes,2.0,fccbd55c57ad
+table and gaps,"B: one writer, others asked again",3,4,8,8,8,yes,1.6,36a4692528a2
+table and gaps,read a prompt,0,2,1,1,1,not asked,1.0,f4a7dcbed0eb
+table and gaps,C: up to the end of the context,0,1,200,50,5,not asked,2.941,db63ac3931a6
+table and gaps,C: up to the end of the context,2,1,160,160,12,yes,5.161,2767da053501
+"table and gaps, 6 rows",read a prompt,0,1,1,1,1,not asked,1.0,1a55941e9b13
+"table and gaps, 6 rows",read a prompt,1,1,1,1,1,yes,1.0,963a843fd531
+"table and gaps, 6 rows",read a prompt,2,1,1,1,1,not asked,1.0,afc1690a3312
+"table and gaps, 6 rows",read a prompt,3,1,1,1,1,not asked,1.0,afc1690a3312
+"table and gaps, 6 rows",A: four answers that end one after the other,2,1,90,90,90,yes,1.0,05799b44bef1
+"table and gaps, 6 rows",A: four answers that end one after the other,0,1,180,180,39,yes,1.286,cd84ad516aad
+"table and gaps, 6 rows",A: four answers that end one after the other,3,1,270,270,49,yes,1.552,fbc7bf74bb99
+"table and gaps, 6 rows",A: four answers that end one after the other,1,1,360,360,360,yes,1.905,2c001cb314c1
+"table and gaps, 6 rows","B: one writer, others asked again",1,1,300,300,109,yes,3.333,4b42f0274bf5
+"table and gaps, 6 rows","B: one writer, others asked again",3,1,8,8,8,yes,1.6,e60dc7d5d6d9
+"table and gaps, 6 rows","B: one writer, others asked again",0,1,8,8,8,yes,1.333,fccbd55c57ad
+"table and gaps, 6 rows","B: one writer, others asked again",3,2,8,8,8,yes,1.6,36a4692528a2
+"table and gaps, 6 rows","B: one writer, others asked again",0,2,8,8,8,yes,1.333,fccbd55c57ad
+"table and gaps, 6 rows","B: one writer, others asked again",3,3,8,8,8,yes,1.333,18a34fdf1119
+"table and gaps, 6 rows","B: one writer, others asked again",0,3,8,8,8,yes,1.333,fccbd55c57ad
+"table and gaps, 6 rows","B: one writer, others asked again",3,4,8,8,8,yes,1.6,36a4692528a2
+"table and gaps, 6 rows",read a prompt,0,2,1,1,1,not asked,1.0,f4a7dcbed0eb
+"table and gaps, 6 rows",C: up to the end of the context,0,1,200,49,24,not asked,1.885,48fd9b23b734
+"table and gaps, 6 rows",C: up to the end of the context,2,1,160,160,160,yes,3.137,e1117a7bb091

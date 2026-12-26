@@ -1,1 +1,4 @@
 e168ea9e0d3919a0e59d7fd0becb60c0d0465de4eeca561c7fd302b575b2d78c  0001-server-spec-draft-kv-unified.patch
+c3dc99daf2dc13eec9a9a5d8e50b0bdc12d9c0af20381614010fdbec7accaa90  0002-server-spec-draft-n-by-slots.patch
+ca3ca58039dc0d961e5c592526bdc6f2f79c832168bd7789e6980dde64431382  0003-kv-cache-stream-gaps.patch
+be64b1240cfe590da58c09987c6665b606bbb31d390df65f8befd35c0a67c3da  0004-tests-kv-stream-gaps.patch

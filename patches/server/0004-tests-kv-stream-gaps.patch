@@ -1,0 +1,324 @@
+tests: slots with a gap in one ubatch against the same slots in stock's pieces and alone (test only)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT, with patches 0001 to 0003 of this series.
+Writes one line per step with the differences of all logits; a faulty read of a neighbour was planted in a build of its own
+and is not part of this patch.
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3c61e1c06..194ce966c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1,5 +1,10 @@
+ find_package(Threads REQUIRED)
+ 
++# test-only: sequences with non-consecutive streams in one ubatch against the same sequences alone (LLAMA_KV_STREAM_GAPS)
++add_executable(test-kv-stream-gaps test-kv-stream-gaps.cpp)
++target_compile_features(test-kv-stream-gaps PRIVATE cxx_std_17)
++target_link_libraries(test-kv-stream-gaps PRIVATE llama ggml Threads::Threads)
++
+ llama_add_compile_flags()
+ 
+ # Optional args:
+diff --git a/tests/test-kv-stream-gaps.cpp b/tests/test-kv-stream-gaps.cpp
+new file mode 100644
+index 000000000..46ddb6cea
+--- /dev/null
++++ b/tests/test-kv-stream-gaps.cpp
+@@ -0,0 +1,297 @@
++// Sequences decoded together against the same sequences decoded alone: same tokens, same positions, all logits.
++// The reference is made first, each sequence on its own. Then the cache is cleared, the prompts are read again and all joint steps follow each other
++// without another decode between them, so that the graph really changes from one set of streams to the next.
++// Layout "wrap": all prompts are longer than the window cache (2,560 cells) and in the same step of n_kv, so only the streams differ. Layout "short": different lengths.
++// usage: test-kv-stream-gaps MODEL TEXT OUT.jsonl gaps|split|fault   (LLAMA_KV_STREAM_GAPS is set here: split = not set; fault = gaps, only the first step of "wrap")
++// DEADLINE: seconds after which it gives up between two decodes.
++// One line per step with unrounded differences. The verdict is made by judge.py, together with the ubatch log (LLAMA_UBATCH_LOG_PATH):
++// t0 and t1 enclose the joint decode, so that the number of ubatches can be counted.
++#include "ggml-backend.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++static const int N_SEQ = 4;
++
++[[noreturn]] static void die(const std::string & msg) {
++    fprintf(stderr, "ERROR: %s\n", msg.c_str());
++    exit(2);
++}
++
++static int64_t t_start = 0;
++
++struct part { int seq; int rows; };
++
++struct state {
++    llama_context   * ctx   = nullptr;
++    llama_batch_ext * batch = nullptr;
++    int n_vocab = 0;
++    std::vector<llama_token> text[N_SEQ]; // the text of each sequence, its next token is text[seq][pos[seq]]
++    int pos[N_SEQ] = {};
++};
++
++// decodes the next rows of the given sequences, returns the logits of all rows in the order of the batch
++static std::vector<float> decode(state & st, const std::vector<part> & parts, bool output, int64_t * t0 = nullptr, int64_t * t1 = nullptr) {
++    static const char * const deadline = getenv("DEADLINE");
++    if (deadline && ggml_time_us() > atoll(deadline)*1000000LL + t_start) {
++        die("out of time");
++    }
++    llama_batch_ext_clear(st.batch);
++    int n = 0;
++    for (const auto & p : parts) {
++        for (int i = 0; i < p.rows; ++i, ++n) {
++            const llama_pos pos = st.pos[p.seq] + i;
++            if ((size_t) pos >= st.text[p.seq].size()) {
++                die("the text is too short");
++            }
++            const int32_t idx = llama_batch_ext_add_token(st.batch, p.seq, st.text[p.seq][pos]);
++            if (idx != n) {
++                die("cannot add a token");
++            }
++            llama_batch_ext_set_pos(st.batch, idx, &pos);
++            llama_batch_ext_set_output_logits(st.batch, idx, output);
++        }
++    }
++    if (t0) { *t0 = ggml_time_us(); }
++    if (llama_process(st.ctx, LLAMA_PROCESS_TYPE_DECODE, st.batch) != 0) {
++        die("decode failed");
++    }
++    llama_synchronize(st.ctx);
++    if (t1) { *t1 = ggml_time_us(); }
++    std::vector<float> res;
++    if (output) {
++        res.resize((size_t) n*st.n_vocab);
++        for (int i = 0; i < n; ++i) {
++            const float * l = llama_get_logits_ith(st.ctx, i);
++            if (!l) {
++                die("no logits");
++            }
++            memcpy(res.data() + (size_t) i*st.n_vocab, l, st.n_vocab*sizeof(float));
++        }
++    }
++    return res;
++}
++
++static void forget(state & st, const std::vector<part> & parts) {
++    for (const auto & p : parts) {
++        if (!llama_memory_seq_rm(llama_get_memory(st.ctx), p.seq, st.pos[p.seq], -1)) {
++            die("cannot remove tokens");
++        }
++    }
++}
++
++struct diff { double max = 0, kl = 0, flip_margin = 0; int flips = 0, rows = 0; bool finite = true, bits = true; };
++
++static void compare(diff & d, const float * a, const float * b, int n_vocab) {
++    double za = 0, zb = 0, ma = -INFINITY, mb = -INFINITY, m2 = -INFINITY;
++    int ia = 0, ib = 0;
++    for (int k = 0; k < n_vocab; ++k) {
++        if (!std::isfinite(a[k]) || !std::isfinite(b[k])) {
++            d.finite = false;
++            return;
++        }
++        d.max = std::max(d.max, std::fabs((double) a[k] - b[k]));
++        if (a[k] > ma) { m2 = ma; ma = a[k]; ia = k; } else if (a[k] > m2) { m2 = a[k]; }
++        if (b[k] > mb) { mb = b[k]; ib = k; }
++    }
++    for (int k = 0; k < n_vocab; ++k) { za += std::exp(a[k] - ma); zb += std::exp(b[k] - mb); }
++    double kl = 0;
++    for (int k = 0; k < n_vocab; ++k) {
++        const double la = a[k] - ma - std::log(za), lb = b[k] - mb - std::log(zb);
++        kl += std::exp(la)*(la - lb);
++    }
++    d.kl = std::max(d.kl, kl);
++    if (ia != ib) { d.flips++; d.flip_margin = std::max(d.flip_margin, ma - m2); }
++    d.bits = d.bits && memcmp(a, b, n_vocab*sizeof(float)) == 0;
++    d.rows++;
++}
++
++static void read_prompt(state & st, int seq, int n) {
++    for (int left = n; left > 0; ) {
++        const int k = std::min(left, 512);
++        decode(st, { { seq, k } }, false);
++        st.pos[seq] += k;
++        left -= k;
++    }
++}
++
++int main(int argc, char ** argv) {
++    const std::string arm = argc == 5 ? argv[4] : "";
++    if (arm != "gaps" && arm != "split" && arm != "fault") {
++        die("usage: test-kv-stream-gaps MODEL TEXT OUT.jsonl gaps|split|fault");
++    }
++    ggml_time_init();
++    t_start = ggml_time_us();
++    if (arm != "split") { setenv("LLAMA_KV_STREAM_GAPS", "1", 1); } else { unsetenv("LLAMA_KV_STREAM_GAPS"); }
++
++    ggml_backend_load_all();
++    llama_backend_init();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
++    if (!dev) { dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU); }
++    if (!dev) { die("no GPU device"); }
++    ggml_backend_dev_t devs[2] = { dev, nullptr };
++
++    llama_model_params mp = llama_model_default_params();
++    mp.devices      = devs;
++    mp.n_gpu_layers = 999;
++    llama_model * model = llama_model_load_from_file(argv[1], mp);
++    if (!model) { die("cannot load the model"); }
++
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx           = N_SEQ*4096;
++    cp.n_batch         = 512;
++    cp.n_ubatch        = 512;
++    cp.n_seq_max       = N_SEQ;
++    cp.kv_unified      = false;
++    cp.swa_full        = false; // as in the server: 2,560 cells, used again when their tokens have left the window
++    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    state st;
++    st.ctx = llama_init_from_model(model, cp);
++    if (!st.ctx) { die("cannot create the context"); }
++    st.batch = llama_batch_ext_init(st.ctx);
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    st.n_vocab = llama_vocab_n_tokens(vocab);
++
++    std::stringstream ss;
++    { std::ifstream f(argv[2]); if (!f) { die("cannot read the text"); } ss << f.rdbuf(); }
++    const std::string text = ss.str();
++    // own secret and own part of the text for every sequence; variant 1 has another secret and another text of the same length
++    auto fill = [&](int seq, int variant) {
++        static const char * word[2][N_SEQ] = { { "walrus", "copper", "meadow", "violin" }, { "anchor", "silver", "desert", "guitar" } };
++        const size_t part = text.size()/(2*N_SEQ);
++        const std::string s = std::string("The code word is ") + word[variant][seq] + ".\n" + text.substr((2*seq + variant)*part, part);
++        std::vector<llama_token> toks(s.size() + 8);
++        const int32_t n = llama_tokenize(vocab, s.c_str(), (int32_t) s.size(), toks.data(), (int32_t) toks.size(), true, false);
++        if (n < 4000) { die("the text is too short: " + std::to_string(n) + " tokens"); }
++        toks.resize(n);
++        return toks;
++    };
++    FILE * out = fopen(argv[3], "a");
++    if (!out) { die("cannot write the results"); }
++    int step = 0;
++    // by_seq[i]: the differences of parts[i], pos_min and pos_max: what the window cache holds of it
++    auto report = [&](const char * layout, const char * kind, const std::vector<part> & parts, const std::vector<diff> & by_seq, int64_t t0, int64_t t1) {
++        fprintf(out, "{\"arm\":\"%s\",\"layout\":\"%s\",\"step\":%d,\"kind\":\"%s\",\"t0\":%lld,\"t1\":%lld,\"seqs\":[", arm.c_str(), layout, step++, kind, (long long) t0, (long long) t1);
++        for (size_t i = 0; i < parts.size(); ++i) {
++            const diff & d = by_seq[i];
++            fprintf(out, "%s{\"seq\":%d,\"rows\":%d,\"compared\":%d,\"finite\":%s,\"max\":%.17g,\"kl\":%.17g,\"flips\":%d,\"flip_margin\":%.17g,\"bits\":%s,\"pos_min\":%d,\"pos_max\":%d}",
++                    i ? "," : "", parts[i].seq, parts[i].rows, d.rows, d.finite ? "true" : "false", d.max, d.kl, d.flips, d.flip_margin, d.bits ? "true" : "false",
++                    (int) llama_memory_seq_pos_min(llama_get_memory(st.ctx), parts[i].seq), (int) llama_memory_seq_pos_max(llama_get_memory(st.ctx), parts[i].seq));
++        }
++        fprintf(out, "]}\n");
++        fflush(out);
++    };
++    // the differences of each sequence between two results for the same parts, without the sequence skip
++    auto compare_parts = [&](const std::vector<part> & parts, const std::vector<float> & a, const std::vector<float> & b, int skip = -1) {
++        std::vector<diff> res(parts.size());
++        size_t r = 0;
++        for (size_t i = 0; i < parts.size(); ++i) {
++            for (int k = 0; k < parts[i].rows; ++k, ++r) {
++                if (parts[i].seq != skip) {
++                    compare(res[i], a.data() + r*st.n_vocab, b.data() + r*st.n_vocab, st.n_vocab);
++                }
++            }
++        }
++        return res;
++    };
++
++    struct layout { const char * name; int len[N_SEQ]; std::vector<std::vector<part>> steps; };
++    std::vector<layout> layouts = {
++        { "wrap", { 2600, 2640, 2680, 2620 }, {
++            { {0, 4}, {1, 4}, {3, 4} }, { {0, 4}, {1, 4}, {3, 4} }, // the same set again: the graph must be used again
++            { {0, 8}, {2, 8} }, { {1, 8}, {3, 8} }, { {1, 8}, {2, 8} }, { {0, 8}, {3, 8} }, { {1, 8}, {3, 8} }, { {1, 8}, {3, 8} }, // the same shape, other streams
++            { {0, 4}, {2, 4}, {3, 4} }, { {3, 4}, {0, 4}, {1, 4} }, { {0, 4}, {1, 4}, {2, 4}, {3, 4} }, { {1, 4}, {2, 4}, {3, 4} }, { {0, 8}, {1, 8} },
++            { {1, 4}, {3, 4}, {0, 40} }, // writers and a reader with a lower number
++        } },
++        { "short", { 300, 700, 2700, 1200 }, {
++            { {0, 4}, {1, 4}, {3, 4} }, { {1, 8}, {3, 8} }, { {0, 8}, {2, 8} }, { {1, 8}, {3, 8} }, { {1, 8}, {2, 8} }, { {0, 8}, {3, 8} }, { {1, 4}, {3, 4}, {0, 40} },
++        } },
++    };
++    if (arm == "fault") {
++        layouts.resize(1);
++        layouts[0].steps.resize(1);
++    }
++
++    for (const auto & lay : layouts) {
++        // starts again with the prompts of this layout
++        auto read_all = [&]() {
++            llama_memory_clear(llama_get_memory(st.ctx), true);
++            for (int s = 0; s < N_SEQ; ++s) {
++                st.text[s] = fill(s, 0);
++                st.pos[s]  = 0;
++                read_prompt(st, s, lay.len[s]);
++            }
++        };
++
++        // the reference: every sequence alone through all steps
++        read_all();
++        std::vector<std::vector<std::vector<float>>> alone(lay.steps.size());
++        for (size_t k = 0; k < lay.steps.size(); ++k) {
++            const auto & parts = lay.steps[k];
++            int n_min = parts[0].rows;
++            for (const auto & p : parts) { n_min = std::min(n_min, p.rows); }
++            for (const auto & p : parts) {
++                // the longer part of a joint batch is cut at the length of the shortest one, cut it here too: other row counts use other kernels
++                const int n_first = arm == "split" ? p.rows : n_min;
++                std::vector<float> res;
++                for (int left = p.rows, n = n_first; left > 0; left -= n, n = left) {
++                    const auto cur = decode(st, { { p.seq, n } }, true);
++                    st.pos[p.seq] += n;
++                    res.insert(res.end(), cur.begin(), cur.end());
++                }
++                alone[k].push_back(std::move(res));
++            }
++        }
++
++        // together, without any other decode between the steps
++        read_all();
++        for (size_t k = 0; k < lay.steps.size(); ++k) {
++            const auto & parts = lay.steps[k];
++            std::vector<float> ref;
++            for (const auto & a : alone[k]) { ref.insert(ref.end(), a.begin(), a.end()); }
++            int64_t t0, t1;
++            const auto all = decode(st, parts, true, &t0, &t1);
++            for (const auto & p : parts) { st.pos[p.seq] += p.rows; }
++            report(lay.name, "joint", parts, compare_parts(parts, ref, all), t0, t1);
++        }
++
++        if (strcmp(lay.name, "wrap") != 0 || arm == "fault") {
++            continue;
++        }
++
++        // another text of the same length in a neighbour must not change the others: 2 is skipped, 1 takes part
++        // all these decodes have the same shape; the repeat without a change shows what a plain repetition changes
++        const std::vector<part> parts = { {0, 4}, {1, 4}, {3, 4} };
++        const auto a = decode(st, parts, true);
++        forget(st, parts);
++        for (int changed : { -1, 2, 1 }) {
++            if (changed >= 0) {
++                const int n = st.pos[changed];
++                if (!llama_memory_seq_rm(llama_get_memory(st.ctx), changed, -1, -1)) { die("cannot clear a sequence"); }
++                st.pos[changed]  = 0;
++                st.text[changed] = fill(changed, 1);
++                read_prompt(st, changed, n);
++            }
++            int64_t t0, t1;
++            const auto b = decode(st, parts, true, &t0, &t1);
++            report(lay.name, changed < 0 ? "repeat" : changed == 2 ? "skipped neighbour changed" : "joint neighbour changed", parts, compare_parts(parts, a, b, changed), t0, t1);
++            forget(st, parts);
++        }
++    }
++    fprintf(out, "{\"arm\":\"%s\",\"kind\":\"end\",\"steps\":%d}\n", arm.c_str(), step);
++    fclose(out);
++    llama_batch_ext_free(st.batch);
++    llama_free(st.ctx);
++    llama_model_free(model);
++    llama_backend_free();
++    return 0;
++}

@@ -1,0 +1,305 @@
+kv-cache: sequences with non-consecutive streams can share a ubatch (experiment)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT, with 0001-server-spec-draft-kv-unified.patch.
+Off unless LLAMA_KV_STREAM_GAPS=1 is set, and only for Muse Glimmer with one KV stream per sequence.
+
+The cache is read through one view over a range of streams, so stock puts only consecutive sequences into a
+ubatch: slots 0, 1 and 3 need two. With the setting the sequences are sorted and may have one gap, and every layer
+runs one attention per run of consecutive streams. Writes, masks and positions are already kept per stream.
+
+Two runs cover every choice of up to four streams. With more streams, sequences after the second run go into the
+next ubatch. The graph gets room for the second run (32 nodes per layer, about 11 are used).
+
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index 06e63b478..bc288f79a 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -721,7 +721,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+     return ubatch_add(idxs, idxs.size(), false);
+ }
+ 
+-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
++llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_runs_max) {
+     if (sequential && has_cpl) {
+         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
+ 
+@@ -748,8 +748,8 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+             }
+         }
+ 
+-        // accept only increasing sequence ids
+-        if (sequential) {
++        // accept only consecutive sequence ids: the K/V views of a ubatch cover a range of streams
++        if (sequential && n_runs_max <= 1) {
+             add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
+         }
+ 
+@@ -764,6 +764,35 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+         }
+     }
+ 
++    // the KV cache expects the sequences of a ubatch in the order of seq_id_unq
++    // without coupled sequences each set has exactly one sequence
++    if (sequential && n_runs_max > 1) {
++        const auto seq_first = [](const seq_set_t & seq_set) {
++            uint32_t s = 0;
++            while (s < LLAMA_MAX_SEQ && !seq_set.test(s)) {
++                ++s;
++            }
++            return s;
++        };
++        std::sort(cur_seq_set.begin(), cur_seq_set.end(), [&](const seq_set_t & a, const seq_set_t & b) {
++            return seq_first(a) < seq_first(b);
++        });
++
++        // the graph grows with every run: the sequences after the last allowed run and those that exceed n_ubatch have to wait
++        uint32_t n_runs = 0;
++        size_t   n_keep = 0;
++        while (n_keep < cur_seq_set.size() && n_keep < n_ubatch) {
++            if (n_keep == 0 || seq_first(cur_seq_set[n_keep]) != seq_first(cur_seq_set[n_keep - 1]) + 1) {
++                n_runs++;
++            }
++            if (n_runs > n_runs_max) {
++                break;
++            }
++            n_keep++;
++        }
++        cur_seq_set.resize(n_keep);
++    }
++
+     uint32_t n_seqs = cur_seq_set.size();
+ 
+     // we are done
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index 7a9152ef5..0870f88df 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -212,7 +212,8 @@ public:
+     // make ubatches of equal-length sequences sets
+     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
+     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
+-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
++    // n_runs_max > 1: with sequential == true, the sequence ids can form up to this many runs, f.ex. 0, 1 and 3; they are sorted
++    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_runs_max = 1);
+ 
+     // sequence-set-wise split - each ubatch contains a single sequence-set
+     // TODO: extend to support multiple _full_ sequences in the ubatch
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 454d4fe9e..ddadc8c3e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -6,6 +6,7 @@
+ #include "llama-impl.h"
+ #include "llama-batch.h"
+ #include "llama-io.h"
++#include "llama-kv-cache-iswa.h"
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+@@ -3244,6 +3245,10 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += 16u*model.hparams.n_layer_all;
+     }
+ 
++    // one more attention per layer for every further run of streams, with views of Q, K, V and the mask and a concat
++    // about 11 nodes with flash attention and 20 without, see build_attn_iswa_impl
++    res += 32u*model.hparams.n_layer_all*(llama_kv_cache_iswa::n_stream_runs(model, cparams.kv_unified, cparams.n_seq_max) - 1);
++
+     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+     for (const auto & [seq_id, sampler] : sampling.samplers) {
+         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 167a13688..f49b555e5 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3915,11 +3915,34 @@ static ggml_tensor * build_attn_iswa_impl(
+     }
+ 
+     ggml_tensor * q = q_cur;
+-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
++    ggml_tensor * cur = nullptr;
+ 
+-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++    if (use_kv_cur || !mctx_cur->has_stream_gaps()) {
++        ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
++        ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
++
++        cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
++                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++    } else {
++        // the streams of this ubatch have gaps (see LLAMA_KV_STREAM_GAPS): one attention per run of consecutive streams
++        // the rows of a stream are next to each other, in the order of the streams, as is the last dimension of the mask
++        GGML_ASSERT(!kv_rows && !bias && !bias_idxs && !v_mla);
++        GGML_ASSERT(q->ne[3] == 1 && q->ne[2] % kq_mask->ne[3] == 0);
++
++        const int64_t n_tps = q->ne[2]/kq_mask->ne[3];
++
++        for (const auto & run : mctx_cur->get_stream_runs()) {
++            ggml_tensor * q_run = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_tps*run.n, q->nb[1], q->nb[2], q->nb[2]*n_tps*run.i0);
++            ggml_tensor * m_run = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], run.n,
++                    kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], kq_mask->nb[3]*run.i0);
++
++            ggml_tensor * cur_run = gctx.build_attn_mha(q_run, mctx_cur->get_k(ctx0, il, run), mctx_cur->get_v(ctx0, il, run),
++                    m_run, nullptr, nullptr, nullptr, sinks, nullptr, 0, kq_scale, il,
++                    mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++
++            cur = cur ? ggml_concat(ctx0, cur, cur_run, 1) : cur_run;
++        }
++    }
+     gctx.cb(cur, "kqv_out", il);
+ 
+     if (v_rot) {
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e0165..4b269b9ea 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
++#include <cstring>
+ 
+ //
+ // llama_kv_cache_iswa
+@@ -47,7 +49,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) : unified(unified) {
++    const  layer_share_cb & share) : unified(unified), n_runs_max(n_stream_runs(model, unified, n_seq_max)) {
++
++    if (n_runs_max > 1) {
++        LLAMA_LOG_INFO("%s: the streams of a ubatch can form %u runs\n", __func__, n_runs_max);
++    }
+ 
+     // chain filters
+     const layer_filter_cb filter_base = [&](int32_t il) {
+@@ -105,6 +111,18 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+ }
+ 
++uint32_t llama_kv_cache_iswa::n_stream_runs(const llama_model & model, bool unified, uint32_t n_seq_max) {
++    // only for models whose graph reads the cache with the build_attn() for llm_graph_input_attn_kv_iswa and nothing else
++    if (unified || n_seq_max < 3 || model.arch != LLM_ARCH_MUSE_GLIMMER) {
++        return 1;
++    }
++
++    const char * LLAMA_KV_STREAM_GAPS = getenv("LLAMA_KV_STREAM_GAPS");
++
++    // two runs are enough for every choice of up to 4 streams
++    return LLAMA_KV_STREAM_GAPS && strcmp(LLAMA_KV_STREAM_GAPS, "1") == 0 ? 2 : 1;
++}
++
+ void llama_kv_cache_iswa::clear(bool data) {
+     kv_base->clear(data);
+     kv_swa ->clear(data);
+@@ -204,7 +222,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
+ 
+         std::vector<llama_ubatch> ubatches;
+         while (true) {
+-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
++            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0, n_runs_max);
+ 
+             if (ubatch.n_tokens == 0) {
+                 break;
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 65aba2af7..78da8f812 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -87,12 +87,19 @@ public:
+     // llama_kv_cache_iswa specific API
+     //
+ 
++    // env: LLAMA_KV_STREAM_GAPS=1 - the streams of a ubatch can have one gap, f.ex. 0, 1 and 3
++    // returns the highest number of runs of consecutive streams in a ubatch, more than 1 adds nodes to the graph of each layer
++    static uint32_t n_stream_runs(const llama_model & model, bool unified, uint32_t n_seq_max);
++
+     llama_kv_cache * get_base() const;
+     llama_kv_cache * get_swa () const;
+ 
+ private:
+     const bool unified;
+ 
++    // number of runs of consecutive streams in a ubatch, see n_stream_runs()
++    const uint32_t n_runs_max;
++
+     std::unique_ptr<llama_kv_cache> kv_base;
+     std::unique_ptr<llama_kv_cache> kv_swa;
+ };
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 129bb6da5..e04f9f58f 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3235,6 +3235,45 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
+     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+ }
+ 
++bool llama_kv_cache_context::has_stream_gaps() const {
++    const auto & sinfo = sinfos[i_cur];
++
++    // the streams are sorted
++    return sinfo.s1 - sinfo.s0 + 1 > sinfo.n_stream();
++}
++
++std::vector<llama_kv_cache_context::stream_run> llama_kv_cache_context::get_stream_runs() const {
++    std::vector<stream_run> res;
++
++    const auto & strm = sinfos[i_cur].strm;
++
++    for (uint32_t i = 0; i < strm.size(); ++i) {
++        if (!res.empty() && (uint32_t) strm[i] == res.back().s0 + res.back().n) {
++            res.back().n++;
++        } else {
++            res.push_back({ i, (uint32_t) strm[i], 1 });
++        }
++    }
++
++    return res;
++}
++
++// get_k() and get_v() of the cache read only the range of streams from the slot info
++static llama_kv_cache::slot_info slot_info_from_run(const llama_kv_cache_context::stream_run & run) {
++    llama_kv_cache::slot_info res;
++    res.s0 = run.s0;
++    res.s1 = run.s0 + run.n - 1;
++    return res;
++}
++
++ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il, const stream_run & run) const {
++    return kv->get_k(ctx, il, n_kv, slot_info_from_run(run));
++}
++
++ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il, const stream_run & run) const {
++    return kv->get_v(ctx, il, n_kv, slot_info_from_run(run));
++}
++
+ ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
+     return kv->get_k_scale(il);
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index bf14ad6f2..fa759f107 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -439,6 +439,20 @@ public:
+     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
+     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+ 
++    // a view covers a range of streams, so a ubatch whose streams have gaps needs one view per run of consecutive streams
++    struct stream_run {
++        uint32_t i0; // position of the first stream in the ubatch
++        uint32_t s0; // the first stream
++        uint32_t n;  // number of streams
++    };
++
++    bool has_stream_gaps() const;
++
++    std::vector<stream_run> get_stream_runs() const;
++
++    ggml_tensor * get_k(ggml_context * ctx, int32_t il, const stream_run & run) const;
++    ggml_tensor * get_v(ggml_context * ctx, int32_t il, const stream_run & run) const;
++
+     ggml_tensor * get_k_scale(int32_t il) const;
+     ggml_tensor * get_v_scale(int32_t il) const;
+ 

@@ -1,0 +1,227 @@
+server: --spec-draft-n-by-slots, draft length by the number of slots in a step (experiment)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT, with 0001-server-spec-draft-kv-unified.patch.
+Off unless --spec-draft-n-by-slots is set. --spec-draft-rows-max (default 16) has no effect without it.
+
+- The length is decided for every step and is the same for all slots, so that they share a ubatch.
+- Slots that read a prompt count too: each takes as many rows of the first ubatch as a draft. So a ubatch with
+  drafts has at most --spec-draft-rows-max rows. If not even one token per slot fits, the step has no drafts.
+- The draft pass itself gets shorter (dp.n_block), not only its result. It also gets shorter when a slot is
+  close to the end of its context, so that the pass cannot fail for all slots.
+- Refused at start: any drafter but DFlash or DFlash2, values over --spec-draft-n-max, --spec-draft-n-min over 1,
+  a row limit over the physical batch of the draft context, a target that needs checkpoints for drafts, and a target
+  with one cache for all slots (--kv-unified), where one prompt can fill the ubatch of the drafts.
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 58e2bd216..6cc3459bb 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4344,6 +4344,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.kv_unified = true;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_KV_UNIFIED"));
++    add_opt(common_arg(
++        {"--spec-draft-n-by-slots"}, "N0,N1,...",
++        "number of tokens to draft when 1, 2, ... slots take part in a step, the last value is for all higher numbers; "
++        "decided for every step, the same for all slots, needs draft-dflash or draft-dflash2 (default: always --spec-draft-n-max)",
++        [](common_params & params, const std::string & value) {
++            std::vector<int32_t> res;
++            for (const auto & item : string_split<std::string>(value, ',')) {
++                size_t pos = 0;
++                const int n = std::stoi(item, &pos);
++                if (pos != item.size() || n < 1) {
++                    throw std::invalid_argument("invalid value");
++                }
++                res.push_back(n);
++            }
++            params.speculative.draft.n_by_slots = res;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_BY_SLOTS"));
++    add_opt(common_arg(
++        {"--spec-draft-rows-max"}, "N",
++        string_format("with --spec-draft-n-by-slots: shorten the drafts so that the slots of a step have at most N rows together, "
++                      "without drafts if even one token per slot does not fit (default: %d)", params.speculative.draft.n_rows_max),
++        [](common_params & params, int value) {
++            if (value < 2) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.draft.n_rows_max = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_ROWS_MAX"));
+     add_opt(common_arg(
+         {"--spec-synth-len"}, "L",
+         "target mean synthetic acceptance length, including the target token (benchmarking only)",
+diff --git a/common/common.h b/common/common.h
+index cd3f433bc..62fabe4b7 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -374,6 +374,10 @@ struct common_params_speculative_draft {
+     // unified KV cache for the draft context of a block drafter, whatever the target uses: one draft pass for all sequences
+     bool kv_unified = false;
+ 
++    // server: draft length by the number of slots in a step, the last value is for all higher numbers (empty = always n_max)
++    std::vector<int32_t> n_by_slots;
++    int32_t n_rows_max = 16; // with n_by_slots: limit for the rows of the sampled tokens and drafts of all slots in one step
++
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1de69eba8..8cf9e1863 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1370,7 +1370,7 @@ public:
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft = dp.n_block > 0 ? std::min(dp.n_block, params.n_max) : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -1759,7 +1759,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft = dp.n_block > 0 ? std::min(dp.n_block, params.n_max) : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -3372,10 +3372,10 @@ common_speculative_init_result::common_speculative_init_result(
+         pimpl->model.reset(model_dft);
+ 
+         // draft-dflash runs every drafter of the family, the loaded model tells which one it is
+-        if (params.speculative.draft.kv_unified) {
++        if (params.speculative.draft.kv_unified || !params.speculative.draft.n_by_slots.empty()) {
+             const auto variant = llama_model_dflash_variant(model_dft);
+             if (variant != LLAMA_DFLASH_VARIANT_DFLASH && variant != LLAMA_DFLASH_VARIANT_DFLASH2) {
+-                LOG_ERR("%s: --spec-draft-kv-unified needs a DFlash or DFlash2 draft model\n", __func__);
++                LOG_ERR("%s: --spec-draft-kv-unified and --spec-draft-n-by-slots need a DFlash or DFlash2 draft model\n", __func__);
+                 return;
+             }
+         }
+diff --git a/common/speculative.h b/common/speculative.h
+index f4c02049a..b55147d0d 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -82,6 +82,10 @@ struct common_speculative_draft_params {
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
++
++    // > 0: length of the draft block of this pass, set the same for all sequences; only draft-dflash and draft-dflash2 follow it
++    // unlike n_max, which cuts the finished draft, it makes the pass itself shorter
++    int32_t n_block = 0;
+ };
+ 
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c463acf99..d466f47eb 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1443,6 +1443,38 @@ private:
+             }
+         }
+ 
++        if (!params_base.speculative.draft.n_by_slots.empty()) {
++            const auto & draft = params_base.speculative.draft;
++
++            const auto it_max = std::max_element(draft.n_by_slots.begin(), draft.n_by_slots.end());
++
++            // a non-causal batch is not split, so all draft blocks of a step have to fit in one ubatch of the draft context
++            const int32_t n_ubatch = std::min(draft.n_ubatch > 0 ? draft.n_ubatch : params_base.n_ubatch, params_base.n_batch);
++
++            const char * reason = nullptr;
++            if (!common_speculative_is_dflash_only(params_base.speculative)) {
++                reason = "it needs draft-dflash or draft-dflash2 as the only type of speculative decoding";
++            } else if (params_base.kv_unified && params_base.n_parallel > 1) {
++                reason = "it does not work with --kv-unified, a prompt could fill the ubatch of the drafts beyond --spec-draft-rows-max";
++            } else if (*it_max > draft.n_max) {
++                reason = "a value is higher than --spec-draft-n-max";
++            } else if (draft.n_min > 1) {
++                reason = "it does not work with --spec-draft-n-min, which would drop all short drafts";
++            } else if (draft.n_rows_max > n_ubatch) {
++                reason = "--spec-draft-rows-max is higher than the physical batch size of the draft context";
++            }
++            if (reason) {
++                SRV_ERR("--spec-draft-n-by-slots: %s\n", reason);
++                return false;
++            }
++
++            std::string table;
++            for (int n = 1; n <= params_base.n_parallel; ++n) {
++                table += (n > 1 ? ", " : "") + std::to_string(n_draft_by_slots(n));
++            }
++            SRV_INF("draft length with 1 to %d slots in a step: %s (at most %d rows)\n", params_base.n_parallel, table.c_str(), draft.n_rows_max);
++        }
++
+         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+         // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
+         params_base.speculative.draft.ctx_paired = true;
+@@ -1635,6 +1667,12 @@ private:
+ 
+         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
++
++            // a refused draft is decoded again with its old length
++            if (!params_base.speculative.draft.n_by_slots.empty()) {
++                SRV_ERR("%s", "--spec-draft-n-by-slots does not work with a target that needs checkpoints for drafts\n");
++                return false;
++            }
+         }
+ 
+         // setup slots
+@@ -4249,6 +4287,33 @@ private:
+             }
+         });
+ 
++        // one draft length for all slots of this step: sequences with different numbers of rows would not share a ubatch
++        if (!drafting.empty() && !params_base.speculative.draft.n_by_slots.empty()) {
++            // slots that read their prompts can share the first ubatch and take as many rows there as each draft
++            // the prompts are added later, the first ones can fill the batch: this counts all that may get in
++            int32_t n_slots = generating.size();
++            for (auto & slot : slots) {
++                const bool has_prompt = slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED;
++                if (has_prompt && slot_batched->can_batch_with(slot)) {
++                    n_slots++;
++                }
++            }
++
++            int32_t n_block = n_draft_by_slots(n_slots);
++
++            // the block has to fit in the draft context of every slot, or the pass fails and no slot gets a draft
++            for (const auto * slot : drafting) {
++                n_block = std::min(n_block, slot->n_ctx - slot->prompt.n_tokens() - 2);
++            }
++
++            for (const auto * slot : drafting) {
++                auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
++
++                dp.n_block  = n_block;
++                dp.drafting = n_block > 0; // only the sampled token if there is no room for drafts
++            }
++        }
++
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
+             queue_tasks.yield_to_queue([&]() {
+@@ -5509,6 +5574,18 @@ private:
+         });
+     }
+ 
++    // draft length when this many slots take part in a step, see --spec-draft-n-by-slots and --spec-draft-rows-max
++    int32_t n_draft_by_slots(int32_t n_slots) const {
++        const auto & draft = params_base.speculative.draft;
++
++        GGML_ASSERT(n_slots > 0 && !draft.n_by_slots.empty());
++
++        const int32_t n = draft.n_by_slots[std::min<size_t>(n_slots, draft.n_by_slots.size()) - 1];
++
++        // every slot adds its sampled token to the draft, 0 if there is no room for drafts
++        return std::max(0, std::min(n, draft.n_rows_max/n_slots - 1));
++    }
++
+     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+     int n_ctx_slot() const {
+         int res = llama_n_ctx_seq(ctx_tgt);
