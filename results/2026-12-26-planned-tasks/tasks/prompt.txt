@@ -1,0 +1,5 @@
+You are working in the ChronicleDB repository in __WORKSPACE__ (pure Python 3, standard library only).
+
+PLAN.md in the repository root is a finished implementation plan for one change. Carry it out step by step, exactly as written. All design decisions are made: do not redesign, do not add features, and read only the files the plan names.
+
+Write the code and the tests the plan asks for, run the command it gives after each step, and stop when its definition of done holds. Work only inside this folder and do not start other agents. End with a short summary: the files you changed and the last lines of the test output.

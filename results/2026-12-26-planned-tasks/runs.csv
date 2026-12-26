@@ -1,0 +1,13 @@
+run,gpu,setting,agents,repeat,slots,context_per_slot,drafts_max,drafts_by_busy_slots,seconds_for_all_four,tasks_passed,longest_pause_while_another_agent_read_s,peak_gpu_memory_gib,power_mean_w,power_max_w,temperature_max_c
+8065S-1,8065S,before,4 at once,1,4,524288,3,,1036.0,4,7.332,59.6,115,140,82
+8065S-2,8065S,before,2 at once,1,2,524288,7,,1021.2,4,3.919,46.4,118,142,84
+8065S-3,8065S,before,1 at a time,1,1,524288,15,,1124.8,4,0.0,39.7,116,146,82
+8060S-4,8060S,before,4 at once,1,4,131072,3,,1055.0,4,7.219,39.9,113,145,71
+8060S-5,8060S,"combined, fusion off",4 at once,1,4,131072,15,"15,7,3,3",893.5,4,6.218,39.9,114,155,72
+8060S-6,8060S,combined,4 at once,1,4,131072,15,"15,7,3,3",868.7,4,6.071,40.0,114,156,74
+8060S-7,8060S,combined,4 at once,2,4,131072,15,"15,7,3,3",792.1,4,6.219,40.0,115,155,71
+8060S-8,8060S,"combined, 7 drafts for 4",4 at once,1,4,131072,15,"15,7,3,7",738.7,4,3.523,40.0,122,155,73
+8060S-9,8060S,"combined, 7 drafts for 3 and 4",4 at once,1,4,131072,15,"15,7,7,7",635.7,4,3.421,40.0,125,155,75
+8060S-10,8060S,"combined, fusion off",2 at once,1,4,131072,15,"15,7,3,3",966.4,4,3.373,39.9,118,156,74
+8060S-11,8060S,before,1 at a time,1,1,131072,15,,1259.4,4,0.0,34.6,115,146,71
+8060S-12,8060S,"combined, fusion off",1 at a time,1,4,131072,15,"15,7,3,3",1041.3,4,0.0,39.9,116,156,70
