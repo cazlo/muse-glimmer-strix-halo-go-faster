@@ -209,14 +209,25 @@ class ManagedServer:
 
     def __enter__(self):
         assert_port_free(self.port)
-        # Start from clean env with ALL inherited GGML_VK_* stripped
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GGML_VK_")}
+        # Start from clean env with ALL inherited GGML_VK_* / HIP / CUDA backend vars stripped
+        strip_prefixes = ("GGML_VK_", "GGML_CUDA_", "GGML_HIP_", "HIP_", "HSA_", "AMD_", "ROC_", "GPU_")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(strip_prefixes)}
         bin_dir = os.path.dirname(os.path.abspath(self.server_bin))
+        rocm_lib = os.path.join(bin_dir, "rocm", "lib")
+        ld_parts = [bin_dir]
+        if os.path.isdir(rocm_lib):
+            ld_parts.append(rocm_lib)
         prev_ld = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{bin_dir}:{prev_ld}" if prev_ld else bin_dir
+        if prev_ld:
+            ld_parts.append(prev_ld)
+        env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
         env["TZ"] = self.tz
         if self.enable_vk_log:
-            env["GGML_VK_LOG_MUL_MAT"] = "1"
+            if os.path.isfile(os.path.join(bin_dir, "libggml-hip.so")):
+                if self.env_overrides.get("GGML_HIP_GLIMMER_Q4K") == "1":
+                    env["GGML_HIP_GLIMMER_Q4K_STATS"] = "1"
+            else:
+                env["GGML_VK_LOG_MUL_MAT"] = "1"
         env.update(self.env_overrides)
 
         self.log_f = open(self.log_path, "w")
@@ -665,7 +676,8 @@ def run_vision_check(server_bin: str, model: str, draft: str, mmproj: str, port:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Prototype Vulkan server correctness check")
+    ap = argparse.ArgumentParser(description="Prototype Vulkan/HIP server correctness check")
+    ap.add_argument("--backend", default="auto", choices=("auto", "vulkan", "hip"))
     ap.add_argument("--server", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--draft", required=True)
@@ -690,21 +702,28 @@ def main():
     bin_dir = os.path.dirname(os.path.abspath(args.server))
     observed_dates = {}
 
+    is_hip = (args.backend == "hip") or (args.backend == "auto" and os.path.isfile(os.path.join(bin_dir, "libggml-hip.so")))
+    prov = {
+        "libllama_sha256": sha256_file(os.path.join(bin_dir, "libllama.so")),
+        "baseline_env": base_env,
+        "candidate_env": cand_env,
+        "prompt_date": args.prompt_date,
+        "tz": args.tz,
+    }
+    if is_hip:
+        prov["libggml_hip_sha256"] = sha256_file(os.path.join(bin_dir, "libggml-hip.so"))
+    else:
+        prov["libggml_vulkan_sha256"] = sha256_file(os.path.join(bin_dir, "libggml-vulkan.so"))
+
     report = {
         "tool": "server_check",
         "schema_version": 2,
+        "backend": "hip" if is_hip else "vulkan",
         "run_id": args.run_id,
         "prompt_date": args.prompt_date,
         "tz": args.tz,
         "observed_prompt_dates": observed_dates,
-        "provenance": {
-            "libggml_vulkan_sha256": sha256_file(os.path.join(bin_dir, "libggml-vulkan.so")),
-            "libllama_sha256": sha256_file(os.path.join(bin_dir, "libllama.so")),
-            "baseline_env": base_env,
-            "candidate_env": cand_env,
-            "prompt_date": args.prompt_date,
-            "tz": args.tz,
-        },
+        "provenance": prov,
         "corrupt_injected": args.corrupt,
         "scope_note": (
             "Prototype scope (section 8 item 5 reduced): drafts 6 & 15, two slots, cancelled request, "

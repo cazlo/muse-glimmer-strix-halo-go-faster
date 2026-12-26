@@ -1,0 +1,387 @@
+-- Original PostgreSQL SQL & PL/pgSQL schema and analytical suite written from scratch
+-- for deterministic language model evaluation. Implements a double-entry financial ledger,
+-- balance enforcement triggers, rolling cashflow analytics, and reconciliation checks.
+
+CREATE SCHEMA IF NOT EXISTS ledger;
+
+CREATE TYPE ledger.account_kind AS ENUM (
+    'asset',
+    'liability',
+    'equity',
+    'revenue',
+    'expense'
+);
+
+CREATE TYPE ledger.entry_status AS ENUM (
+    'draft',
+    'posted',
+    'reversed'
+);
+
+CREATE TABLE ledger.accounts (
+    account_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account_code    TEXT NOT NULL UNIQUE,
+    account_name    TEXT NOT NULL,
+    kind            ledger.account_kind NOT NULL,
+    currency_code   CHAR(3) NOT NULL CHECK (currency_code ~ '^[A-Z]{3}$'),
+    parent_id       BIGINT REFERENCES ledger.accounts(account_id),
+    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_no_self_parent CHECK (parent_id IS DISTINCT FROM account_id)
+);
+
+CREATE TABLE ledger.journal_entries (
+    entry_id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    external_ref    TEXT NOT NULL UNIQUE,
+    booked_date     DATE NOT NULL,
+    description     TEXT NOT NULL,
+    status          ledger.entry_status NOT NULL DEFAULT 'draft',
+    reverses_id     BIGINT REFERENCES ledger.journal_entries(entry_id),
+    created_by      TEXT NOT NULL,
+    posted_at       TIMESTAMPTZ,
+    CONSTRAINT chk_posted_timestamp CHECK (
+        (status = 'draft' AND posted_at IS NULL)
+        OR (status IN ('posted', 'reversed') AND posted_at IS NOT NULL)
+    )
+);
+
+CREATE TABLE ledger.journal_lines (
+    line_id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    entry_id        BIGINT NOT NULL REFERENCES ledger.journal_entries(entry_id) ON DELETE CASCADE,
+    account_id      BIGINT NOT NULL REFERENCES ledger.accounts(account_id),
+    currency_code   CHAR(3) NOT NULL CHECK (currency_code ~ '^[A-Z]{3}$'),
+    debit_minor     BIGINT NOT NULL DEFAULT 0 CHECK (debit_minor >= 0),
+    credit_minor    BIGINT NOT NULL DEFAULT 0 CHECK (credit_minor >= 0),
+    cost_center     TEXT,
+    memo            TEXT,
+    CONSTRAINT chk_single_sided_line CHECK (
+        (debit_minor > 0 AND credit_minor = 0)
+        OR (credit_minor > 0 AND debit_minor = 0)
+    )
+);
+
+CREATE INDEX idx_journal_entries_booked_date
+    ON ledger.journal_entries (booked_date, status);
+
+CREATE INDEX idx_journal_lines_account_entry
+    ON ledger.journal_lines (account_id, entry_id)
+    INCLUDE (debit_minor, credit_minor, currency_code);
+
+CREATE INDEX idx_journal_lines_entry
+    ON ledger.journal_lines (entry_id);
+
+-- Prevent modification of lines once the parent journal entry is posted or reversed.
+CREATE OR REPLACE FUNCTION ledger.guard_immutable_posted_lines()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_entry_id BIGINT;
+    v_status   ledger.entry_status;
+BEGIN
+    v_entry_id := COALESCE(NEW.entry_id, OLD.entry_id);
+    SELECT status INTO v_status
+    FROM ledger.journal_entries
+    WHERE entry_id = v_entry_id;
+
+    IF v_status IS DISTINCT FROM 'draft' THEN
+        RAISE EXCEPTION 'cannot modify journal_lines for non-draft entry_id=% (status=%)',
+            v_entry_id, v_status;
+    END IF;
+    RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+CREATE TRIGGER trg_guard_immutable_posted_lines
+    BEFORE INSERT OR UPDATE OR DELETE ON ledger.journal_lines
+    FOR EACH ROW
+    EXECUTE FUNCTION ledger.guard_immutable_posted_lines();
+
+-- Validate currency alignment and zero-sum balance per currency before posting an entry.
+CREATE OR REPLACE FUNCTION ledger.post_journal_entry(p_entry_id BIGINT)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_status         ledger.entry_status;
+    v_line_count     INTEGER;
+    v_bad_currency   INTEGER;
+    v_unbalanced_cur CHAR(3);
+    v_net_diff       BIGINT;
+BEGIN
+    SELECT status INTO v_status
+    FROM ledger.journal_entries
+    WHERE entry_id = p_entry_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'journal entry % does not exist', p_entry_id;
+    END IF;
+
+    IF v_status <> 'draft' THEN
+        RAISE EXCEPTION 'journal entry % has status %, expected draft', p_entry_id, v_status;
+    END IF;
+
+    SELECT COUNT(*) INTO v_line_count
+    FROM ledger.journal_lines
+    WHERE entry_id = p_entry_id;
+
+    IF v_line_count < 2 THEN
+        RAISE EXCEPTION 'journal entry % requires at least 2 lines, found %', p_entry_id, v_line_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_bad_currency
+    FROM ledger.journal_lines jl
+    JOIN ledger.accounts a ON a.account_id = jl.account_id
+    WHERE jl.entry_id = p_entry_id
+      AND (jl.currency_code <> a.currency_code OR NOT a.is_active);
+
+    IF v_bad_currency > 0 THEN
+        RAISE EXCEPTION 'journal entry % references inactive account or mismatched currency', p_entry_id;
+    END IF;
+
+    SELECT jl.currency_code, SUM(jl.debit_minor - jl.credit_minor)
+    INTO v_unbalanced_cur, v_net_diff
+    FROM ledger.journal_lines jl
+    WHERE jl.entry_id = p_entry_id
+    GROUP BY jl.currency_code
+    HAVING SUM(jl.debit_minor - jl.credit_minor) <> 0
+    LIMIT 1;
+
+    IF FOUND THEN
+        RAISE EXCEPTION 'journal entry % is unbalanced in % by % minor units',
+            p_entry_id, v_unbalanced_cur, v_net_diff;
+    END IF;
+
+    UPDATE ledger.journal_entries
+    SET status = 'posted',
+        posted_at = NOW()
+    WHERE entry_id = p_entry_id;
+END;
+$$;
+
+-- Create an exact reversing entry on a specified booking date.
+CREATE OR REPLACE FUNCTION ledger.reverse_journal_entry(
+    p_entry_id    BIGINT,
+    p_booked_date DATE,
+    p_actor       TEXT
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_src     ledger.journal_entries%ROWTYPE;
+    v_rev_id  BIGINT;
+BEGIN
+    SELECT * INTO v_src
+    FROM ledger.journal_entries
+    WHERE entry_id = p_entry_id
+    FOR UPDATE;
+
+    IF NOT FOUND OR v_src.status <> 'posted' THEN
+        RAISE EXCEPTION 'only posted entries can be reversed (entry_id=%)', p_entry_id;
+    END IF;
+
+    INSERT INTO ledger.journal_entries (
+        external_ref, booked_date, description, status, reverses_id, created_by
+    )
+    VALUES (
+        v_src.external_ref || ':REV:' || TO_CHAR(p_booked_date, 'YYYYMMDD'),
+        p_booked_date,
+        'Reversal of ' || v_src.external_ref || ' - ' || v_src.description,
+        'draft',
+        p_entry_id,
+        p_actor
+    )
+    RETURNING entry_id INTO v_rev_id;
+
+    INSERT INTO ledger.journal_lines (
+        entry_id, account_id, currency_code, debit_minor, credit_minor, cost_center, memo
+    )
+    SELECT
+        v_rev_id,
+        account_id,
+        currency_code,
+        credit_minor,
+        debit_minor,
+        cost_center,
+        COALESCE(memo, '') || ' [reversal]'
+    FROM ledger.journal_lines
+    WHERE entry_id = p_entry_id;
+
+    PERFORM ledger.post_journal_entry(v_rev_id);
+
+    UPDATE ledger.journal_entries
+    SET status = 'reversed'
+    WHERE entry_id = p_entry_id;
+
+    RETURN v_rev_id;
+END;
+$$;
+
+-- Analytical View 1: Hierarchical chart-of-accounts rollup using a recursive CTE.
+CREATE OR REPLACE VIEW ledger.v_trial_balance_hierarchy AS
+WITH RECURSIVE account_tree AS (
+    SELECT
+        a.account_id,
+        a.account_id AS leaf_id,
+        a.account_code,
+        a.account_name,
+        a.kind,
+        a.currency_code,
+        0 AS depth,
+        ARRAY[a.account_id] AS path_ids
+    FROM ledger.accounts a
+
+    UNION ALL
+
+    SELECT
+        parent.account_id,
+        t.leaf_id,
+        parent.account_code,
+        parent.account_name,
+        parent.kind,
+        parent.currency_code,
+        t.depth + 1,
+        parent.account_id || t.path_ids
+    FROM account_tree t
+    JOIN ledger.accounts child ON child.account_id = t.account_id
+    JOIN ledger.accounts parent ON parent.account_id = child.parent_id
+    WHERE NOT (parent.account_id = ANY(t.path_ids))
+),
+leaf_totals AS (
+    SELECT
+        jl.account_id,
+        SUM(jl.debit_minor) AS total_debit_minor,
+        SUM(jl.credit_minor) AS total_credit_minor,
+        COUNT(*) AS line_count
+    FROM ledger.journal_lines jl
+    JOIN ledger.journal_entries je ON je.entry_id = jl.entry_id
+    WHERE je.status IN ('posted', 'reversed')
+    GROUP BY jl.account_id
+)
+SELECT
+    at.account_id,
+    at.account_code,
+    at.account_name,
+    at.kind,
+    at.currency_code,
+    COALESCE(SUM(lt.total_debit_minor), 0) AS rollup_debit_minor,
+    COALESCE(SUM(lt.total_credit_minor), 0) AS rollup_credit_minor,
+    CASE
+        WHEN at.kind IN ('asset', 'expense') THEN
+            COALESCE(SUM(lt.total_debit_minor - lt.credit_minor_safe), 0)
+        ELSE
+            COALESCE(SUM(lt.credit_minor_safe - lt.total_debit_minor), 0)
+    END AS normal_balance_minor,
+    COALESCE(SUM(lt.line_count), 0) AS rollup_lines
+FROM account_tree at
+LEFT JOIN (
+    SELECT
+        account_id,
+        total_debit_minor,
+        total_credit_minor AS credit_minor_safe,
+        total_credit_minor,
+        line_count
+    FROM leaf_totals
+) lt ON lt.account_id = at.leaf_id
+GROUP BY at.account_id, at.account_code, at.account_name, at.kind, at.currency_code;
+
+-- Analytical Query 2: Daily gap-filled cashflow with 7-day rolling mean and z-score anomaly flags.
+WITH date_bounds AS (
+    SELECT
+        COALESCE(MIN(booked_date), CURRENT_DATE - INTERVAL '30 days')::DATE AS min_day,
+        COALESCE(MAX(booked_date), CURRENT_DATE)::DATE AS max_day
+    FROM ledger.journal_entries
+    WHERE status IN ('posted', 'reversed')
+),
+calendar_days AS (
+    SELECT GENERATE_SERIES(db.min_day, db.max_day, INTERVAL '1 day')::DATE AS booked_date
+    FROM date_bounds db
+),
+cash_accounts AS (
+    SELECT account_id, currency_code
+    FROM ledger.accounts
+    WHERE kind = 'asset'
+      AND account_code LIKE '1000%'
+),
+daily_cash AS (
+    SELECT
+        cd.booked_date,
+        ca.currency_code,
+        COALESCE(SUM(jl.debit_minor - jl.credit_minor), 0) AS net_flow_minor,
+        COUNT(jl.line_id) AS posting_count
+    FROM calendar_days cd
+    CROSS JOIN (SELECT DISTINCT currency_code FROM cash_accounts) cur
+    LEFT JOIN cash_accounts ca
+        ON ca.currency_code = cur.currency_code
+    LEFT JOIN ledger.journal_entries je
+        ON je.booked_date = cd.booked_date
+       AND je.status IN ('posted', 'reversed')
+    LEFT JOIN ledger.journal_lines jl
+        ON jl.entry_id = je.entry_id
+       AND jl.account_id = ca.account_id
+    GROUP BY cd.booked_date, ca.currency_code
+),
+windowed AS (
+    SELECT
+        booked_date,
+        currency_code,
+        net_flow_minor,
+        posting_count,
+        SUM(net_flow_minor) OVER (
+            PARTITION BY currency_code
+            ORDER BY booked_date
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS cumulative_balance_minor,
+        AVG(net_flow_minor) OVER (
+            PARTITION BY currency_code
+            ORDER BY booked_date
+            ROWS BETWEEN 7 PRECEDING AND 1 PRECEDING
+        ) AS prior_7d_avg,
+        STDDEV_SAMP(net_flow_minor) OVER (
+            PARTITION BY currency_code
+            ORDER BY booked_date
+            ROWS BETWEEN 7 PRECEDING AND 1 PRECEDING
+        ) AS prior_7d_sd
+    FROM daily_cash
+)
+SELECT
+    booked_date,
+    currency_code,
+    net_flow_minor,
+    cumulative_balance_minor,
+    ROUND(COALESCE(prior_7d_avg, 0), 2) AS prior_7d_avg,
+    ROUND(
+        CASE
+            WHEN prior_7d_sd IS NULL OR prior_7d_sd = 0 THEN 0
+            ELSE (net_flow_minor - prior_7d_avg) / prior_7d_sd
+        END,
+        3
+    ) AS flow_zscore,
+    CASE
+        WHEN prior_7d_sd IS NOT NULL
+         AND prior_7d_sd > 0
+         AND ABS(net_flow_minor - prior_7d_avg) > 3.0 * prior_7d_sd
+        THEN TRUE
+        ELSE FALSE
+    END AS is_anomaly
+FROM windowed
+ORDER BY currency_code, booked_date;
+
+-- Reconciliation Query 3: Detect any ledger-level imbalance by currency or orphaned drafts.
+SELECT
+    je.entry_id,
+    je.external_ref,
+    je.booked_date,
+    je.status,
+    jl.currency_code,
+    SUM(jl.debit_minor) AS sum_debits,
+    SUM(jl.credit_minor) AS sum_credits,
+    SUM(jl.debit_minor - jl.credit_minor) AS imbalance_minor
+FROM ledger.journal_entries je
+LEFT JOIN ledger.journal_lines jl ON jl.entry_id = je.entry_id
+GROUP BY je.entry_id, je.external_ref, je.booked_date, je.status, jl.currency_code
+HAVING (je.status IN ('posted', 'reversed') AND SUM(jl.debit_minor - jl.credit_minor) <> 0)
+    OR (je.status = 'draft' AND je.booked_date < CURRENT_DATE - INTERVAL '14 days')
+ORDER BY je.booked_date, je.entry_id;

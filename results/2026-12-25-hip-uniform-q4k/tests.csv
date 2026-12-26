@@ -1,0 +1,23 @@
+build,test,passed,failed,last_line
+rc1,"buffer and lifecycle test, switch unset",1,0,ALL DISABLED CHECKS PASSED
+rc1,"buffer and lifecycle test, defaults",1,0,ALL DEFAULT-THRESHOLD CHECKS PASSED
+rc1,"buffer and lifecycle test, MIN_ROWS=1 MIN_COLS=3",10,0,"ALL GLIMMER Q4_K BUFFER, CONCURRENCY & LIFECYCLE TESTS PASSED"
+rc1,"test-backend-ops, uniform Q4_K cases, switch unset",82,0,82/82 tests passed; dispatched 0
+rc1,"test-backend-ops, uniform Q4_K cases, defaults",82,0,82/82 tests passed; dispatched 22
+rc1,"test-backend-ops, uniform Q4_K cases, MIN_ROWS=1",82,0,82/82 tests passed; dispatched 58
+rc1,"test-backend-ops, uniform Q4_K cases, MIN_ROWS=1 MIN_COLS=1",82,0,82/82 tests passed; dispatched 72
+rc1,"kernel driver, 7 small shapes, 1 to 16 columns, one uneven block",,0,ALL OK
+rc1,"kernel driver, real FFN gate and up tensors",,0,ALL OK
+rc1,"kernel driver, real FFN down tensor",,0,ALL OK
+rc1,"kernel driver, real attention tensor 4096 x 6656",,0,ALL OK
+rc2,"buffer and lifecycle test, switch unset",1,0,ALL DISABLED CHECKS PASSED
+rc2,"buffer and lifecycle test, defaults",1,0,ALL DEFAULT-THRESHOLD CHECKS PASSED
+rc2,"buffer and lifecycle test, MIN_ROWS=1 MIN_COLS=3",10,0,"ALL GLIMMER Q4_K BUFFER, CONCURRENCY & LIFECYCLE TESTS PASSED"
+rc2,"test-backend-ops, uniform Q4_K cases, switch unset",82,0,82/82 tests passed; dispatched 0
+rc2,"test-backend-ops, uniform Q4_K cases, defaults",82,0,82/82 tests passed; dispatched 22
+rc2,"test-backend-ops, uniform Q4_K cases, MIN_ROWS=1",82,0,82/82 tests passed; dispatched 58
+rc2,"test-backend-ops, uniform Q4_K cases, MIN_ROWS=1 MIN_COLS=1",82,0,82/82 tests passed; dispatched 72
+rc2,"kernel driver, 7 small shapes, 1 to 16 columns, one uneven block",,0,ALL OK
+rc2,"kernel driver, real FFN gate and up tensors",,,not rerun on rc2
+rc2,"kernel driver, real FFN down tensor",,,not rerun on rc2
+rc2,"kernel driver, real attention tensor 4096 x 6656",,,not rerun on rc2

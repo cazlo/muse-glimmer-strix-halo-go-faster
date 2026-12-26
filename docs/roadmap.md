@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: 2026-12-25. M0, the first set of documents, is done. V1 has a [prototype](../results/2026-12-25-vulkan-prototype/README.md) but no release. M1 is still open: stock Vulkan lacks its repeats and longer contexts, and [stock HIP](../results/2026-12-25-hip-baseline/README.md) was measured once, up to 30K. H1 has a [small patch](../patches/hip/README.md) with a [quick sample](../results/2026-12-25-hip-small-patch/README.md) and has not passed. The [second item of M1](#m1-measurement), which shader runs above 8 rows, is [answered](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
+Status: 2026-12-25. M0, the first set of documents, is done. V1 has a [prototype](../results/2026-12-25-vulkan-prototype/README.md) but no release. M1 is still open: stock Vulkan lacks its repeats and longer contexts, and [stock HIP](../results/2026-12-25-hip-baseline/README.md) was measured once, up to 30K. H1 has a [small patch](../patches/hip/README.md) with a [quick sample](../results/2026-12-25-hip-small-patch/README.md) and a [kernel with converted weights](../patches/hip/README.md#the-uniform-kernel-0002-to-0005) with [quick samples](../results/2026-12-25-hip-uniform-q4k/README.md), and has not passed. The [second item of M1](#m1-measurement), which shader runs above 8 rows, is [answered](design/muse-glimmer-1.5-gfx1151.md#5-the-jump-above-8-rows).
 
 Two tracks are planned, and both are meant to ship:
 
@@ -106,6 +106,8 @@ General improvements, so upstream is the preferred home. Each needs its own base
 It starts from stock HIP, which already has a matrix kernel for 3 to 16 rows [[11]](references.md#r11), the [design notes](design/muse-glimmer-1.5-gfx1151.md#design-notes-for-a-new-or-ported-kernel), and the [HIP 16-row FFN kernel note](design/hip-16-row-ffn-kernel.md).
 
 **State, 2026-12-25:** a [small patch](../patches/hip/README.md) of that kernel, without converted weights, took 97.2 ms for 16 rows instead of 115.7 on one short prompt, with output identical to stock. That is a [quick sample](../results/2026-12-25-hip-small-patch/README.md): one session, three code prompts, one pass. The pass below needs the full test. A kernel with repacked weights has to beat this patch, not only stock.
+
+A [kernel with converted weights](../patches/hip/README.md#the-uniform-kernel-0002-to-0005) did so in [quick samples](../results/2026-12-25-hip-uniform-q4k/README.md): 85.5 ms for 16 rows with both together, against 96.8 for the small patch alone, on the same short prompt. It needs 15.3 GB more GPU memory. **One limit fixed beforehand failed:** whole-model logits at 3 rows, code text, 6 changed greedy tokens against a limit of 5. A follow-up on five new code texts, registered before it ran, passed. H1 has not passed: the full test is open, and so is the cause of the failure.
 
 **Pass:** a gain of 10% over the control, without a regression, and the correctness list. The last includes repeated batched runs in normal asynchronous mode: strix-llama.cpp reports badly wrong output from batched HIP inference on `gfx1151` unless `HIP_LAUNCH_BLOCKING=1` is set [[28]](references.md#r28). With b13489 and ROCm 10.2.0 it did [not occur in our checks](../results/2026-12-25-hip-baseline/README.md#launch-blocking-and-hip-graphs), which did not include several server slots.
 

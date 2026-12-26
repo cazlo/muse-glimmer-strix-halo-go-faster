@@ -1,0 +1,907 @@
+From 4ffb7eb5070891515dac82becd9bceaff97c9e07 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:33:39 -0800
+Subject: [PATCH 3/5] ggml-hip: uniform Q4_K kernel for 3 to 16 columns on
+ gfx1151 (check, packer, 128x16 WMMA kernel)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT.
+Compiled with ROCm 10.2.0 and run on Gorgon Halo, Radeon 8065S, 192 GB.
+Off unless GGML_HIP_GLIMMER_Q4K=1 is set. Unset: nothing of this runs.
+
+The kernel side of the private-layout path whose buffer side and dispatch the previous patch adds:
+- a GPU check that every block of a Q4_K tensor has one scale code and one min code for its 8 sub-blocks;
+- a GPU packer into row groups of 128 rows: 128 bytes of 4-bit values and FP32 (d*sc, -dmin*mn) per block,
+  136 bytes instead of 144, bit-exact against dequantize_row_q4_K;
+- a kernel for 1 to 16 src1 columns: one workgroup of 8 waves per 128 rows, the WMMA lane roles and the src1
+  rounding of mul_mat_q_few_wmma (quantize_mmq_few_wmma_q8_1_cuda, DS4), src1 staged in shared memory one
+  unit ahead, weights loaded one unit ahead, scale and min applied once per 256 values.
+A column has the same bits at every number of columns. Against the stock kernel for 3 to 16 columns the result
+differs by rounding only (the 6-bit scale is applied after the sum over a block, not per sub-block).
+
+Defaults, from measurements on the machine above: weight tensors of at least 2048 rows (fewer rows lose against
+stock), 3 to 16 columns. At 1 and 2 columns the kernel is faster too, but stock rounds src1 differently there;
+GGML_HIP_GLIMMER_Q4K_MIN_COLS=1 takes them over. GGML_HIP_GLIMMER_Q4K_MIN_ROWS, _MAX_ROWS, _MIN_MWEIGHTS and
+_MAX_COLS narrow the selection for measurements. 165 vector registers, no scratch memory.
+
+Origin: written for this patch against b13489. The lane roles, the src1 layout and the arithmetic follow
+mul_mat_q_few_wmma in ggml/src/ggml-cuda/mmq-few.cu (MIT). The row-group layout, the uniform check and the idea
+of one 128x16 workgroup with staged activations follow franzmoca/muse-glimmer-gufo-extension at
+ac5b641629477d4505e1bc6d734a4f735282b8fb, hip/ggml_gemv.hip.cpp and hip/arena.hpp (MIT, Copyright (c) 2026
+Francesco Moca; the notice is in the source file), which credits mrsirg97-rgb/libosmos (MIT) for the uniform
+Q4_K idea. No code was copied verbatim.
+---
+ ggml/src/ggml-cuda/mmq-glimmer-q4k.cu  | 634 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh | 220 +++++++++
+ 2 files changed, 854 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/mmq-glimmer-q4k.cu
+ create mode 100644 ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cu b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cu
+new file mode 100644
+index 000000000..be71d8201
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cu
+@@ -0,0 +1,634 @@
++// Private-layout kernel for uniform Q4_K weights at 1 to 16 src1 columns on RDNA3.5 (gfx1151), see mmq-glimmer-q4k.cuh.
++//
++// The row-group layout, the uniform check and the idea of one 128x16 workgroup with staged activations follow
++// GemvQ45KInt8Kernel, IsUniformQ4K and GroupUniformRows of franzmoca/muse-glimmer-gufo-extension at commit
++// ac5b641629477d4505e1bc6d734a4f735282b8fb (hip/ggml_gemv.hip.cpp, hip/arena.hpp), which that repository
++// distributes under the MIT license:
++//
++//   MIT License
++//   Copyright (c) 2026 Francesco Moca
++//   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
++//   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
++//   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
++//   to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++//   The above copyright notice and this permission notice shall be included in all copies or substantial portions of
++//   the Software.
++//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
++//   THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++//   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++//   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++//   SOFTWARE.
++//
++// That repository credits the uniform Q4_K idea to mrsirg97-rgb/libosmos (MIT, Copyright (c) 2026 mrsirg97-rgb).
++// Nothing is copied verbatim: the WMMA lane roles, the src1 layout and the arithmetic are those of
++// mul_mat_q_few_wmma in mmq-few.cu, with the block scale and min taken out of the sub-block loop.
++
++#include "common-arch.cuh"
++#include "common-context.cuh"
++#include "common-launch.cuh"
++#include "common-float.cuh"
++#include "common-math.cuh"
++#include "mmq-glimmer-q4k.cuh"
++#include "quantize.cuh"
++
++#include "ggml-backend-impl.h"
++
++#include <cstdlib>
++
++#if defined(GGML_USE_HIP)
++
++static constexpr int GLQ_NTHREADS = 256; // 8 waves of 16 rows
++static constexpr int GLQ_BLOCK_Q4K = 144; // sizeof(block_q4_K)
++
++// what the kernel does: all of it, or only its memory traffic (to measure the memory limit of this layout)
++static constexpr int GLQ_MODE_FULL    = 0;
++static constexpr int GLQ_MODE_READ_W  = 1; // weights only: no src1, no barrier, no WMMA
++static constexpr int GLQ_MODE_READ_WY = 2; // weights, src1 staging with its barrier and shared memory reads, no WMMA
++
++// One workgroup: 128 src0 rows, all K. Wave w holds rows 16w .. 16w+15.
++// WMMA as in mul_mat_q_few_wmma (mma.cuh): A = src1, B = src0, lanes l and l + 16 hold the same A and B data,
++//   lane l: A = values of src1 column l%16, B = values of src0 row l%16, C.x[v] = src1 column 2v + l/16 of row l%16.
++// So a lane keeps the block scale and min of its own row in registers.
++// src1 comes from quantize_mmq_few_wmma_q8_1_cuda (DS4), 288 int4 per unit of 256 values:
++//   int4 [0, 256):   qs, [(s*16 + m)*2 + k] holds the values [16k, 16k + 16) of sub-block s of column m
++//   int  [1024 + (s*2 + h)*8 + v]: half2 (d, d*sum) of sub-block s of column 2v + h
++// The workgroup copies one unit into shared memory per step, one step ahead, in two alternating stages:
++//   s_yq: the qs as they are
++//   s_a:  d as float, [s*16 + h*8 + v], the same index as the half2 above
++//   s_t:  the sum over the 8 sub-blocks of d*sum as float, [h*8 + v], added in the order s = 0 .. 7
++// For a uniform block with scale S and min B (see the header), per row and column:
++//   sum += S * sum_s(d_s * dot_s) + B * sum_s(d_s*sum_s),  dot_s the exact int32 dot product of a sub-block.
++// half: at most 8 src1 columns, only C.x[0..3] are used.
++template <bool half, int mode>
++__launch_bounds__(GLQ_NTHREADS, 1)
++static __global__ void glimmer_q4k_mul_mat_kernel(
++        const uint4 * GGML_CUDA_RESTRICT w_qs, const float2 * GGML_CUDA_RESTRICT w_sb, const int4 * GGML_CUDA_RESTRICT y,
++        float * GGML_CUDA_RESTRICT dst, const int nunits, const int nrows, const int ncols, const int stride_col_dst) {
++#if defined(AMD_WMMA_256B_AVAILABLE)
++    using v4i = int __attribute__((ext_vector_type(4)));
++    using v8i = int __attribute__((ext_vector_type(8)));
++    constexpr int nv = half ? 4 : 8;
++
++    __shared__ __align__(16) int4   s_yq[2][256];
++    __shared__ __align__(16) float4 s_a[2][32];
++    __shared__ __align__(16) float4 s_t[2][4];
++
++    const int tid  = threadIdx.x;
++    const int wave = tid >> 5;
++    const int m    = tid & 15;        // src0 row in the wave, src1 column of the A data
++    const int h    = (tid >> 4) & 1;  // which half of the C columns
++
++    const int64_t   blk0 = int64_t(blockIdx.x)*nunits*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP + wave*16 + m; // unit 0 of the row
++    const uint4 *   wq   = w_qs + blk0*8;
++    const float2 *  ws   = w_sb + blk0;
++
++    const bool y_a = tid < 128;               // these threads carry one (d, d*sum) each
++    const bool y_t = tid >= 128 && tid < 144; // these add up d*sum of one column
++
++    uint4  w_next[8];
++    float2 sb_next;
++    int4   yq_next   = make_int4(0, 0, 0, 0);
++    int    ya_next   = 0;
++    int    yt_next[8] = {0};
++
++    const auto fetch_w = [&](const int g) {
++        const uint4 * p = wq + int64_t(g)*(GGML_CUDA_GLIMMER_Q4K_ROW_GROUP*8);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            w_next[i] = p[i];
++        }
++        sb_next = ws[int64_t(g)*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP];
++    };
++    const auto fetch_y = [&](const int g) {
++        const int4 * yu = y + int64_t(g)*MMQ_FEW_WMMA_Q8_1_INT4;
++        const int  * ds = (const int *) (yu + 8*MMQ_FEW_WMMA_NCOLS*2);
++        yq_next = yu[tid];
++        if (y_a) {
++            ya_next = ds[tid];
++        }
++        if (y_t) {
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                yt_next[s] = ds[s*16 + (tid - 128)];
++            }
++        }
++    };
++    const auto commit_y = [&](const int g) {
++        const int st = g & 1;
++        s_yq[st][tid] = yq_next;
++        if (y_a) {
++            ((float *) s_a[st])[tid] = __low2float(*(const half2 *) &ya_next);
++        }
++        if (y_t) {
++            float t = 0.0f;
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                t += __high2float(*(const half2 *) &yt_next[s]);
++            }
++            ((float *) s_t[st])[tid - 128] = t;
++        }
++    };
++
++    float sum[nv] = {0.0f};
++    [[maybe_unused]] unsigned int probe = 0;
++
++    fetch_w(0);
++    if constexpr (mode != GLQ_MODE_READ_W) {
++        fetch_y(0);
++        commit_y(0);
++        if (nunits > 1) {
++            fetch_y(1);
++        }
++    }
++
++    for (int g = 0; g < nunits; ++g) {
++        uint4 w[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            w[i] = w_next[i];
++        }
++        const float2 sb = sb_next;
++        if (g + 1 < nunits) {
++            fetch_w(g + 1);
++        }
++        if constexpr (mode != GLQ_MODE_READ_W) {
++            // every wave is done with unit g - 1, whose stage unit g + 1 overwrites, and unit g is visible
++            __syncthreads();
++            if (g + 1 < nunits) {
++                commit_y(g + 1);
++            }
++            if (g + 2 < nunits) {
++                fetch_y(g + 2);
++            }
++        }
++        const int st = g & 1;
++
++        if constexpr (mode == GLQ_MODE_READ_W) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                probe ^= w[i].x ^ w[i].y ^ w[i].z ^ w[i].w;
++            }
++            probe ^= __float_as_uint(sb.x) ^ __float_as_uint(sb.y);
++            continue;
++        }
++
++        float acc[nv] = {0.0f};
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const uint4 q0 = w[2*j + 0];
++            const uint4 q1 = w[2*j + 1];
++#pragma unroll
++            for (int p = 0; p < 2; ++p) {
++                const int s = 2*j + p;
++                const int4 a0 = s_yq[st][(s*16 + m)*2 + 0];
++                const int4 a1 = s_yq[st][(s*16 + m)*2 + 1];
++                const float4 d0 = s_a[st][s*4 + h*2 + 0];
++                [[maybe_unused]] float4 d1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                if constexpr (!half) {
++                    d1 = s_a[st][s*4 + h*2 + 1];
++                }
++                if constexpr (mode == GLQ_MODE_READ_WY) {
++                    probe ^= (q0.x >> (4*p)) ^ q0.y ^ q0.z ^ q0.w ^ q1.x ^ q1.y ^ q1.z ^ q1.w;
++                    probe ^= a0.x ^ a0.y ^ a0.z ^ a0.w ^ a1.x ^ a1.y ^ a1.z ^ a1.w;
++                    probe ^= __float_as_uint(d0.x) ^ __float_as_uint(d0.w) ^ __float_as_uint(d1.x) ^ __float_as_uint(d1.w);
++                } else {
++                    const v4i b0 = {
++                        int((q0.x >> (4*p)) & 0x0F0F0F0Fu), int((q0.y >> (4*p)) & 0x0F0F0F0Fu),
++                        int((q0.z >> (4*p)) & 0x0F0F0F0Fu), int((q0.w >> (4*p)) & 0x0F0F0F0Fu)};
++                    const v4i b1 = {
++                        int((q1.x >> (4*p)) & 0x0F0F0F0Fu), int((q1.y >> (4*p)) & 0x0F0F0F0Fu),
++                        int((q1.z >> (4*p)) & 0x0F0F0F0Fu), int((q1.w >> (4*p)) & 0x0F0F0F0Fu)};
++                    const v4i a0v = {a0.x, a0.y, a0.z, a0.w};
++                    const v4i a1v = {a1.x, a1.y, a1.z, a1.w};
++                    v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
++                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0v, true, b0, c, false);
++                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1v, true, b1, c, false);
++                    acc[0] = fmaf(float(c[0]), d0.x, acc[0]);
++                    acc[1] = fmaf(float(c[1]), d0.y, acc[1]);
++                    acc[2] = fmaf(float(c[2]), d0.z, acc[2]);
++                    acc[3] = fmaf(float(c[3]), d0.w, acc[3]);
++                    if constexpr (!half) {
++                        acc[4] = fmaf(float(c[4]), d1.x, acc[4]);
++                        acc[5] = fmaf(float(c[5]), d1.y, acc[5]);
++                        acc[6] = fmaf(float(c[6]), d1.z, acc[6]);
++                        acc[7] = fmaf(float(c[7]), d1.w, acc[7]);
++                    }
++                }
++            }
++        }
++        const float4 t0 = s_t[st][h*2 + 0];
++        [[maybe_unused]] float4 t1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        if constexpr (!half) {
++            t1 = s_t[st][h*2 + 1];
++        }
++        if constexpr (mode == GLQ_MODE_READ_WY) {
++            probe ^= __float_as_uint(sb.x) ^ __float_as_uint(sb.y) ^ __float_as_uint(t0.x) ^ __float_as_uint(t1.x);
++        } else {
++            sum[0] = fmaf(sb.x, acc[0], fmaf(sb.y, t0.x, sum[0]));
++            sum[1] = fmaf(sb.x, acc[1], fmaf(sb.y, t0.y, sum[1]));
++            sum[2] = fmaf(sb.x, acc[2], fmaf(sb.y, t0.z, sum[2]));
++            sum[3] = fmaf(sb.x, acc[3], fmaf(sb.y, t0.w, sum[3]));
++            if constexpr (!half) {
++                sum[4] = fmaf(sb.x, acc[4], fmaf(sb.y, t1.x, sum[4]));
++                sum[5] = fmaf(sb.x, acc[5], fmaf(sb.y, t1.y, sum[5]));
++                sum[6] = fmaf(sb.x, acc[6], fmaf(sb.y, t1.z, sum[6]));
++                sum[7] = fmaf(sb.x, acc[7], fmaf(sb.y, t1.w, sum[7]));
++            }
++        }
++    }
++
++    if constexpr (mode != GLQ_MODE_FULL) {
++        sum[0] = float(probe & 0xFFu);
++    }
++
++    const int row = blockIdx.x*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP + wave*16 + m;
++#pragma unroll
++    for (int v = 0; v < nv; ++v) {
++        const int col = 2*v + h;
++        if (row < nrows && col < ncols) {
++            dst[int64_t(col)*stride_col_dst + row] = sum[v];
++        }
++    }
++#else
++    GGML_UNUSED_VARS(w_qs, w_sb, y, dst, nunits, nrows, ncols, stride_col_dst);
++    NO_DEVICE_CODE;
++#endif // defined(AMD_WMMA_256B_AVAILABLE)
++}
++
++// The three scale words of a block_q4_K: bytes 0-3 hold the low 6 bits of the scales of sub-blocks 0-3 and the high 2 bits
++// of those of 4-7, bytes 4-7 the same for the mins, bytes 8-11 the low 4 bits of scale (low nibble) and min of 4-7.
++static __device__ __forceinline__ bool glimmer_q4k_is_uniform(const int4 hdr, unsigned int & sc, unsigned int & mn) {
++    const unsigned int w0 = hdr.y;
++    const unsigned int w1 = hdr.z;
++    const unsigned int w2 = hdr.w;
++    sc = w0 & 63u;
++    mn = w1 & 63u;
++    return w0 == (sc | ((sc >> 4) << 6))*0x01010101u &&
++           w1 == (mn | ((mn >> 4) << 6))*0x01010101u &&
++           w2 == ((sc & 15u) | ((mn & 15u) << 4))*0x01010101u;
++}
++
++// One thread per block. The blocks of a contiguous Q4_K tensor follow each other. Several threads may find an uneven
++// block at once, hence the atomic.
++static __global__ void glimmer_q4k_check_kernel(const char * GGML_CUDA_RESTRICT x, int * GGML_CUDA_RESTRICT not_uniform, const int64_t nblocks) {
++    const int64_t b = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
++    if (b >= nblocks) {
++        return;
++    }
++    const int4 hdr = *(const int4 *) (x + b*GLQ_BLOCK_Q4K);
++    unsigned int sc, mn;
++    if (!glimmer_q4k_is_uniform(hdr, sc, mn)) {
++        atomicOr(not_uniform, 1);
++    }
++}
++
++// One thread per block of the packed copy, padding rows included.
++static __global__ void glimmer_q4k_pack_kernel(
++        const char * GGML_CUDA_RESTRICT x, uint4 * GGML_CUDA_RESTRICT w_qs, float2 * GGML_CUDA_RESTRICT w_sb,
++        const int64_t nunits, const int64_t nrows, const int64_t nblocks_pad) {
++    const int64_t b = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
++    if (b >= nblocks_pad) {
++        return;
++    }
++    const int64_t group = nunits*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t rg    = b / group;
++    const int64_t rem   = b - rg*group;
++    const int64_t g     = rem / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t row   = rg*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP + rem % GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++
++    if (row >= nrows) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            w_qs[b*8 + i] = make_uint4(0, 0, 0, 0);
++        }
++        w_sb[b] = make_float2(0.0f, 0.0f);
++        return;
++    }
++    const char * bx  = x + (row*nunits + g)*GLQ_BLOCK_Q4K;
++    const int4   hdr = *(const int4 *) bx;
++    unsigned int sc, mn;
++    glimmer_q4k_is_uniform(hdr, sc, mn);
++    const float2 dm = __half22float2(*(const half2 *) &hdr.x);
++    const uint4 * qs = (const uint4 *) (bx + 16);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        w_qs[b*8 + i] = qs[i];
++    }
++    // as dequantize_row_q4_K: d*sc and dmin*mn, both exact
++    w_sb[b] = make_float2(dm.x*float(sc), -(dm.y*float(mn)));
++}
++
++static void glimmer_q4k_launch(
++        const ggml_cuda_glimmer_q4k_entry & entry, const int4 * y, float * dst, const int ncols, const int stride_col_dst,
++        const int mode, const bool allow_half, cudaStream_t stream) {
++    const ggml_cuda_glimmer_q4k_layout & l = entry.layout;
++    const uint4 *  w_qs = (const uint4 *)  ((const char *) entry.packed + l.qs_offset);
++    const float2 * w_sb = (const float2 *) ((const char *) entry.packed + l.meta_offset);
++
++    const dim3 block_nums(l.nrows_pad / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP, 1, 1);
++    const dim3 block_dims(GLQ_NTHREADS, 1, 1);
++    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++    const bool half = allow_half && ncols <= GGML_CUDA_GLIMMER_Q4K_MAX_COLS/2;
++#define GLQ_LAUNCH(HALF, MODE) \
++    ggml_cuda_kernel_launch(glimmer_q4k_mul_mat_kernel<HALF, MODE>, params, w_qs, w_sb, y, dst, (int) l.nunits, (int) l.nrows, ncols, stride_col_dst)
++    switch (mode) {
++        case GLQ_MODE_READ_W:  GLQ_LAUNCH(false, GLQ_MODE_READ_W);  break;
++        case GLQ_MODE_READ_WY: GLQ_LAUNCH(false, GLQ_MODE_READ_WY); break;
++        default:
++            if (half) {
++                GLQ_LAUNCH(true, GLQ_MODE_FULL);
++            } else {
++                GLQ_LAUNCH(false, GLQ_MODE_FULL);
++            }
++            break;
++    }
++#undef GLQ_LAUNCH
++}
++
++#endif // defined(GGML_USE_HIP)
++
++static int glimmer_q4k_env_int(const char * name, const int default_value) {
++    const char * env = getenv(name);
++    return env != nullptr ? atoi(env) : default_value;
++}
++
++bool ggml_cuda_glimmer_q4k_enabled() {
++#if defined(GGML_USE_HIP)
++    static const bool enabled = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K", 0) == 1;
++    return enabled;
++#else
++    return false;
++#endif
++}
++
++const char * ggml_cuda_glimmer_q4k_status_name(const ggml_cuda_glimmer_q4k_status status) {
++    switch (status) {
++        case GGML_CUDA_GLIMMER_Q4K_OK:                 return "ok";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_DISABLED:   return "refused_disabled";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_DEVICE:     return "refused_device";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_TYPE:       return "refused_type";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_SHAPE:      return "refused_shape";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_VIEW:       return "refused_view";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_COLS:       return "refused_cols";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM: return "refused_nonuniform";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM:        return "refused_oom";
++        case GGML_CUDA_GLIMMER_Q4K_REFUSED_GRAPH:      return "refused_graph";
++        default:                                       return "unknown";
++    }
++}
++
++// the checks of the weights that need neither the switch nor the device
++static ggml_cuda_glimmer_q4k_status glimmer_q4k_weights_shape(const ggml_tensor * src0) {
++    if (src0->type != GGML_TYPE_Q4_K) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_TYPE;
++    }
++    const int64_t nunits = src0->ne[0] / 256;
++    if (src0->ne[0] % 256 != 0 || src0->ne[0] < GGML_CUDA_GLIMMER_Q4K_MIN_K || src0->ne[1] <= 0 ||
++            src0->ne[2] != 1 || src0->ne[3] != 1 ||
++            src0->nb[0] != (size_t) 144 || src0->nb[1] != (size_t) nunits*144 ||
++            src0->ne[1] > INT32_MAX - GGML_CUDA_GLIMMER_Q4K_ROW_GROUP || nunits > INT32_MAX/256 ||
++            !ggml_cuda_is_aligned(src0, 16)) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_SHAPE;
++    }
++    return GGML_CUDA_GLIMMER_Q4K_OK;
++}
++
++// Fewer rows than this stay on stock. Measured on gfx1151 at 1 to 16 columns and K = 6656: 2048 rows and more gain,
++// 256 and 1024 rows lose (too few waves, each waiting for its own loads). GGML_HIP_GLIMMER_Q4K_MIN_ROWS overrides it.
++static constexpr int GLQ_DEFAULT_MIN_ROWS = 2048;
++
++static int64_t glimmer_q4k_min_rows() {
++    static const int v = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_MIN_ROWS", GLQ_DEFAULT_MIN_ROWS);
++    return v;
++}
++
++// For measurements: GGML_HIP_GLIMMER_Q4K_MAX_ROWS and _MIN_MWEIGHTS (millions of weights, rows times columns) narrow the
++// tensors that are packed, e.g. MAX_ROWS=19968 MIN_MWEIGHTS=132 packs only matrices of the size of a 19968x6656 FFN.
++static int64_t glimmer_q4k_max_rows() {
++    static const int v = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_MAX_ROWS", INT32_MAX);
++    return v;
++}
++static int64_t glimmer_q4k_min_weights() {
++    static const int v = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_MIN_MWEIGHTS", 0);
++    return int64_t(v)*1000000;
++}
++
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_supported_weights(const ggml_tensor * src0, const int cc) {
++    if (!ggml_cuda_glimmer_q4k_enabled()) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_DISABLED;
++    }
++    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_DEVICE;
++    }
++    const ggml_cuda_glimmer_q4k_status shape = glimmer_q4k_weights_shape(src0);
++    if (shape != GGML_CUDA_GLIMMER_Q4K_OK) {
++        return shape;
++    }
++    if (src0->ne[1] < glimmer_q4k_min_rows() || src0->ne[1] > glimmer_q4k_max_rows() ||
++            src0->ne[0]*src0->ne[1] < glimmer_q4k_min_weights()) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_SHAPE;
++    }
++    if (src0->view_src != nullptr || src0->buffer == nullptr || (src0->flags & GGML_TENSOR_FLAG_PARAM) != 0 ||
++            ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_VIEW;
++    }
++    return GGML_CUDA_GLIMMER_Q4K_OK;
++}
++
++// The kernel is faster than stock from 1 column on, but at 1 and 2 columns stock rounds src1 in another way (MMVQ), so
++// taking those over changes the results of single-token steps. Until whole-model logits at 1 and 2 columns have passed the
++// frozen limits the default starts at 3, where stock uses the same rounding. GGML_HIP_GLIMMER_Q4K_MIN_COLS=1 takes them over,
++// _MAX_COLS narrows the range from above.
++static constexpr int GLQ_DEFAULT_MIN_COLS = 3;
++
++static int glimmer_q4k_min_cols() {
++    static const int v = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_MIN_COLS", GLQ_DEFAULT_MIN_COLS);
++    return v < 1 ? 1 : v;
++}
++static int glimmer_q4k_max_cols() {
++    static const int v = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_MAX_COLS", GGML_CUDA_GLIMMER_Q4K_MAX_COLS);
++    return v < GGML_CUDA_GLIMMER_Q4K_MAX_COLS ? v : GGML_CUDA_GLIMMER_Q4K_MAX_COLS;
++}
++
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_supported(
++        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
++    const ggml_cuda_glimmer_q4k_status weights = ggml_cuda_glimmer_q4k_supported_weights(src0, cc);
++    if (weights != GGML_CUDA_GLIMMER_Q4K_OK) {
++        return weights;
++    }
++    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_TYPE;
++    }
++    if (src1->ne[0] != src0->ne[0] || src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_cuda_is_aligned(src1, 16) ||
++            dst->ne[0] != src0->ne[1] || dst->ne[1] != src1->ne[1] || dst->nb[0] != sizeof(float) ||
++            dst->nb[1] / sizeof(float) > (size_t) INT32_MAX) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_SHAPE;
++    }
++    if (src1->ne[1] < glimmer_q4k_min_cols() || src1->ne[1] > glimmer_q4k_max_cols()) {
++        return GGML_CUDA_GLIMMER_Q4K_REFUSED_COLS;
++    }
++    return GGML_CUDA_GLIMMER_Q4K_OK;
++}
++
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_check_and_pack(
++        const ggml_tensor * src0, const int device, cudaStream_t stream, ggml_cuda_glimmer_q4k_entry * entry) {
++    *entry = ggml_cuda_glimmer_q4k_entry();
++    entry->src0_data = src0->data;
++    entry->ne00      = src0->ne[0];
++    entry->ne01      = src0->ne[1];
++    entry->nb01      = src0->nb[1];
++    entry->device    = device;
++    entry->layout    = ggml_cuda_glimmer_q4k_make_layout(src0->ne[0], src0->ne[1]);
++    entry->status    = GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM;
++#if defined(GGML_USE_HIP)
++    const ggml_cuda_glimmer_q4k_layout & l = entry->layout;
++    const int64_t nblocks     = l.nrows*l.nunits;
++    const int64_t nblocks_pad = l.nrows_pad*l.nunits;
++    const dim3 block_dims(256, 1, 1);
++
++    // Only a failed allocation is a refusal, any other error is reported like everywhere else in this backend.
++    int * flag_dev = nullptr;
++    cudaError_t err = cudaMalloc((void **) &flag_dev, sizeof(int));
++    if (err == cudaErrorMemoryAllocation) {
++        (void) cudaGetLastError();
++        entry->status = GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM;
++        return entry->status;
++    }
++    CUDA_CHECK(err);
++    int flag_host = 0;
++    CUDA_CHECK(cudaMemsetAsync(flag_dev, 0, sizeof(int), stream));
++    {
++        const dim3 block_nums((nblocks + 255) / 256, 1, 1);
++        const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++        ggml_cuda_kernel_launch(glimmer_q4k_check_kernel, params, (const char *) src0->data, flag_dev, nblocks);
++    }
++    CUDA_CHECK(cudaMemcpyAsync(&flag_host, flag_dev, sizeof(int), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(flag_dev));
++    if (flag_host != 0) {
++        return entry->status;
++    }
++
++    // GGML_HIP_GLIMMER_Q4K_SIMULATE_OOM=1 makes the allocation of the copy fail, to test the fallback. Read on every call.
++    void * packed = nullptr;
++    err = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_SIMULATE_OOM", 0) != 0 ? cudaErrorMemoryAllocation : cudaMalloc(&packed, l.nbytes);
++    if (err == cudaErrorMemoryAllocation) {
++        (void) cudaGetLastError();
++        entry->status = GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM;
++        return entry->status;
++    }
++    CUDA_CHECK(err);
++    {
++        const dim3 block_nums((nblocks_pad + 255) / 256, 1, 1);
++        const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++        ggml_cuda_kernel_launch(glimmer_q4k_pack_kernel, params, (const char *) src0->data,
++            (uint4 *) ((char *) packed + l.qs_offset), (float2 *) ((char *) packed + l.meta_offset), l.nunits, l.nrows, nblocks_pad);
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    entry->packed = packed;
++    entry->status = GGML_CUDA_GLIMMER_Q4K_OK;
++#else
++    GGML_UNUSED(stream);
++#endif // defined(GGML_USE_HIP)
++    return entry->status;
++}
++
++void ggml_cuda_glimmer_q4k_free_packed(ggml_cuda_glimmer_q4k_entry & entry) {
++    if (entry.packed != nullptr) {
++        CUDA_CHECK(cudaFree(entry.packed));
++        entry.packed = nullptr;
++    }
++}
++
++#if defined(GGML_USE_HIP)
++static void glimmer_q4k_mul_mat_mode(
++        ggml_backend_cuda_context & ctx, const ggml_cuda_glimmer_q4k_entry & entry,
++        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const int mode, const bool allow_half) {
++    GGML_TENSOR_BINARY_OP_LOCALS;
++    GGML_ASSERT(entry.status == GGML_CUDA_GLIMMER_Q4K_OK && entry.packed != nullptr);
++    GGML_ASSERT(entry.ne00 == ne00 && entry.ne01 == ne01);
++    GGML_ASSERT(ne11 >= 1 && ne11 <= GGML_CUDA_GLIMMER_Q4K_MAX_COLS && ne12 == 1 && ne13 == 1);
++    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++
++    cudaStream_t stream = ctx.stream();
++    const int64_t nunits = ne00 / 256;
++
++    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), nunits*MMQ_FEW_WMMA_Q8_1_INT4);
++    if (mode != GLQ_MODE_READ_W) {
++        quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), MMQ_Q8_1_DS_LAYOUT_DS4,
++            ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, 1, 1, stream);
++    }
++    if (mode == 3) { // only the rounding of src1
++        return;
++    }
++    glimmer_q4k_launch(entry, src1_q.get(), (float *) dst->data, (int) ne11, (int) (nb1/sizeof(float)), mode, allow_half, stream);
++}
++#endif // defined(GGML_USE_HIP)
++
++void ggml_cuda_glimmer_q4k_mul_mat(
++        ggml_backend_cuda_context & ctx, const ggml_cuda_glimmer_q4k_entry & entry,
++        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++#if defined(GGML_USE_HIP)
++    glimmer_q4k_mul_mat_mode(ctx, entry, src0, src1, dst, GLQ_MODE_FULL, /*allow_half =*/ true);
++#else
++    GGML_UNUSED_VARS(ctx, entry, src0, src1, dst);
++    GGML_ABORT("the Glimmer Q4_K kernel needs HIP");
++#endif
++}
++
++// Hooks for tests/test-glimmer-q4k.cpp, which drives the kernel without the dispatch and the side table.
++// It finds them with dlsym and treats the entry as opaque.
++extern "C" {
++
++__attribute__((visibility("default")))
++void * ggml_cuda_glimmer_q4k_test_pack(ggml_backend_t backend, const ggml_tensor * src0, int * status) {
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(ctx->device);
++    ggml_cuda_glimmer_q4k_entry * entry = new ggml_cuda_glimmer_q4k_entry();
++    ggml_cuda_glimmer_q4k_status st = glimmer_q4k_weights_shape(src0);
++    if (st == GGML_CUDA_GLIMMER_Q4K_OK) {
++        st = ggml_cuda_glimmer_q4k_check_and_pack(src0, ctx->device, ctx->stream(), entry);
++    }
++    entry->status = st;
++    *status = (int) st;
++    return entry;
++}
++
++// mode: 0 the kernel, 1 and 2 its memory traffic only (weights, weights and src1), 3 only the rounding of src1,
++// 4 the kernel without the variant for at most 8 columns
++__attribute__((visibility("default")))
++void ggml_cuda_glimmer_q4k_test_mul_mat(
++        ggml_backend_t backend, const void * entry, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int mode) {
++#if defined(GGML_USE_HIP)
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(ctx->device);
++    glimmer_q4k_mul_mat_mode(*ctx, *(const ggml_cuda_glimmer_q4k_entry *) entry, src0, src1, dst, mode == 4 ? 0 : mode, mode != 4);
++#else
++    GGML_UNUSED_VARS(backend, entry, src0, src1, dst, mode);
++#endif
++}
++
++// copies the packed allocation to host memory, returns its size (also with host == nullptr)
++__attribute__((visibility("default")))
++size_t ggml_cuda_glimmer_q4k_test_download(ggml_backend_t backend, const void * entry, void * host) {
++    const ggml_cuda_glimmer_q4k_entry * e = (const ggml_cuda_glimmer_q4k_entry *) entry;
++    if (host != nullptr && e->packed != nullptr) {
++        ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++        ggml_cuda_set_device(ctx->device);
++        CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
++        CUDA_CHECK(cudaMemcpy(host, e->packed, e->layout.nbytes, cudaMemcpyDeviceToHost));
++    }
++    return e->packed != nullptr ? e->layout.nbytes : 0;
++}
++
++__attribute__((visibility("default")))
++void ggml_cuda_glimmer_q4k_test_free(ggml_backend_t backend, void * entry) {
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(ctx->device);
++    CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
++    ggml_cuda_glimmer_q4k_entry * e = (ggml_cuda_glimmer_q4k_entry *) entry;
++    ggml_cuda_glimmer_q4k_free_packed(*e);
++    delete e;
++}
++
++} // extern "C"
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+new file mode 100644
+index 000000000..784e928d3
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+@@ -0,0 +1,220 @@
++#pragma once
++
++// Private-layout kernel for uniform Q4_K weights at 1 to 16 src1 columns on RDNA3.5 (gfx1151), HIP only.
++// Everything here is off unless GGML_HIP_GLIMMER_Q4K=1 is set.
++//
++// The row-group layout and the uniform check follow franzmoca/muse-glimmer-gufo-extension
++// (commit ac5b641629477d4505e1bc6d734a4f735282b8fb, hip/ggml_gemv.hip.cpp and hip/arena.hpp, MIT,
++// Copyright (c) 2026 Francesco Moca); the uniform Q4_K idea is credited there to mrsirg97-rgb/libosmos
++// (MIT, Copyright (c) 2026 mrsirg97-rgb). The code is rewritten for ggml-cuda, see the notice in mmq-glimmer-q4k.cu.
++//
++// Who implements what:
++//   mmq-glimmer-q4k.cu (kernel side): enabled, supported, check_and_pack, mul_mat, free_packed, status_name
++//   ggml-cuda.cu       (buffer side): lookup, insert, drop_range, drop_all
++//   mm.cu              (dispatch):    see the sketch at the end of this file
++//
++// INTERFACE VERSION 1 (2026-12-25). The offsets may still change while the kernel is tuned: outside of
++// mmq-glimmer-q4k.cu use only the accessor functions below, never a hard-coded offset.
++
++#include "common.cuh"
++#include "common-context.cuh"
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#define GGML_CUDA_GLIMMER_Q4K_INTERFACE_VERSION 1
++
++// A "block" is one block_q4_K: 256 weights of one row, 144 bytes in the tensor.
++// A block is uniform if its 8 sub-blocks share one 6-bit scale code and one 6-bit min code.
++// Then weight[i] = S*q[i] + B with S = float(d)*sc and B = -float(dmin)*mn, both exact in FP32,
++// and S*q + B has the same bits as dequantize_row_q4_K (d*sc*q - dmin*mn).
++
++static constexpr int GGML_CUDA_GLIMMER_Q4K_ROW_GROUP = 128; // rows per workgroup
++static constexpr int GGML_CUDA_GLIMMER_Q4K_MAX_COLS  = 16;  // src1 columns per launch
++static constexpr int GGML_CUDA_GLIMMER_Q4K_MIN_K     = 2048; // as stock few-row MMQ (ne00 >= 8*QK_K)
++
++// The packed copy: ONE device allocation with two planes.
++//   M = ne01 rows, G = ne00/256 blocks per row, RG = ceil(M/128) row groups, M_pad = 128*RG.
++//   Rows M .. M_pad-1 are padding: qs all zero, (S, B) = (0, 0). The kernel reads them and discards the result.
++//   block_index(row, g) = ((row/128)*G + g)*128 + row%128
++//   plane 0, qs:   offset 0,           128 bytes per block, a byte copy of block_q4_K::qs
++//   plane 1, meta: offset meta_offset, 8 bytes per block, float S then float B
++// So the 128 rows of a row group lie side by side for each g, and consecutive g follow each other.
++struct ggml_cuda_glimmer_q4k_layout {
++    int64_t nrows     = 0; // M
++    int64_t nunits    = 0; // G
++    int64_t nrows_pad = 0; // M_pad
++    size_t  qs_offset   = 0;
++    size_t  meta_offset = 0;
++    size_t  nbytes      = 0; // size of the allocation
++};
++
++static inline ggml_cuda_glimmer_q4k_layout ggml_cuda_glimmer_q4k_make_layout(const int64_t ne00, const int64_t ne01) {
++    ggml_cuda_glimmer_q4k_layout l;
++    l.nrows       = ne01;
++    l.nunits      = ne00 / 256;
++    l.nrows_pad   = (ne01 + GGML_CUDA_GLIMMER_Q4K_ROW_GROUP - 1) / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP * GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    l.qs_offset   = 0;
++    l.meta_offset = size_t(l.nrows_pad) * size_t(l.nunits) * 128;
++    l.nbytes      = l.meta_offset + size_t(l.nrows_pad) * size_t(l.nunits) * 8;
++    return l;
++}
++
++static inline size_t ggml_cuda_glimmer_q4k_block_index(const ggml_cuda_glimmer_q4k_layout & l, const int64_t row, const int64_t g) {
++    return (size_t(row / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP) * size_t(l.nunits) + size_t(g)) * GGML_CUDA_GLIMMER_Q4K_ROW_GROUP
++        + size_t(row % GGML_CUDA_GLIMMER_Q4K_ROW_GROUP);
++}
++
++// byte offset of the 128 qs bytes of block (row, g), row < nrows_pad
++static inline size_t ggml_cuda_glimmer_q4k_qs_offset(const ggml_cuda_glimmer_q4k_layout & l, const int64_t row, const int64_t g) {
++    return l.qs_offset + ggml_cuda_glimmer_q4k_block_index(l, row, g) * 128;
++}
++
++// byte offset of (float S, float B) of block (row, g), row < nrows_pad
++static inline size_t ggml_cuda_glimmer_q4k_meta_offset(const ggml_cuda_glimmer_q4k_layout & l, const int64_t row, const int64_t g) {
++    return l.meta_offset + ggml_cuda_glimmer_q4k_block_index(l, row, g) * 8;
++}
++
++// Host-side decode of one block from a host copy of the packed allocation, for tests and for a stand-in mul_mat.
++// out[i] has the bits of dequantize_row_q4_K for the same block.
++static inline void ggml_cuda_glimmer_q4k_decode_block(
++        const uint8_t * packed_host, const ggml_cuda_glimmer_q4k_layout & l, const int64_t row, const int64_t g, float * out) {
++    const uint8_t * qs = packed_host + ggml_cuda_glimmer_q4k_qs_offset(l, row, g);
++    float sb[2];
++    memcpy(sb, packed_host + ggml_cuda_glimmer_q4k_meta_offset(l, row, g), sizeof(sb));
++    // as block_q4_K: for j in 0..3, byte qs[32*j + i] holds value 64*j + i (low nibble) and 64*j + 32 + i (high nibble)
++    for (int j = 0; j < 4; ++j) {
++        for (int i = 0; i < 32; ++i) {
++            out[64*j      + i] = sb[0] * float(qs[32*j + i] & 0xF) + sb[1];
++            out[64*j + 32 + i] = sb[0] * float(qs[32*j + i] >>  4) + sb[1];
++        }
++    }
++}
++
++enum ggml_cuda_glimmer_q4k_status {
++    GGML_CUDA_GLIMMER_Q4K_OK = 0,
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_DISABLED,   // GGML_HIP_GLIMMER_Q4K not 1, or not a HIP build with RDNA3 WMMA
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_DEVICE,     // not RDNA3.5
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_TYPE,       // src0 not Q4_K, src1 not F32/BF16, dst not F32
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_SHAPE,      // K, alignment, strides, channels, samples
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_VIEW,       // src0 is a view, not in a weights buffer, or a parameter
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_COLS,       // src1 columns outside [min_cols, 16]
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM, // at least one block is not uniform
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM,        // no memory for the packed copy
++    GGML_CUDA_GLIMMER_Q4K_REFUSED_GRAPH,      // buffer side: the graph state does not allow it
++    GGML_CUDA_GLIMMER_Q4K_STATUS_COUNT,
++};
++
++// One entry of the side table. Plain data, copied by value.
++// A NEGATIVE entry (status NONUNIFORM or OOM, packed == nullptr) is kept in the table like a positive one,
++// so that a tensor is checked once and not on every graph. It is dropped by the same hooks.
++struct ggml_cuda_glimmer_q4k_entry {
++    // key, all four must match
++    const void * src0_data = nullptr;
++    int64_t      ne00      = 0;
++    int64_t      ne01      = 0;
++    size_t       nb01      = 0;
++
++    ggml_cuda_glimmer_q4k_status status = GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM;
++    int                          device = -1;
++    void *                       packed = nullptr; // device pointer of the allocation, nullptr for a negative entry
++    ggml_cuda_glimmer_q4k_layout layout;
++};
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Kernel side, mmq-glimmer-q4k.cu
++// ---------------------------------------------------------------------------------------------------------------------
++
++// GGML_HIP_GLIMMER_Q4K=1, read once. False in builds without AMD_WMMA_256B_AVAILABLE.
++bool ggml_cuda_glimmer_q4k_enabled();
++
++const char * ggml_cuda_glimmer_q4k_status_name(ggml_cuda_glimmer_q4k_status status);
++
++// Whether src0 can be packed at all: the checks that do not depend on src1 (enabled, device, type, shape, view/usage).
++// Cheap, no GPU work, no table access. Use it in the pre-graph pass to pick the tensors to pack.
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_supported_weights(const ggml_tensor * src0, int cc);
++
++// The full check for one MUL_MAT: supported_weights plus src1, dst and the number of columns
++// (GGML_HIP_GLIMMER_Q4K_MIN_COLS, default set by measurement, to 16). Cheap, no GPU work, no table access.
++// The caller has already ruled out MUL_MAT_ID, fusion and a folded weight scale.
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_supported(
++    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
++
++// Checks every block of src0 on the GPU and, if all are uniform, allocates and fills the packed copy.
++// Fills *entry completely (key, status, device, packed, layout) and returns entry->status:
++//   OK                  entry->packed is a new allocation that the caller now owns
++//   REFUSED_NONUNIFORM  negative entry
++//   REFUSED_OOM         negative entry; nothing is left allocated
++// It BLOCKS: it reads 4 bytes back and synchronizes the stream before it returns, so the copy is complete.
++// NEVER call it while a graph is captured or after the decision to replay one: only from the pre-graph pass
++// (or at upload). The caller must have called supported_weights(src0) == OK and ggml_cuda_set_device(device).
++// It does not touch the side table and does not read tensor->data on the host.
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_check_and_pack(
++    const ggml_tensor * src0, int device, cudaStream_t stream, ggml_cuda_glimmer_q4k_entry * entry);
++
++// Frees entry.packed with cudaFree and sets it to nullptr. The device must be current and no kernel may still read it:
++// the deferred free of the buffer side calls this after its synchronize. No-op for a negative entry.
++void ggml_cuda_glimmer_q4k_free_packed(ggml_cuda_glimmer_q4k_entry & entry);
++
++// dst = src0 * src1 from a positive entry. Rounds src1 with quantize_mmq_few_wmma_q8_1_cuda and launches the kernel
++// on ctx.stream(). Does not block, allocates only from ctx.pool(), is safe during graph capture.
++// Preconditions: supported(src0, src1, dst, cc) == OK, entry.status == OK, entry matches src0, entry.device == ctx.device.
++// The weight scale is not folded: the dispatcher returns false after it.
++void ggml_cuda_glimmer_q4k_mul_mat(
++    ggml_backend_cuda_context & ctx, const ggml_cuda_glimmer_q4k_entry & entry,
++    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Buffer side, ggml-cuda.cu (lane i-buffers). All four are thread safe (one mutex per buffer context).
++// ---------------------------------------------------------------------------------------------------------------------
++
++// Finds the entry with the key (src0->data, ne[0], ne[1], nb[1]) in the side table of src0's buffer.
++// Returns false if src0->buffer is null, not a CUDA buffer, or has no entry. Copies the entry to *entry:
++// the copy stays usable for kernels launched before the next drop, because a drop frees only after a synchronize.
++// Never blocks on the device.
++bool ggml_cuda_glimmer_q4k_lookup(const ggml_tensor * src0, ggml_cuda_glimmer_q4k_entry * entry);
++
++// Adds an entry (positive or negative) to the side table of buffer and bumps the per-device epoch.
++// Returns false and changes nothing if an entry with the same key exists (the caller then frees its own copy)
++// or if buffer is not a CUDA buffer. On true the table owns entry.packed.
++bool ggml_cuda_glimmer_q4k_insert(ggml_backend_buffer_t buffer, const ggml_cuda_glimmer_q4k_entry & entry);
++
++// Removes every entry whose tensor bytes [src0_data, src0_data + ne01*nb01) overlap [base + offset, base + offset + size),
++// base being the device pointer of the buffer. Bumps the epoch if anything was removed and frees the packed copies
++// after a device synchronize (section 6.1 of the kernel note). Returns immediately if nothing overlaps.
++void ggml_cuda_glimmer_q4k_drop_range(ggml_backend_buffer_t buffer, size_t offset, size_t size);
++
++// The same for all entries of the buffer: clear and free_buffer.
++void ggml_cuda_glimmer_q4k_drop_all(ggml_backend_buffer_t buffer);
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Dispatch in ggml_cuda_mul_mat (mm.cu), right after `const bool use_mmq_few = ...`, sketch:
++//
++//   if (ggml_cuda_glimmer_q4k_enabled() && !scale_fold &&
++//           ggml_cuda_glimmer_q4k_supported(src0, src1, dst, cc) == GGML_CUDA_GLIMMER_Q4K_OK) {
++//       ggml_cuda_glimmer_q4k_entry e;
++//       if (ggml_cuda_glimmer_q4k_lookup(src0, &e) && e.status == GGML_CUDA_GLIMMER_Q4K_OK && e.device == ctx.device) {
++//           ggml_cuda_glimmer_q4k_mul_mat(ctx, e, src0, src1, dst);
++//           return false;
++//       }
++//   }
++//   // otherwise fall through to stock, untouched
++//
++// mm.cu never packs: a missing entry means stock for this product. The pre-graph pass at the top of
++// ggml_backend_cuda_graph_compute does, for every MUL_MAT node whose src[0] passes supported and has no entry:
++//   check_and_pack(...) then insert(...) (free_packed on a lost race), before ggml_cuda_graph_update_required.
++//
++// Concurrency and callback contracts (lane i-buffers):
++//   1. Raw-weight stream ordering: stock ggml-cuda launches graph compute on per-context non-blocking streams
++//      (common-context.cuh) while tensor_set/memset/cpy run on cudaStreamPerThread or another backend's stream
++//      without cross-stream synchronization. As in stock ggml-cuda, callers must externally synchronize raw-weight
++//      mutations against in-flight GPU readers; the side-table lifecycle mutex guarantees packed-copy lifetime and
++//      visibility safety across concurrent host calls, not raw-weight ordering for unsynchronized fallback readers.
++//   2. Non-reentrant log callbacks: when GGML_HIP_GLIMMER_Q4K=1, ggml_backend_cuda_graph_compute holds the
++//      non-recursive lifecycle mutex across graph evaluation (including GGML_CUDA_GRAPH_DEBUG logging). A user
++//      ggml_log_set callback invoked during graph_compute must not synchronously call back into this backend on
++//      the same thread: no tensor write, clear or copy, and no freeing of ANY device buffer. This includes an
++//      empty buffer that never held weights (a compute buffer, for example): its destructor takes the same
++//      mutex whenever the variable is set, so freeing it from the callback deadlocks.
++// ---------------------------------------------------------------------------------------------------------------------
+-- 
+2.56.1
+

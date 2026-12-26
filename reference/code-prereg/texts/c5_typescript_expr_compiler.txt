@@ -1,0 +1,518 @@
+// Original TypeScript implementation written from scratch for deterministic evaluation.
+// Implements a typed expression language frontend and stack VM: lexer, Pratt parser,
+// static type checker, constant-folding optimizer, bytecode compiler, and evaluator.
+
+export type ValueType = "num" | "bool";
+
+export type TokenKind =
+  | "num"
+  | "bool"
+  | "ident"
+  | "plus"
+  | "minus"
+  | "star"
+  | "slash"
+  | "eq"
+  | "neq"
+  | "lt"
+  | "le"
+  | "gt"
+  | "ge"
+  | "and"
+  | "or"
+  | "not"
+  | "lparen"
+  | "rparen"
+  | "question"
+  | "colon"
+  | "eof";
+
+export interface Token {
+  readonly kind: TokenKind;
+  readonly lexeme: string;
+  readonly pos: number;
+}
+
+export class CompileError extends Error {
+  readonly pos: number;
+  constructor(message: string, pos: number) {
+    super(`${message} at offset ${pos}`);
+    this.name = "CompileError";
+    this.pos = pos;
+  }
+}
+
+export function tokenize(source: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  const n = source.length;
+
+  while (i < n) {
+    const ch = source[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    if (ch >= "0" && ch <= "9") {
+      let seenDot = false;
+      while (i < n) {
+        const c = source[i];
+        if (c >= "0" && c <= "9") {
+          i += 1;
+        } else if (c === "." && !seenDot) {
+          seenDot = true;
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      tokens.push({ kind: "num", lexeme: source.slice(start, i), pos: start });
+      continue;
+    }
+    if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_") {
+      while (i < n) {
+        const c = source[i];
+        if (
+          (c >= "a" && c <= "z") ||
+          (c >= "A" && c <= "Z") ||
+          (c >= "0" && c <= "9") ||
+          c === "_"
+        ) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      const word = source.slice(start, i);
+      if (word === "true" || word === "false") {
+        tokens.push({ kind: "bool", lexeme: word, pos: start });
+      } else {
+        tokens.push({ kind: "ident", lexeme: word, pos: start });
+      }
+      continue;
+    }
+
+    const two = source.slice(i, i + 2);
+    if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||") {
+      const map: Record<string, TokenKind> = {
+        "==": "eq",
+        "!=": "neq",
+        "<=": "le",
+        ">=": "ge",
+        "&&": "and",
+        "||": "or",
+      };
+      tokens.push({ kind: map[two], lexeme: two, pos: start });
+      i += 2;
+      continue;
+    }
+
+    const singleMap: Record<string, TokenKind | undefined> = {
+      "+": "plus",
+      "-": "minus",
+      "*": "star",
+      "/": "slash",
+      "<": "lt",
+      ">": "gt",
+      "!": "not",
+      "(": "lparen",
+      ")": "rparen",
+      "?": "question",
+      ":": "colon",
+    };
+    const sk = singleMap[ch];
+    if (sk !== undefined) {
+      tokens.push({ kind: sk, lexeme: ch, pos: start });
+      i += 1;
+      continue;
+    }
+    throw new CompileError(`unexpected character '${ch}'`, start);
+  }
+
+  tokens.push({ kind: "eof", lexeme: "", pos: n });
+  return tokens;
+}
+
+export type UnaryOp = "neg" | "not";
+export type BinaryOp = "add" | "sub" | "mul" | "div" | "eq" | "neq" | "lt" | "le" | "gt" | "ge" | "and" | "or";
+
+export type Expr =
+  | { readonly tag: "num"; readonly value: number; readonly pos: number }
+  | { readonly tag: "bool"; readonly value: boolean; readonly pos: number }
+  | { readonly tag: "var"; readonly name: string; readonly pos: number }
+  | { readonly tag: "unary"; readonly op: UnaryOp; readonly operand: Expr; readonly pos: number }
+  | { readonly tag: "binary"; readonly op: BinaryOp; readonly left: Expr; readonly right: Expr; readonly pos: number }
+  | { readonly tag: "cond"; readonly test: Expr; readonly whenTrue: Expr; readonly whenFalse: Expr; readonly pos: number };
+
+const INFIX_BINDING: Partial<Record<TokenKind, readonly [number, number, BinaryOp]>> = {
+  or: [10, 11, "or"],
+  and: [20, 21, "and"],
+  eq: [30, 31, "eq"],
+  neq: [30, 31, "neq"],
+  lt: [40, 41, "lt"],
+  le: [40, 41, "le"],
+  gt: [40, 41, "gt"],
+  ge: [40, 41, "ge"],
+  plus: [50, 51, "add"],
+  minus: [50, 51, "sub"],
+  star: [60, 61, "mul"],
+  slash: [60, 61, "div"],
+};
+
+class PrattParser {
+  private readonly tokens: readonly Token[];
+  private cursor = 0;
+
+  constructor(tokens: readonly Token[]) {
+    this.tokens = tokens;
+  }
+
+  private peek(): Token {
+    return this.tokens[this.cursor];
+  }
+
+  private advance(): Token {
+    const tok = this.tokens[this.cursor];
+    if (tok.kind !== "eof") {
+      this.cursor += 1;
+    }
+    return tok;
+  }
+
+  private expect(kind: TokenKind, label: string): Token {
+    const tok = this.peek();
+    if (tok.kind !== kind) {
+      throw new CompileError(`expected ${label}, found '${tok.lexeme || tok.kind}'`, tok.pos);
+    }
+    return this.advance();
+  }
+
+  parseAll(): Expr {
+    const expr = this.parseExpr(0);
+    this.expect("eof", "end of expression");
+    return expr;
+  }
+
+  private parseExpr(minBp: number): Expr {
+    let lhs = this.parsePrefix();
+
+    while (true) {
+      const tok = this.peek();
+      if (tok.kind === "question") {
+        const ternaryBp = 5;
+        if (ternaryBp < minBp) {
+          break;
+        }
+        this.advance();
+        const whenTrue = this.parseExpr(0);
+        this.expect("colon", "':' in conditional expression");
+        const whenFalse = this.parseExpr(ternaryBp);
+        lhs = { tag: "cond", test: lhs, whenTrue, whenFalse, pos: tok.pos };
+        continue;
+      }
+
+      const info = INFIX_BINDING[tok.kind];
+      if (!info) {
+        break;
+      }
+      const [leftBp, rightBp, op] = info;
+      if (leftBp < minBp) {
+        break;
+      }
+      this.advance();
+      const rhs = this.parseExpr(rightBp);
+      lhs = { tag: "binary", op, left: lhs, right: rhs, pos: tok.pos };
+    }
+
+    return lhs;
+  }
+
+  private parsePrefix(): Expr {
+    const tok = this.advance();
+    switch (tok.kind) {
+      case "num": {
+        const val = Number(tok.lexeme);
+        if (!Number.isFinite(val)) {
+          throw new CompileError(`invalid numeric literal '${tok.lexeme}'`, tok.pos);
+        }
+        return { tag: "num", value: val, pos: tok.pos };
+      }
+      case "bool":
+        return { tag: "bool", value: tok.lexeme === "true", pos: tok.pos };
+      case "ident":
+        return { tag: "var", name: tok.lexeme, pos: tok.pos };
+      case "minus":
+        return { tag: "unary", op: "neg", operand: this.parseExpr(70), pos: tok.pos };
+      case "not":
+        return { tag: "unary", op: "not", operand: this.parseExpr(70), pos: tok.pos };
+      case "lparen": {
+        const inner = this.parseExpr(0);
+        this.expect("rparen", "')'");
+        return inner;
+      }
+      default:
+        throw new CompileError(`unexpected token '${tok.lexeme || tok.kind}'`, tok.pos);
+    }
+  }
+}
+
+export function parseExpression(source: string): Expr {
+  return new PrattParser(tokenize(source)).parseAll();
+}
+
+export type TypeEnv = Readonly<Record<string, ValueType>>;
+
+export function typeCheck(expr: Expr, env: TypeEnv): ValueType {
+  switch (expr.tag) {
+    case "num":
+      return "num";
+    case "bool":
+      return "bool";
+    case "var": {
+      const t = env[expr.name];
+      if (!t) {
+        throw new CompileError(`unbound identifier '${expr.name}'`, expr.pos);
+      }
+      return t;
+    }
+    case "unary": {
+      const inner = typeCheck(expr.operand, env);
+      if (expr.op === "neg") {
+        if (inner !== "num") {
+          throw new CompileError(`unary '-' requires num, got ${inner}`, expr.pos);
+        }
+        return "num";
+      }
+      if (inner !== "bool") {
+        throw new CompileError(`unary '!' requires bool, got ${inner}`, expr.pos);
+      }
+      return "bool";
+    }
+    case "binary": {
+      const lt = typeCheck(expr.left, env);
+      const rt = typeCheck(expr.right, env);
+      switch (expr.op) {
+        case "add":
+        case "sub":
+        case "mul":
+        case "div":
+          if (lt !== "num" || rt !== "num") {
+            throw new CompileError(`operator '${expr.op}' requires (num, num), got (${lt}, ${rt})`, expr.pos);
+          }
+          return "num";
+        case "lt":
+        case "le":
+        case "gt":
+        case "ge":
+          if (lt !== "num" || rt !== "num") {
+            throw new CompileError(`comparison '${expr.op}' requires (num, num), got (${lt}, ${rt})`, expr.pos);
+          }
+          return "bool";
+        case "and":
+        case "or":
+          if (lt !== "bool" || rt !== "bool") {
+            throw new CompileError(`logical '${expr.op}' requires (bool, bool), got (${lt}, ${rt})`, expr.pos);
+          }
+          return "bool";
+        case "eq":
+        case "neq":
+          if (lt !== rt) {
+            throw new CompileError(`equality '${expr.op}' requires matching types, got (${lt}, ${rt})`, expr.pos);
+          }
+          return "bool";
+      }
+    }
+    case "cond": {
+      const tt = typeCheck(expr.test, env);
+      if (tt !== "bool") {
+        throw new CompileError(`conditional test must be bool, got ${tt}`, expr.pos);
+      }
+      const a = typeCheck(expr.whenTrue, env);
+      const b = typeCheck(expr.whenFalse, env);
+      if (a !== b) {
+        throw new CompileError(`conditional branches mismatch: ${a} vs ${b}`, expr.pos);
+      }
+      return a;
+    }
+  }
+}
+
+export function foldConstants(expr: Expr): Expr {
+  switch (expr.tag) {
+    case "num":
+    case "bool":
+    case "var":
+      return expr;
+    case "unary": {
+      const sub = foldConstants(expr.operand);
+      if (expr.op === "neg" && sub.tag === "num") {
+        return { tag: "num", value: -sub.value, pos: expr.pos };
+      }
+      if (expr.op === "not" && sub.tag === "bool") {
+        return { tag: "bool", value: !sub.value, pos: expr.pos };
+      }
+      return { ...expr, operand: sub };
+    }
+    case "binary": {
+      const l = foldConstants(expr.left);
+      const r = foldConstants(expr.right);
+      if (l.tag === "num" && r.tag === "num") {
+        if (expr.op === "add") return { tag: "num", value: l.value + r.value, pos: expr.pos };
+        if (expr.op === "sub") return { tag: "num", value: l.value - r.value, pos: expr.pos };
+        if (expr.op === "mul") return { tag: "num", value: l.value * r.value, pos: expr.pos };
+        if (expr.op === "div" && r.value !== 0) {
+          return { tag: "num", value: l.value / r.value, pos: expr.pos };
+        }
+        if (expr.op === "lt") return { tag: "bool", value: l.value < r.value, pos: expr.pos };
+        if (expr.op === "le") return { tag: "bool", value: l.value <= r.value, pos: expr.pos };
+        if (expr.op === "gt") return { tag: "bool", value: l.value > r.value, pos: expr.pos };
+        if (expr.op === "ge") return { tag: "bool", value: l.value >= r.value, pos: expr.pos };
+        if (expr.op === "eq") return { tag: "bool", value: l.value === r.value, pos: expr.pos };
+        if (expr.op === "neq") return { tag: "bool", value: l.value !== r.value, pos: expr.pos };
+      }
+      if (l.tag === "bool" && r.tag === "bool") {
+        if (expr.op === "and") return { tag: "bool", value: l.value && r.value, pos: expr.pos };
+        if (expr.op === "or") return { tag: "bool", value: l.value || r.value, pos: expr.pos };
+        if (expr.op === "eq") return { tag: "bool", value: l.value === r.value, pos: expr.pos };
+        if (expr.op === "neq") return { tag: "bool", value: l.value !== r.value, pos: expr.pos };
+      }
+      return { ...expr, left: l, right: r };
+    }
+    case "cond": {
+      const test = foldConstants(expr.test);
+      const wt = foldConstants(expr.whenTrue);
+      const wf = foldConstants(expr.whenFalse);
+      if (test.tag === "bool") {
+        return test.value ? wt : wf;
+      }
+      return { tag: "cond", test, whenTrue: wt, whenFalse: wf, pos: expr.pos };
+    }
+  }
+}
+
+export type Instr =
+  | { readonly op: "push_num"; readonly val: number }
+  | { readonly op: "push_bool"; readonly val: boolean }
+  | { readonly op: "load"; readonly name: string }
+  | { readonly op: "unary"; readonly kind: UnaryOp }
+  | { readonly op: "binary"; readonly kind: BinaryOp }
+  | { readonly op: "jump_if_false"; target: number }
+  | { readonly op: "jump"; target: number };
+
+export function compileToBytecode(expr: Expr): Instr[] {
+  const code: Instr[] = [];
+
+  function emit(node: Expr): void {
+    switch (node.tag) {
+      case "num":
+        code.push({ op: "push_num", val: node.value });
+        return;
+      case "bool":
+        code.push({ op: "push_bool", val: node.value });
+        return;
+      case "var":
+        code.push({ op: "load", name: node.name });
+        return;
+      case "unary":
+        emit(node.operand);
+        code.push({ op: "unary", kind: node.op });
+        return;
+      case "binary":
+        emit(node.left);
+        emit(node.right);
+        code.push({ op: "binary", kind: node.op });
+        return;
+      case "cond": {
+        emit(node.test);
+        const jFalse: Instr = { op: "jump_if_false", target: -1 };
+        code.push(jFalse);
+        emit(node.whenTrue);
+        const jEnd: Instr = { op: "jump", target: -1 };
+        code.push(jEnd);
+        jFalse.target = code.length;
+        emit(node.whenFalse);
+        jEnd.target = code.length;
+        return;
+      }
+    }
+  }
+
+  emit(expr);
+  return code;
+}
+
+export type RuntimeVal = number | boolean;
+
+export function runBytecode(
+  code: readonly Instr[],
+  bindings: Readonly<Record<string, RuntimeVal>>
+): RuntimeVal {
+  const stack: RuntimeVal[] = [];
+  let pc = 0;
+
+  while (pc < code.length) {
+    const ins = code[pc];
+    pc += 1;
+    switch (ins.op) {
+      case "push_num":
+        stack.push(ins.val);
+        break;
+      case "push_bool":
+        stack.push(ins.val);
+        break;
+      case "load": {
+        const v = bindings[ins.name];
+        if (v === undefined) {
+          throw new Error(`missing runtime binding '${ins.name}'`);
+        }
+        stack.push(v);
+        break;
+      }
+      case "unary": {
+        const v = stack.pop();
+        if (ins.kind === "neg") {
+          stack.push(-(v as number));
+        } else {
+          stack.push(!(v as boolean));
+        }
+        break;
+      }
+      case "binary": {
+        const r = stack.pop()!;
+        const l = stack.pop()!;
+        switch (ins.kind) {
+          case "add": stack.push((l as number) + (r as number)); break;
+          case "sub": stack.push((l as number) - (r as number)); break;
+          case "mul": stack.push((l as number) * (r as number)); break;
+          case "div":
+            if ((r as number) === 0) throw new Error("division by zero");
+            stack.push((l as number) / (r as number));
+            break;
+          case "lt": stack.push((l as number) < (r as number)); break;
+          case "le": stack.push((l as number) <= (r as number)); break;
+          case "gt": stack.push((l as number) > (r as number)); break;
+          case "ge": stack.push((l as number) >= (r as number)); break;
+          case "eq": stack.push(l === r); break;
+          case "neq": stack.push(l !== r); break;
+          case "and": stack.push((l as boolean) && (r as boolean)); break;
+          case "or": stack.push((l as boolean) || (r as boolean)); break;
+        }
+        break;
+      }
+      case "jump_if_false": {
+        const cond = stack.pop() as boolean;
+        if (!cond) pc = ins.target;
+        break;
+      }
+      case "jump":
+        pc = ins.target;
+        break;
+    }
+  }
+
+  if (stack.length !== 1) {
+    throw new Error(`malformed bytecode stack depth: ${stack.length}`);
+  }
+  return stack[0];
+}

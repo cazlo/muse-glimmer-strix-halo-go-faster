@@ -1,0 +1,34 @@
+{
+  "tool": "vk_logits_check",
+  "schema_version": 2,
+  "run_id": "011889a4bb36479795d9c20cffc5354c",
+  "device": "AMD Radeon Graphics",
+  "provenance": {"device": "AMD Radeon Graphics", "libggml_hip_sha256": "f657f6d41a896fc804e334ffdba2ee0e39a7681b6467e8b9b1a1d8b0fa024873", "libllama_sha256": "8d872423260cd60a7bf572a1737154fb612b467d5cacf93d463bc7e75e8804e0", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {"GGML_HIP_GLIMMER_Q4K": "1"}},
+  "ref_logits_sha256": "dfa2e57845c559e4e20c4201abf97c0bc3b992c523bd8563e5c17e9d555aa03a",
+  "ref_meta": {"device": "AMD Radeon 8065S (RADV STRIX_HALO)", "libggml_vulkan_sha256": "4a2c947704db6e38fbf0d53bd32879b10f29338648c19db24178712334f01585", "libllama_sha256": "a2c7470e7401c27c5ce8353b5c33f6451b17ad791207d5981913c1e2d4051aa3", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {"GGML_VK_DISABLE_COOPMAT": "1", "GGML_VK_DISABLE_COOPMAT2": "1", "GGML_VK_DISABLE_F16": "1", "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT": "1"}, "texts_sha256": {"c4_sql_ledger_analytics": "42041ff80cb7a45b83614eed48c150fc2707430e95a573a5a6e94a4024806266"}},
+  "n_tokens_ref": 2040,
+  "n_vocab": 202048,
+  "ub_ref": 8,
+  "fault_mode": "none",
+  "corrupt_injected": false,
+  "sections": [
+    {"name": "c4_sql_ledger_analytics", "start": 0, "end": 2040}
+  ],
+  "results": [
+    {
+      "ub": 3, "n_eval": 2040, "elapsed_s": 46.929, "logits_sha256": "a446051680ee91ace2dd725d245422f1b7538f6add0b45bd1c4faba6a680ec91",
+      "vs_ref": {
+        "n_eval": 2040, "bitwise_equal": false,
+        "mean_kl": 0.000200643042, "p99_kl": 0.00436315731, "worst_kl": 0.0443887834, "worst_kl_pos": 1807,
+        "top20_p99_logit_err": 2.98568702, "top20_max_logit_err": 7.44301987, "top20_max_pos": 1017,
+        "max_logit_err": 8.67396474, "max_logit_err_pos": 900,
+        "nan_count": 0, "inf_count": 0,
+        "changed_greedy_count": 1, "max_changed_base_margin": 0.0799484253,
+        "per_section": [
+          {"name": "c4_sql_ledger_analytics", "n_eval": 2040, "mean_kl": 0.000200643042, "p99_kl": 0.00436315731, "worst_kl": 0.0443887834, "top20_p99_logit_err": 2.98568702, "top20_max_logit_err": 7.44301987, "max_logit_err": 8.67396474, "changed_greedy_count": 1, "max_changed_base_margin": 0.0799484253}
+        ],
+        "changed_greedy": [{"pos": 230, "base_tok": 36244, "cand_tok": 5888, "base_margin": 0.0799484, "kl": 0.00179135, "top20_max_err": 0.243593, "max_logit_err": 0.278076}]
+      }
+    }
+  ]
+}

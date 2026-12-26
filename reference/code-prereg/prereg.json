@@ -1,0 +1,304 @@
+{
+  "preregistered_utc": "2026-12-25T21:25:29Z",
+  "purpose": "Pre-registered code follow-up for HIP packed uniform Q4_K kernel rc1 (GGML_HIP_GLIMMER_Q4K=1) after one failed frozen limit in reference/hip/tolerances-hip.json at 3 rows on code (6 changed greedy tokens vs limit 5 = floor(1.25 * 4) on 680 tokens; stock changed 1; rc1 mean_kl at 3 rows was better than stock).",
+  "retained_failure_on_record": "FAIL on reference/hip/tolerances-hip.json: 1 metric (ub=3, section=code, changed_greedy_count=6 > limit 5 on 680 tokens). All other frozen limits passed at 1, 2, 8, 9, 12, and 16 rows. This follow-up does not replace that recorded failure.",
+  "no_second_attempt_rule": "Texts, row counts, percentile formula, pass rule, and decision consequences are frozen before any GPU run; no second attempt with other text or post-hoc threshold edits.",
+  "target_build": {
+    "name": "hip-rc1",
+    "base_tag": "b13489",
+    "base_commit": "b4db4ebf88c515e9d525c4065748741e0912e829",
+    "rocm": "10.2.0",
+    "machine": "Gorgon Halo, Radeon 8065S, 192 GB",
+    "build_tree": "574f6e1a9180240f0d6affa1d21b768c50f91da7",
+    "libggml_hip_sha256": "f657f6d41a896fc804e334ffdba2ee0e39a7681b6467e8b9b1a1d8b0fa024873",
+    "libllama_sha256": "8d872423260cd60a7bf572a1737154fb612b467d5cacf93d463bc7e75e8804e0",
+    "env": "GGML_HIP_GLIMMER_Q4K=1"
+  },
+  "stock_build": {
+    "tag": "b13489",
+    "commit": "b4db4ebf88c515e9d525c4065748741e0912e829",
+    "rocm": "10.2.0",
+    "machine": "Gorgon Halo, Radeon 8065S, 192 GB",
+    "libggml_hip_sha256": "f0ed42b95aa25d659f0c64c8ef69d69ebd908846d71d81c7e7e747f1d82f7608",
+    "libllama_sha256": "8d872423260cd60a7bf572a1737154fb612b467d5cacf93d463bc7e75e8804e0",
+    "env": ""
+  },
+  "pieces": [
+    {
+      "id": "c1",
+      "file": "c1_rust_wal_engine.txt",
+      "language": "Rust",
+      "style": "Systems binary framing, CRC32C checksums, torn-write recovery, compaction manifest, unit tests",
+      "sha256": "cb027098cba456b6d370e604cdf45a615ca0597894cc07b8228602574d636bcb",
+      "bytes": 18461,
+      "lines": 563,
+      "words": 1805,
+      "target_tokens": 2040,
+      "license": "MIT",
+      "origin": "Original code written from scratch for this pre-registered test; not copied from any source."
+    },
+    {
+      "id": "c2",
+      "file": "c2_python_dag_scheduler.txt",
+      "language": "Python",
+      "style": "Typed dataclasses, discrete-event DAG scheduler, critical-path priority queue, sweep-line verifier",
+      "sha256": "6b8f6d68d87c2e21e7f0e2f91fe5e405e43cb18aab339b372afdfc87cc849bf7",
+      "bytes": 13363,
+      "lines": 338,
+      "words": 1170,
+      "target_tokens": 2040,
+      "license": "MIT",
+      "origin": "Original code written from scratch for this pre-registered test; not copied from any source."
+    },
+    {
+      "id": "c3",
+      "file": "c3_go_rate_limiter_proxy.txt",
+      "language": "Go",
+      "style": "Concurrent GCRA rate limiter, sliding-window circuit breaker, HTTP middleware, adaptive quota, self-check",
+      "sha256": "584e1712dfb0620cb528c8a1a9e7259f786d9787e12f09b19395315d8fa9885e",
+      "bytes": 13565,
+      "lines": 574,
+      "words": 1717,
+      "target_tokens": 2040,
+      "license": "MIT",
+      "origin": "Original code written from scratch for this pre-registered test; not copied from any source."
+    },
+    {
+      "id": "c4",
+      "file": "c4_sql_ledger_analytics.txt",
+      "language": "SQL (PostgreSQL)",
+      "style": "Double-entry ledger DDL, PL/pgSQL triggers and posting procedures, recursive CTEs, rolling window analytics",
+      "sha256": "42041ff80cb7a45b83614eed48c150fc2707430e95a573a5a6e94a4024806266",
+      "bytes": 12474,
+      "lines": 387,
+      "words": 1267,
+      "target_tokens": 2040,
+      "license": "MIT",
+      "origin": "Original code written from scratch for this pre-registered test; not copied from any source."
+    },
+    {
+      "id": "c5",
+      "file": "c5_typescript_expr_compiler.txt",
+      "language": "TypeScript",
+      "style": "Discriminated-union AST, lexer, Pratt parser, static type checker, constant folder, bytecode compiler and stack VM",
+      "sha256": "8dde628426ad27fb1db5214ee19a68bba7817bc733bbf5821a7854199d374b79",
+      "bytes": 15649,
+      "lines": 518,
+      "words": 2084,
+      "target_tokens": 2040,
+      "license": "MIT",
+      "origin": "Original code written from scratch for this pre-registered test; not copied from any source."
+    }
+  ],
+  "combined_texts_sha256": "8b71d59e449056926414633f11b1ca449eb6c65a6d466527aac203a10963db39",
+  "combined_texts_sha256_formula": "sha256(''.join(f'{file}:{sha256}\\n' for piece in pieces))",
+  "total_target_tokens": 10200,
+  "runs_per_piece": {
+    "fp32_reference": {
+      "backend": "stock Vulkan FP32",
+      "ub": 8,
+      "steps_per_piece": 255,
+      "env": "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_COOPMAT2=1 GGML_VK_DISABLE_F16=1"
+    },
+    "stock_ubs": [
+      3,
+      8,
+      9,
+      16
+    ],
+    "packed_ubs": [
+      3,
+      4,
+      8,
+      9,
+      16
+    ],
+    "steps_per_piece_total": 3341,
+    "steps_all_pieces_total": 16705,
+    "estimated_gpu_forward_minutes": 25,
+    "run_order": "Per piece (c1..c5): (1) FP32 Vulkan ref ub=8, (2) stock HIP ub=3, (3) packed HIP ub=3 immediately adjacent to stock ub=3, (4) stock HIP ub=8,9,16, (5) packed HIP ub=4,8,9,16. Each GPU invocation holds gpu.lock (exclusive) and build.lock (shared) for under 5 minutes under watch.py.",
+    "uncovered_row_counts": [
+      5,
+      6,
+      7
+    ],
+    "coverage_note": "Row counts 5, 6 and 7 are not covered by this follow-up."
+  },
+  "percentile_definition": {
+    "function": "percentile_sorted(vals, 0.99) in reference/src/vk_logits_check.cpp:253-260 and k-prereg/extract_perpos.py",
+    "formula": "sorted_vals[min(n - 1, max(0, ceil(0.99 * n) - 1))] for 0-indexed sorted_vals[0..n-1] (n >= 1); for q = 0.99 and n >= 1 this equals sorted_vals[ceil(0.99 * n) - 1]",
+    "examples": {
+      "n_10200_ub_3_4_8": {
+        "ceil_formula_index": 10097,
+        "rank_from_top": 103
+      },
+      "n_10170_ub_9": {
+        "ceil_formula_index": 10068,
+        "rank_from_top": 102
+      },
+      "n_10160_ub_16": {
+        "ceil_formula_index": 10058,
+        "rank_from_top": 102
+      },
+      "n_2040_per_piece": {
+        "ceil_formula_index": 2019,
+        "rank_from_top": 21
+      }
+    },
+    "not_used": "floor(0.99 * (n - 1)) is NOT used (it differs by 1 index at n=2040, 10160, 10170)."
+  },
+  "metrics": {
+    "gated_pooled_metrics": [
+      "changed_greedy_count (exact integer count of argmax != ref_argmax over all n_eval pooled positions)",
+      "mean_kl (arithmetic mean of exact FP64 KL(p_ref || p_cand) over all n_eval pooled positions)",
+      "p99_kl (percentile_sorted(all_kls, 0.99) over all n_eval pooled positions)"
+    ],
+    "hard_integrity_gates": [
+      "nan_count == 0 and inf_count == 0 on every piece and row count",
+      "exact prereg.json and text SHA-256 verification",
+      "n_tokens_ref == 2040 per piece and n_eval == floor(2040 / ub) * ub",
+      "exact TSV-vs-JSON cross-check on every (piece, build, ub)",
+      "single libggml_hip_sha256 per build across all runs and no reboot across runs"
+    ],
+    "additional_reported_metrics": [
+      "flip_rate (changed_greedy_count / n_eval)",
+      "worst_kl",
+      "top20_p99_logit_err",
+      "top20_max_logit_err",
+      "max_logit_err",
+      "max_changed_base_margin",
+      "per_piece metrics for every (build, ub, piece)"
+    ]
+  },
+  "primary_question": "At 3 rows (the single row count where rc1 failed the frozen code limit), does the packed HIP kernel (GGML_HIP_GLIMMER_Q4K=1) change more greedy tokens or produce worse KL divergence than 1.25 times stock HIP's worst value across {3, 8, 9, 16} rows on five new 2,040-token code texts (10,200 tokens)?",
+  "pass_rule": {
+    "scope": "Pooled across all 5 code pieces (10,200 positions at ub=3, 4, 8; 10,170 at ub=9; 10,160 at ub=16; each piece evaluated in its own independent 2,040-token context).",
+    "multiplier": 1.25,
+    "stock_baseline_ubs": [
+      3,
+      8,
+      9,
+      16
+    ],
+    "primary_ub": 3,
+    "secondary_ubs": [
+      4,
+      8,
+      9,
+      16
+    ],
+    "primary_conditions_at_ub_3": [
+      "packed_changed_greedy_count(3) <= floor(1.25 * max_{u in {3,8,9,16}} stock_changed_greedy_count(u))",
+      "packed_mean_kl(3) <= 1.25 * max_{u in {3,8,9,16}} stock_mean_kl(u)",
+      "packed_p99_kl(3) <= 1.25 * max_{u in {3,8,9,16}} stock_p99_kl(u)"
+    ],
+    "secondary_conditions_at_ub_in_4_8_9_16": [
+      "packed_changed_greedy_count(ub) <= floor(1.25 * max_{u in {3,8,9,16}} stock_changed_greedy_count(u))",
+      "packed_mean_kl(ub) <= 1.25 * max_{u in {3,8,9,16}} stock_mean_kl(u)",
+      "packed_p99_kl(ub) <= 1.25 * max_{u in {3,8,9,16}} stock_p99_kl(u)"
+    ],
+    "primary_verdict": "Primary test PASS iff all 3 primary conditions at ub=3 hold (and all hard integrity gates hold); otherwise FAIL.",
+    "overall_disposition": "PASS iff primary (ub=3) and all 4 secondary row counts (4, 8, 9, 16) pass; FAIL_3_ROWS_ONLY iff ub=3 fails while 4, 8, 9, 16 all pass; FAIL_ELSEWHERE if any of 4, 8, 9, 16 fails."
+  },
+  "paired_comparison": {
+    "primary_ub": 3,
+    "secondary_ubs": [
+      8,
+      9,
+      16
+    ],
+    "note": "Reported in full whatever the intervals show. ub=4 is not run on stock HIP here, so paired same-row comparison covers ub=3 (primary) and ub in {8, 9, 16} (secondary).",
+    "statistics": [
+      "delta_flips = packed_flips(ub) - stock_flips(ub) = packed_only - stock_only",
+      "discordant counts (both_flipped, stock_only_flipped, packed_only_flipped) and exact two-sided McNemar p-value",
+      "delta_flip_rate = delta_flips / n_eval",
+      "delta_mean_kl = mean(packed_kl - stock_kl)",
+      "delta_p99_kl = percentile_sorted(packed_kl, 0.99) - percentile_sorted(stock_kl, 0.99)"
+    ],
+    "bootstrap": {
+      "resamples": 10000,
+      "seed": 42,
+      "schemes": [
+        "position",
+        "piece",
+        "two_stage"
+      ],
+      "ci_level": 0.95,
+      "ci_formula": "sorted_boot[floor(0.025 * (B - 1))], sorted_boot[ceil(0.975 * (B - 1))]"
+    }
+  },
+  "statistical_power": {
+    "summary": "Five texts (10,200 tokens) cannot separate a 1.25x shift at a single row count from noise. With expected code flip rate p in [0.0032, 0.0050] (E[flips] = 32.6 to 51.0 per 10,200 tokens, 45% paired overlap measured in prose-prereg, k_eff = 3 to 4 distinct stock row counts in {3,8,9,16}): null false-fail rate (R=1.00) is 0.3% to 1.8%; at R=1.25 the primary ub=3 gate fails only 19.3% to 24.5% of the time and the paired ub=3 95% CI excludes zero only 23.0% to 33.8% of the time (null paired 95% CI half-width is +-29% to +-36% of stock flips). At R=1.50 (1.5x shift at ub=3): primary gate power is 63.5% to 77.8% and paired 95% CI power is 62.2% to 81.5%. At R=1.75 (1.75x shift at ub=3): primary gate power is 91.7% to 97.8% and paired 95% CI power is 89.3% to 98.1%. At R=2.00 (2.0x shift at ub=3): primary gate power is 99.0% to 99.9% and paired 95% CI power is 98.1% to 99.9%.",
+    "simulation_assumptions": {
+      "monte_carlo_trials": 100000,
+      "seed": 20261225,
+      "code_flip_rate_range": [
+        0.0032,
+        0.005
+      ],
+      "paired_overlap_alpha": 0.45,
+      "stock_effective_distinct_ubs": [
+        3,
+        4
+      ]
+    },
+    "power_table_ub3": {
+      "R_1.00_null": {
+        "gate_fail_pct": [
+          0.3,
+          1.8
+        ],
+        "paired_ci_gt0_pct": [
+          2.4,
+          2.5
+        ]
+      },
+      "R_1.25": {
+        "gate_fail_pct": [
+          19.3,
+          24.5
+        ],
+        "paired_ci_gt0_pct": [
+          23.0,
+          33.8
+        ]
+      },
+      "R_1.50": {
+        "gate_fail_pct": [
+          63.5,
+          77.8
+        ],
+        "paired_ci_gt0_pct": [
+          62.2,
+          81.5
+        ]
+      },
+      "R_1.75": {
+        "gate_fail_pct": [
+          91.7,
+          97.8
+        ],
+        "paired_ci_gt0_pct": [
+          89.3,
+          98.1
+        ]
+      },
+      "R_2.00": {
+        "gate_fail_pct": [
+          99.0,
+          99.9
+        ],
+        "paired_ci_gt0_pct": [
+          98.1,
+          99.9
+        ]
+      }
+    },
+    "uncovered_row_counts_note": "Row counts 5, 6 and 7 are not covered by this follow-up."
+  },
+  "decision_consequences": {
+    "on_pass": "Primary ub=3 and all secondary row counts (4, 8, 9, 16) pass. The original rc1 680-token code ub=3 failure remains on record. This follow-up provides pre-registered evidence on 10,200 new code tokens against a large (>=1.5x-1.75x) flip or KL regression at 3, 4, 8, 9, and 16 rows. rc1 may advance with GGML_HIP_GLIMMER_Q4K_MIN_COLS=3 while disclosing: (a) the recorded 680-token failure, (b) the full paired bootstrap intervals whatever they show, (c) inability of 5 texts to rule out <=1.25x shifts at one row count, and (d) that row counts 5, 6, and 7 were not covered here.",
+    "on_fail_3_rows_only": "Primary ub=3 fails while secondary row counts (4, 8, 9, 16) all pass. Treat the 3-row excess as real and ub=3-specific rather than 680-token noise. Do not ship ub=3 on the packed kernel without root-cause diagnosis (e.g. padding columns 3..7/3..15 in the 8-row variant, FlashAttention interaction, or src1 quantization at N=3). Either fix and re-verify a new candidate from scratch, or raise the default floor to GGML_HIP_GLIMMER_Q4K_MIN_COLS=4 (falling back to stock HIP at 3 rows, and testing uncovered 5, 6, 7 in the next candidate before release).",
+    "on_fail_elsewhere": "Any secondary row count in {4, 8, 9, 16} fails (whether or not ub=3 passes), or any NaN/Inf occurs. Block release of rc1 (GGML_HIP_GLIMMER_Q4K=1): the failure is not confined to 3 rows and indicates a broader kernel or dispatch defect. Inspect per-position diffs and vs_stock at the failing row count(s), compare the 8-row (<=8) and 16-row (9..16) variants, fix the defect, and run a full fresh correctness pass."
+  }
+}

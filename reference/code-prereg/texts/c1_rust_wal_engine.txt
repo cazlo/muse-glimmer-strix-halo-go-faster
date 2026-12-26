@@ -1,0 +1,563 @@
+// Original Rust implementation written from scratch for deterministic evaluation.
+// Implements a framed write-ahead log (WAL) segment engine with CRC32C checksums,
+// torn-write recovery, sequence-numbered records, and a compaction manifest tracker.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+const SEGMENT_MAGIC: [u8; 4] = *b"WALS";
+const SEGMENT_VERSION: u16 = 2;
+const HEADER_LEN: usize = 20;
+const RECORD_HEADER_LEN: usize = 16;
+const MAX_PAYLOAD_BYTES: usize = 1 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RecordKind {
+    Put = 1,
+    Delete = 2,
+    Checkpoint = 3,
+    BatchCommit = 4,
+}
+
+impl RecordKind {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Put),
+            2 => Some(Self::Delete),
+            3 => Some(Self::Checkpoint),
+            4 => Some(Self::BatchCommit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalError {
+    BadMagic([u8; 4]),
+    UnsupportedVersion(u16),
+    TruncatedHeader { available: usize },
+    PayloadTooLarge { len: usize, max: usize },
+    CorruptChecksum { seq: u64, expected: u32, actual: u32 },
+    UnknownRecordKind { offset: usize, raw: u8 },
+    NonMonotonicSequence { prev: u64, found: u64 },
+    SegmentSealed { segment_id: u64 },
+    CapacityExceeded { needed: usize, remaining: usize },
+    InvalidManifestTransition { segment_id: u64, detail: &'static str },
+}
+
+impl fmt::Display for WalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic(m) => write!(f, "invalid segment magic: {:02x?}", m),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported segment version {}", v),
+            Self::TruncatedHeader { available } => {
+                write!(f, "truncated segment header: {} bytes", available)
+            }
+            Self::PayloadTooLarge { len, max } => {
+                write!(f, "payload length {} exceeds max {}", len, max)
+            }
+            Self::CorruptChecksum { seq, expected, actual } => {
+                write!(
+                    f,
+                    "checksum mismatch at seq {}: expected {:#010x}, got {:#010x}",
+                    seq, expected, actual
+                )
+            }
+            Self::UnknownRecordKind { offset, raw } => {
+                write!(f, "unknown record kind {:#04x} at byte offset {}", raw, offset)
+            }
+            Self::NonMonotonicSequence { prev, found } => {
+                write!(f, "sequence {} is not greater than previous {}", found, prev)
+            }
+            Self::SegmentSealed { segment_id } => {
+                write!(f, "segment {} is already sealed", segment_id)
+            }
+            Self::CapacityExceeded { needed, remaining } => {
+                write!(f, "record needs {} bytes, only {} remain", needed, remaining)
+            }
+            Self::InvalidManifestTransition { segment_id, detail } => {
+                write!(f, "manifest error on segment {}: {}", segment_id, detail)
+            }
+        }
+    }
+}
+
+/// Pure-software CRC32C (Castagnoli polynomial 0x82F63B78) lookup table.
+pub struct Crc32c {
+    table: [u32; 256],
+}
+
+impl Crc32c {
+    pub const fn new() -> Self {
+        let mut table = [0u32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0x82F6_3B78;
+                } else {
+                    crc >>= 1;
+                }
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        Self { table }
+    }
+
+    pub fn update(&self, init: u32, bytes: &[u8]) -> u32 {
+        let mut crc = !init;
+        for &b in bytes {
+            let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ self.table[idx];
+        }
+        !crc
+    }
+
+    pub fn checksum(&self, bytes: &[u8]) -> u32 {
+        self.update(0, bytes)
+    }
+}
+
+static CRC32C: Crc32c = Crc32c::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub segment_id: u64,
+    pub base_seq: u64,
+}
+
+impl SegmentHeader {
+    pub fn encode(&self, out: &mut [u8; HEADER_LEN]) {
+        out[0..4].copy_from_slice(&SEGMENT_MAGIC);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..16].copy_from_slice(&self.segment_id.to_le_bytes());
+        let header_crc = CRC32C.checksum(&out[0..16]);
+        out[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8], base_seq: u64) -> Result<Self, WalError> {
+        if buf.len() < HEADER_LEN {
+            return Err(WalError::TruncatedHeader { available: buf.len() });
+        }
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&buf[0..4]);
+        if magic != SEGMENT_MAGIC {
+            return Err(WalError::BadMagic(magic));
+        }
+        let version = u16::from_le_bytes([buf[4], buf[5]]);
+        if version != SEGMENT_VERSION {
+            return Err(WalError::UnsupportedVersion(version));
+        }
+        let flags = u16::from_le_bytes([buf[6], buf[7]]);
+        let segment_id = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+        let actual_crc = CRC32C.checksum(&buf[0..16]);
+        if stored_crc != actual_crc {
+            return Err(WalError::CorruptChecksum {
+                seq: 0,
+                expected: stored_crc,
+                actual: actual_crc,
+            });
+        }
+        Ok(Self {
+            version,
+            flags,
+            segment_id,
+            base_seq,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRef<'a> {
+    pub seq: u64,
+    pub kind: RecordKind,
+    pub offset: usize,
+    pub payload: &'a [u8],
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveryReport {
+    pub valid_records: usize,
+    pub valid_bytes: usize,
+    pub truncated_tail_bytes: usize,
+    pub last_seq: Option<u64>,
+    pub torn_reason: Option<String>,
+}
+
+/// In-memory append-only WAL segment buffer supporting deterministic framing and recovery.
+pub struct SegmentWriter {
+    header: SegmentHeader,
+    buf: Vec<u8>,
+    max_bytes: usize,
+    last_seq: u64,
+    record_count: usize,
+    sealed: bool,
+}
+
+impl SegmentWriter {
+    pub fn new(segment_id: u64, base_seq: u64, max_bytes: usize) -> Result<Self, WalError> {
+        let min_size = HEADER_LEN + RECORD_HEADER_LEN;
+        if max_bytes < min_size {
+            return Err(WalError::CapacityExceeded {
+                needed: min_size,
+                remaining: max_bytes,
+            });
+        }
+        let header = SegmentHeader {
+            version: SEGMENT_VERSION,
+            flags: 0,
+            segment_id,
+            base_seq,
+        };
+        let mut raw_header = [0u8; HEADER_LEN];
+        header.encode(&mut raw_header);
+        let mut buf = Vec::with_capacity(max_bytes.min(65536));
+        buf.extend_from_slice(&raw_header);
+        Ok(Self {
+            header,
+            buf,
+            max_bytes,
+            last_seq: base_seq,
+            record_count: 0,
+            sealed: false,
+        })
+    }
+
+    pub fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.buf.len())
+    }
+
+    pub fn append(&mut self, seq: u64, kind: RecordKind, payload: &[u8]) -> Result<usize, WalError> {
+        if self.sealed {
+            return Err(WalError::SegmentSealed {
+                segment_id: self.header.segment_id,
+            });
+        }
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(WalError::PayloadTooLarge {
+                len: payload.len(),
+                max: MAX_PAYLOAD_BYTES,
+            });
+        }
+        if self.record_count > 0 && seq <= self.last_seq {
+            return Err(WalError::NonMonotonicSequence {
+                prev: self.last_seq,
+                found: seq,
+            });
+        }
+        let padded_len = align_up(payload.len(), 4);
+        let total_needed = RECORD_HEADER_LEN + padded_len;
+        if total_needed > self.remaining_bytes() {
+            return Err(WalError::CapacityExceeded {
+                needed: total_needed,
+                remaining: self.remaining_bytes(),
+            });
+        }
+
+        let offset = self.buf.len();
+        let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
+        rec_hdr[0..8].copy_from_slice(&seq.to_le_bytes());
+        rec_hdr[8] = kind as u8;
+        rec_hdr[9] = (padded_len - payload.len()) as u8;
+        rec_hdr[10..12].copy_from_slice(&0u16.to_le_bytes());
+        rec_hdr[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        // Checksum covers the 12-byte metadata tail (seq + kind + pad + len) plus payload.
+        let mut crc = CRC32C.update(0, &rec_hdr[0..10]);
+        crc = CRC32C.update(crc, &rec_hdr[12..16]);
+        crc = CRC32C.update(crc, payload);
+        rec_hdr[10..12].copy_from_slice(&((crc & 0xFFFF) as u16).to_le_bytes());
+
+        // Store full 32-bit CRC after padded payload for torn-write detection at tail.
+        let crc_trailer_needed = total_needed + 4;
+        if crc_trailer_needed > self.remaining_bytes() {
+            return Err(WalError::CapacityExceeded {
+                needed: crc_trailer_needed,
+                remaining: self.remaining_bytes(),
+            });
+        }
+
+        self.buf.extend_from_slice(&rec_hdr);
+        self.buf.extend_from_slice(payload);
+        let pad_bytes = padded_len - payload.len();
+        for _ in 0..pad_bytes {
+            self.buf.push(0u8);
+        }
+        self.buf.extend_from_slice(&crc.to_le_bytes());
+
+        self.last_seq = seq;
+        self.record_count += 1;
+        Ok(offset)
+    }
+
+    pub fn seal(&mut self) -> &[u8] {
+        self.sealed = true;
+        &self.buf
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.record_count
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+}
+
+#[inline]
+fn align_up(len: usize, align: usize) -> usize {
+    let rem = len % align;
+    if rem == 0 { len } else { len + (align - rem) }
+}
+
+/// Scans a raw segment byte slice, yielding all intact records and tolerating a torn tail.
+pub fn scan_segment(buf: &[u8]) -> Result<(SegmentHeader, Vec<RecordRef<'_>>, RecoveryReport), WalError> {
+    let header = SegmentHeader::decode(buf, 0)?;
+    let mut records = Vec::new();
+    let mut offset = HEADER_LEN;
+    let mut prev_seq: Option<u64> = None;
+    let mut torn_reason: Option<String> = None;
+
+    while offset < buf.len() {
+        if buf.len() - offset < RECORD_HEADER_LEN {
+            torn_reason = Some(format!(
+                "short record header ({} bytes) at offset {}",
+                buf.len() - offset,
+                offset
+            ));
+            break;
+        }
+        let rec_hdr = &buf[offset..offset + RECORD_HEADER_LEN];
+        let seq = u64::from_le_bytes(rec_hdr[0..8].try_into().unwrap());
+        let raw_kind = rec_hdr[8];
+        let pad = rec_hdr[9] as usize;
+        let low_crc = u16::from_le_bytes([rec_hdr[10], rec_hdr[11]]);
+        let payload_len = u32::from_le_bytes(rec_hdr[12..16].try_into().unwrap()) as usize;
+
+        if payload_len > MAX_PAYLOAD_BYTES || pad > 3 {
+            torn_reason = Some(format!(
+                "corrupt length={} or pad={} at offset {}",
+                payload_len, pad, offset
+            ));
+            break;
+        }
+        let kind = match RecordKind::from_byte(raw_kind) {
+            Some(k) => k,
+            None => {
+                // Zeroed preallocated space marks clean end-of-log.
+                if raw_kind == 0 && seq == 0 && payload_len == 0 {
+                    break;
+                }
+                torn_reason = Some(format!("invalid kind {} at offset {}", raw_kind, offset));
+                break;
+            }
+        };
+
+        let padded_len = align_up(payload_len, 4);
+        if padded_len - payload_len != pad {
+            torn_reason = Some(format!("inconsistent padding at offset {}", offset));
+            break;
+        }
+        let frame_len = RECORD_HEADER_LEN + padded_len + 4;
+        if offset + frame_len > buf.len() {
+            torn_reason = Some(format!(
+                "truncated frame: needed {} bytes at offset {}, only {} left",
+                frame_len,
+                offset,
+                buf.len() - offset
+            ));
+            break;
+        }
+
+        let payload_start = offset + RECORD_HEADER_LEN;
+        let payload = &buf[payload_start..payload_start + payload_len];
+        let trailer_start = payload_start + padded_len;
+        let stored_crc = u32::from_le_bytes(buf[trailer_start..trailer_start + 4].try_into().unwrap());
+
+        let mut actual_crc = CRC32C.update(0, &rec_hdr[0..10]);
+        actual_crc = CRC32C.update(actual_crc, &rec_hdr[12..16]);
+        actual_crc = CRC32C.update(actual_crc, payload);
+
+        if stored_crc != actual_crc || (actual_crc & 0xFFFF) as u16 != low_crc {
+            torn_reason = Some(format!(
+                "checksum mismatch at seq {} offset {}: stored={:#010x} actual={:#010x}",
+                seq, offset, stored_crc, actual_crc
+            ));
+            break;
+        }
+
+        if let Some(prev) = prev_seq {
+            if seq <= prev {
+                return Err(WalError::NonMonotonicSequence { prev, found: seq });
+            }
+        }
+        prev_seq = Some(seq);
+        records.push(RecordRef {
+            seq,
+            kind,
+            offset,
+            payload,
+        });
+        offset += frame_len;
+    }
+
+    let report = RecoveryReport {
+        valid_records: records.len(),
+        valid_bytes: offset,
+        truncated_tail_bytes: buf.len() - offset,
+        last_seq: prev_seq,
+        torn_reason,
+    };
+    Ok((header, records, report))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentState {
+    Active,
+    Sealed,
+    Compacting,
+    Obsolete,
+}
+
+#[derive(Debug, Clone)]
+pub struct SegmentMeta {
+    pub segment_id: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub byte_len: usize,
+    pub state: SegmentState,
+}
+
+/// Tracks live, sealed, and obsolete WAL segments and computes safe truncation points.
+pub struct CompactionManifest {
+    segments: BTreeMap<u64, SegmentMeta>,
+    checkpoint_seq: u64,
+}
+
+impl CompactionManifest {
+    pub fn new() -> Self {
+        Self {
+            segments: BTreeMap::new(),
+            checkpoint_seq: 0,
+        }
+    }
+
+    pub fn register_active(&mut self, segment_id: u64, first_seq: u64) -> Result<(), WalError> {
+        if self.segments.contains_key(&segment_id) {
+            return Err(WalError::InvalidManifestTransition {
+                segment_id,
+                detail: "segment id already registered",
+            });
+        }
+        self.segments.insert(
+            segment_id,
+            SegmentMeta {
+                segment_id,
+                first_seq,
+                last_seq: first_seq,
+                byte_len: HEADER_LEN,
+                state: SegmentState::Active,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn seal_segment(&mut self, segment_id: u64, last_seq: u64, byte_len: usize) -> Result<(), WalError> {
+        let meta = self.segments.get_mut(&segment_id).ok_or(WalError::InvalidManifestTransition {
+            segment_id,
+            detail: "unknown segment id",
+        })?;
+        if meta.state != SegmentState::Active {
+            return Err(WalError::InvalidManifestTransition {
+                segment_id,
+                detail: "only active segments can be sealed",
+            });
+        }
+        meta.last_seq = last_seq;
+        meta.byte_len = byte_len;
+        meta.state = SegmentState::Sealed;
+        Ok(())
+    }
+
+    pub fn advance_checkpoint(&mut self, seq: u64) -> Vec<u64> {
+        if seq > self.checkpoint_seq {
+            self.checkpoint_seq = seq;
+        }
+        let mut reclaimable = Vec::new();
+        for meta in self.segments.values_mut() {
+            if meta.state == SegmentState::Sealed && meta.last_seq <= self.checkpoint_seq {
+                meta.state = SegmentState::Obsolete;
+                reclaimable.push(meta.segment_id);
+            }
+        }
+        reclaimable
+    }
+
+    pub fn purge_obsolete(&mut self) -> usize {
+        let before = self.segments.len();
+        self.segments.retain(|_, meta| meta.state != SegmentState::Obsolete);
+        before - self.segments.len()
+    }
+
+    pub fn live_bytes(&self) -> usize {
+        self.segments
+            .values()
+            .filter(|m| m.state != SegmentState::Obsolete)
+            .map(|m| m.byte_len)
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_torn_tail_recovery() {
+        let mut writer = SegmentWriter::new(7, 100, 4096).unwrap();
+        writer.append(101, RecordKind::Put, b"alpha=1").unwrap();
+        writer.append(102, RecordKind::Put, b"beta=22").unwrap();
+        writer.append(103, RecordKind::Delete, b"alpha").unwrap();
+        writer.append(104, RecordKind::BatchCommit, b"").unwrap();
+
+        let mut raw = writer.seal().to_vec();
+        // Append 11 garbage bytes simulating a power loss mid-write.
+        raw.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7]);
+
+        let (hdr, recs, report) = scan_segment(&raw).unwrap();
+        assert_eq!(hdr.segment_id, 7);
+        assert_eq!(recs.len(), 4);
+        assert_eq!(report.valid_records, 4);
+        assert_eq!(report.truncated_tail_bytes, 11);
+        assert_eq!(report.last_seq, Some(104));
+        assert!(report.torn_reason.is_some());
+    }
+
+    #[test]
+    fn manifest_reclaims_only_sealed_segments_below_checkpoint() {
+        let mut manifest = CompactionManifest::new();
+        manifest.register_active(1, 1).unwrap();
+        manifest.seal_segment(1, 50, 1024).unwrap();
+        manifest.register_active(2, 51).unwrap();
+        manifest.seal_segment(2, 120, 2048).unwrap();
+        manifest.register_active(3, 121).unwrap();
+
+        let reclaimed = manifest.advance_checkpoint(80);
+        assert_eq!(reclaimed, vec![1]);
+        assert_eq!(manifest.purge_obsolete(), 1);
+        assert_eq!(manifest.live_bytes(), 2048 + HEADER_LEN);
+    }
+}

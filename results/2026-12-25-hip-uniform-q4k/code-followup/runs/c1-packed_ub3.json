@@ -1,0 +1,34 @@
+{
+  "tool": "vk_logits_check",
+  "schema_version": 2,
+  "run_id": "011889a4bb36479795d9c20cffc5354c",
+  "device": "AMD Radeon Graphics",
+  "provenance": {"device": "AMD Radeon Graphics", "libggml_hip_sha256": "f657f6d41a896fc804e334ffdba2ee0e39a7681b6467e8b9b1a1d8b0fa024873", "libllama_sha256": "8d872423260cd60a7bf572a1737154fb612b467d5cacf93d463bc7e75e8804e0", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {"GGML_HIP_GLIMMER_Q4K": "1"}},
+  "ref_logits_sha256": "2dd0df7a172cb38e44f1d38f7269c9215fd69871ff585f6296a6e409e4ddae04",
+  "ref_meta": {"device": "AMD Radeon 8065S (RADV STRIX_HALO)", "libggml_vulkan_sha256": "4a2c947704db6e38fbf0d53bd32879b10f29338648c19db24178712334f01585", "libllama_sha256": "a2c7470e7401c27c5ce8353b5c33f6451b17ad791207d5981913c1e2d4051aa3", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {"GGML_VK_DISABLE_COOPMAT": "1", "GGML_VK_DISABLE_COOPMAT2": "1", "GGML_VK_DISABLE_F16": "1", "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT": "1"}, "texts_sha256": {"c1_rust_wal_engine": "cb027098cba456b6d370e604cdf45a615ca0597894cc07b8228602574d636bcb"}},
+  "n_tokens_ref": 2040,
+  "n_vocab": 202048,
+  "ub_ref": 8,
+  "fault_mode": "none",
+  "corrupt_injected": false,
+  "sections": [
+    {"name": "c1_rust_wal_engine", "start": 0, "end": 2040}
+  ],
+  "results": [
+    {
+      "ub": 3, "n_eval": 2040, "elapsed_s": 46.917, "logits_sha256": "dd8c5a64e9a7cc91b7f9e85c78ce2226e6d9009272fcf9e3a51d1650669f33c0",
+      "vs_ref": {
+        "n_eval": 2040, "bitwise_equal": false,
+        "mean_kl": 0.000283484606, "p99_kl": 0.00448418671, "worst_kl": 0.107151517, "worst_kl_pos": 686,
+        "top20_p99_logit_err": 3.49417472, "top20_max_logit_err": 8.38525486, "top20_max_pos": 566,
+        "max_logit_err": 8.38525486, "max_logit_err_pos": 566,
+        "nan_count": 0, "inf_count": 0,
+        "changed_greedy_count": 7, "max_changed_base_margin": 0.217061996,
+        "per_section": [
+          {"name": "c1_rust_wal_engine", "n_eval": 2040, "mean_kl": 0.000283484606, "p99_kl": 0.00448418671, "worst_kl": 0.107151517, "top20_p99_logit_err": 3.49417472, "top20_max_logit_err": 8.38525486, "max_logit_err": 8.38525486, "changed_greedy_count": 7, "max_changed_base_margin": 0.217061996}
+        ],
+        "changed_greedy": [{"pos": 2, "base_tok": 38, "cand_tok": 2017, "base_margin": 0.0113239, "kl": 0.0013597, "top20_max_err": 0.239192, "max_logit_err": 0.421638}, {"pos": 36, "base_tok": 16902, "cand_tok": 55774, "base_margin": 0.00996304, "kl": 0.000520829, "top20_max_err": 0.0797186, "max_logit_err": 0.256444}, {"pos": 345, "base_tok": 119572, "cand_tok": 117465, "base_margin": 0.142792, "kl": 0.0151359, "top20_max_err": 0.336527, "max_logit_err": 1.36004}, {"pos": 356, "base_tok": 30328, "cand_tok": 119572, "base_margin": 0.00236893, "kl": 0.00787534, "top20_max_err": 0.187597, "max_logit_err": 1.40779}, {"pos": 1411, "base_tok": 319, "cand_tok": 195029, "base_margin": 0.0092907, "kl": 5.69264e-05, "top20_max_err": 0.379775, "max_logit_err": 0.721731}, {"pos": 1704, "base_tok": 319, "cand_tok": 92115, "base_margin": 0.169571, "kl": 0.0067354, "top20_max_err": 0.302979, "max_logit_err": 0.563464}, {"pos": 1889, "base_tok": 373, "cand_tok": 4114, "base_margin": 0.217062, "kl": 0.00809343, "top20_max_err": 0.313475, "max_logit_err": 0.825082}]
+      }
+    }
+  ]
+}
