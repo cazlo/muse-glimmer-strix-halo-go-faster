@@ -11,7 +11,7 @@ Does one drafter pass for all slots make the server faster, and do the slots sta
 - **Faster with 7 drafts.** At 4 slots 13.0% more tok/s with short prompts and 9.6% with 50,666 tokens of context per slot.
 - **With 15 drafts only with short prompts:** 7.0% at 4 slots. With long contexts the two passes disagree, -8.7% and +8.4%, so we claim no gain.
 - **One slot is unchanged,** in speed and reply.
-- **Not independent to the last bit on HIP.** Another slot's prompt changed a draft. The changes follow the signs of masked values. The exact cause is not settled.
+- **Not independent to the last bit on HIP.** Another slot's prompt changed a draft. The changes follow the signs of masked values. In a [replay](#replay-of-the-attention-call) with flash attention the sign alone was enough. The instruction is not identified.
 
 ## Setup
 
@@ -98,7 +98,32 @@ For prompt 2, proposal six was the first difference in the initial draft block o
 
 Many sign changes have no effect. The pairs of runs share data, so these are not independent trials.
 
-**What we make of it.** The source predicts zero attention weights for masked cells. The observed changes track signs of adjacent masked values. We have not isolated sign from magnitude: nearly every sign change in the dumps came with another magnitude, although changes of magnitude alone changed no result. A user [reported a similar sign effect in gfx1151 WMMA instructions](https://github.com/ROCm/TheRock/issues/10702) on a Radeon 8060S ([[59]](../../docs/references.md#r59)). We have not established the cause on our 8065S. Scores also varied with flash attention disabled. We have no corresponding non-flash tensor dump and did not test whether information can be recovered across requests.
+### Replay of the attention call
+
+On the same machine, a standalone driver replayed one layer-0 attention call with four sets of inputs saved for four neighbours. It ran 46 cases on each of three paths on HIP and CPU, without loading a model into the driver. With HIP flash attention, both unmodified replays of each input matched the entire saved output bit for bit. The changes below count only the first slot’s 65,536 outputs. The two test sites were V[307, 7, 24] and V[520, 4, 117], indexed by cell, KV head and component. All outcomes: [`replay.json`](replay.json).
+
+**With flash attention, stock HIP kernels.** Two masked values were changed one at a time, each next to a visible cell:
+
+| Change to one masked value | First site | Second site |
+| --- | --- | --- |
+| Only the sign bit flipped | 16 results change | 5 results change |
+| Negative values at the four tested magnitudes and −0 | the same 16, the same bits | the same 5, the same bits |
+| Positive values at the four tested magnitudes and +0 | none | none |
+
+**With HIP flash attention, flipping only the sign bit at either site changed the first slot’s result.** At each site all tested values of the same sign gave identical first-slot outputs. We tested ±0 and both signs of 2⁻²⁴, 0.0001, 0.5 and 12 converted to FP16. Even +0 and −0 gave different results.
+
+Controls changed one sign at V[308, 7, 24], all signs of V in cells 320 and 321, or all signs of K in cell 307. None changed a first-slot output. Setting the visible V[306, 7, 24] to 8 raised output [8, 30, 24] by 4.667 (FP64 prediction 4.668).
+
+- Probes with ones give every masked cell an effective weight of zero.
+- With all masked values at +0 the slot gets the same bits beside all four neighbours. That is a candidate for a fix, tested for this one slot only.
+
+**Without flash attention, both HIP layouts failed the visible-weight control.** In each layout 35 of 115,712 visible probe results exceeded the 0.01 absolute error limit against FP64. The maximum error was 0.0180154. Of those 35, 34 already exceeded the limit in the saved softmax weights before the value product. One crossed it afterwards, and one other entry moved below it. The largest difference between probes and saved weights was 0.000244140625.
+
+**Exploratory observations after that failure.** The two V layouts gave identical outputs. Compared with neighbour 0, neighbours 1, 2 and 3 changed 28, 21 and 19 of the first slot’s 65,536 outputs respectively. Across all six pairs the range was 19–33, with a maximum absolute change of 0.0009765625. All 154 pairwise differences at [45 distinct coordinates](replay-without-flash-attention.jsonl) followed the sign pattern. We tested isolated sign flips at both flash-selected sites. Neither flip changed the first slot, and the four original inputs agreed at those coordinates too. We did not test a sign flip at a site that responded to a neighbour without flash attention. The cause on this path remains open.
+
+**CPU.** On all three paths the four unmodified inputs gave bit-identical first-slot outputs. Neither isolated sign flip changed them.
+
+**What this does not show.** It covers one saved call of one layer. It does not name the instruction: the weights inside the kernel were not recorded, and no single instruction was tested. It does not show how often drafts change, whether information can be recovered across requests, or that independent requests are safe together. A user [reported a similar sign effect in gfx1151 WMMA instructions](https://github.com/ROCm/TheRock/issues/10702) on a Radeon 8060S ([[59]](../../docs/references.md#r59)). Our result fits that report.
 
 ## Checks
 
@@ -127,4 +152,4 @@ Vulkan was run for the function only, not for speed. The checks ran on builds wi
 - Images, a soak test, and the open [queue hang](../../docs/references.md#r44). No run here hung.
 - The runner is not published. It starts the server, sends the prompts at the same moment and reads the streamed answers.
 
-`attention-signs.py` needs numpy. `attention-check.npz` holds what it needs of the four saved calls, not the whole tensors.
+The program for the replay is not published. `attention-signs.py` needs numpy. `attention-check.npz` holds what it needs of the four saved calls, not the whole tensors.
