@@ -146,3 +146,13 @@ Each needs a release first and its own baseline.
 | Attention at long context | More than 25% of a step at 108K | A gain of 5% at 108K, no regression at 2K |
 
 Trees of 32 rows wait until replays show that they pay: in Gufo's E25, 32 rows cost 23% more than 16 [[18]](references.md#r18).
+
+### Several slots
+
+**State, 2026-12-25:** a [server patch](../patches/server/README.md) runs the drafter once for all slots. With separate KV streams, stock runs it once per drafting slot. In [quick samples](../results/2026-12-25-draft-kv-unified/README.md) with two passes per setting, 4 slots gave 13.0% more tok/s with 7 drafts and short prompts. With 15 drafts and long contexts no gain is shown. It is off by default and belongs to no milestone.
+
+**Before anything is built on it:**
+
+- find out why a slot's drafts can depend on another slot's prompt on HIP, by replaying the saved attention call with one changed value, and remove the effect or keep it documented as a limit;
+- measure it with real agents, over a longer time, and on Vulkan;
+- test cancelled requests, prompt reuse and failures in that setting.

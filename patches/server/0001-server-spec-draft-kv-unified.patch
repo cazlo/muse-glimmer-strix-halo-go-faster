@@ -1,0 +1,359 @@
+server: --spec-draft-kv-unified, one DFlash draft pass for all slots (experiment)
+
+Base: ggml-org/llama.cpp b13489 (b4db4ebf88c515e9d525c4065748741e0912e829), MIT.
+Off unless --spec-draft-kv-unified or LLAMA_ARG_SPEC_DRAFT_KV_UNIFIED is set.
+
+We set an explicit slot count and used separate target streams. In this configuration stock DFlash runs once
+per drafting slot: its non-causal batch is split by KV stream, with one draft pass and one feature injection
+per slot. The switch joins the drafter: it gives only the draft context a unified KV cache, and the noise
+blocks of all slots run in one pass. It leaves the target setting unchanged. Automatic slot selection already
+enables unified KV in b13489. To keep separate streams, set --parallel N explicitly with --no-kv-unified and
+leave the draft switch and its environment variable unset.
+
+- The attention mask tests every cell for its own sequence, as in any unified cache.
+- The features of all verified blocks are injected in one decode, after the prompts. One by one, the
+  injection of a later slot could reuse window cells of an earlier slot whose rejected drafts are still
+  in the cache.
+- Requests cannot reuse cached chunks by shifting (n_cache_reuse): copied prompts share draft cells.
+- One slot: no effect, the draft context is built as before.
+- Refused at start with a message: any drafter but a single DFlash or DFlash2, --context-shift and
+  --cache-reuse, and more rows, slots * (drafts + 1), than fit in the physical batch of the draft context.
+
+Isolation between requests has not been established. On HIP (gfx1151) another slot's prompt changed a draft at
+the same shapes and cell positions, with stock kernels too: attention results change with the sign of masked
+values that share an aligned pair with a visible cell. The cause is not settled. Separate streams did not show
+it in our test. The target checks every token as before, but replies can differ.
+
+If feature injection fails, all running requests end with an error. A failed DFlash2 noise decode instead logs
+a warning and returns without proposals for that step.
+
+Use this experiment only for trusted concurrent work. Seven drafts is the best-supported starting point in two
+passes per setting on one machine. We claim no gain at fifteen drafts with long contexts. Speed builds of the
+patch included two disabled test patches. Real agents and sustained throughput remain untested.
+
+Changes common/ and tools/server/ only. No code was taken from other repositories.
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 15c6fd6d9..58e2bd216 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4336,6 +4336,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.n_ubatch = value;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
++    add_opt(common_arg(
++        {"--spec-draft-kv-unified"},
++        "use a unified KV cache for the context of a DFlash draft model even if the target has one KV stream per slot, "
++        "so that the drafts of all slots are made in one pass (default: same as the target)",
++        [](common_params & params) {
++            params.speculative.draft.kv_unified = true;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_KV_UNIFIED"));
+     add_opt(common_arg(
+         {"--spec-synth-len"}, "L",
+         "target mean synthetic acceptance length, including the target token (benchmarking only)",
+diff --git a/common/common.h b/common/common.h
+index 57c1e6f95..cd3f433bc 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -371,6 +371,9 @@ struct common_params_speculative_draft {
+ 
+     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
+ 
++    // unified KV cache for the draft context of a block drafter, whatever the target uses: one draft pass for all sequences
++    bool kv_unified = false;
++
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 79ca8d56b..1de69eba8 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -18,6 +18,7 @@
+ #include <fstream>
+ #include <iomanip>
+ #include <map>
++#include <numeric>
+ #include <random>
+ #include <cinttypes>
+ 
+@@ -1173,6 +1174,49 @@ protected:
+     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
+     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+ 
++    // write the target features of these rows of the target batch into the K/V cache of the draft, at their positions and sequences
++    bool inject(const common_batch & batch_in, const int32_t * rows, int32_t n_rows) {
++        auto * ctx_tgt = this->params.ctx_tgt;
++        auto * ctx_dft = this->params.ctx_dft;
++
++        if (!use_dev_features) {
++            // gather target features per extract layer; the fused decode encodes and
++            // injects them into the K/V cache at the target positions
++            features_buf.resize((size_t) n_rows * n_embd_enc);
++            for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
++                const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
++                if (!layer) {
++                    GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
++                }
++                for (int32_t i = 0; i < n_rows; ++i) {
++                    float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
++                    const float * src = layer + (size_t) rows[i] * n_embd_tgt;
++                    std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
++                }
++            }
++        }
++
++        batch_inject.clear();
++        for (int32_t i = 0; i < n_rows; ++i) {
++            const auto &    token      = batch_in.tokens[rows[i]];
++            const llama_pos p          = token.pos[0];
++            const llama_pos pos_arr[4] = { p, p, p, 0 };
++            if (use_dev_features) {
++                // the features are the target batch rows in the target's device buffer
++                batch_inject.add_embd_row(rows[i], pos_arr, token.seq_id, false);
++            } else {
++                batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, token.seq_id, false);
++            }
++        }
++
++        const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
++        if (rc != 0) {
++            LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, first row=%d)\n", __func__, rc, (int) n_rows, (int) rows[0]);
++            return false;
++        }
++        return true;
++    }
++
+ public:
+     ~common_speculative_impl_draft_dflash() override {
+         auto * ctx_dft = this->params.ctx_dft;
+@@ -1237,11 +1281,15 @@ public:
+             }
+         }
+ 
+-        auto * ctx_tgt = this->params.ctx_tgt;
+         auto * ctx_dft = this->params.ctx_dft;
+ 
+         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+ 
++        // the features of several sequences can only be joined if nothing is kept per sequence, see store_context_features()
++        const bool join_inject = params.kv_unified &&
++            (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
++        std::vector<int32_t> rows_joined;
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             if (i_batch_beg[seq_id] < 0) {
+                 continue;
+@@ -1271,60 +1319,34 @@ public:
+                     }
+                 }
+             }
+-            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
+-                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+-
+-                if (use_dev_features) {
+-                    // the features are the target batch rows in the target's device buffer
+-                    batch_inject.clear();
+-                    for (int32_t i = 0; i < n_chunk; ++i) {
+-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
+-                        const llama_pos p          = batch_in.tokens[row].pos[0];
+-                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+-                    }
+-
+-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+-                    if (rc != 0) {
+-                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+-                                __func__, rc, (int) n_chunk, (int) offset);
+-                        return false;
+-                    }
+-                    store_context_features(seq_id, n_chunk);
+-                    continue;
++            // only a verified block: its rejected rows are removed after this call, so its last position is too high until then
++            if (join_inject && n_rows - 1 <= params.n_max) {
++                for (int32_t row = i_batch_beg[seq_id] + start_offset; row <= i_batch_end[seq_id]; ++row) {
++                    rows_joined.push_back(row);
+                 }
++                continue;
++            }
+ 
+-                // gather target features per extract layer; the fused decode encodes and
+-                // injects them into the K/V cache at the target positions
+-                features_buf.resize((size_t) n_chunk * n_embd_enc);
+-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+-                    if (!layer) {
+-                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+-                    }
+-                    for (int32_t i = 0; i < n_chunk; ++i) {
+-                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+-                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+-                    }
+-                }
++            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
++                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+ 
+-                batch_inject.clear();
+-                for (int32_t i = 0; i < n_chunk; ++i) {
+-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+-                    const llama_pos pos_arr[4] = { p, p, p, 0 };
+-                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+-                }
+-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+-                if (rc != 0) {
+-                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+-                            __func__, rc, (int) n_chunk, (int) offset);
++                std::vector<int32_t> rows(n_chunk);
++                std::iota(rows.begin(), rows.end(), i_batch_beg[seq_id] + offset);
++                if (!inject(batch_in, rows.data(), n_chunk)) {
+                     return false;
+                 }
+                 store_context_features(seq_id, n_chunk);
+             }
+         }
+ 
++        // in a unified SWA cache a later injection could reuse cells that are only out of the window because of the rejected rows
++        // the cells of one decode are all chosen before any position moves, so inject these blocks together and last
++        for (size_t offset = 0; offset < rows_joined.size(); offset += n_ubatch) {
++            if (!inject(batch_in, rows_joined.data() + offset, std::min<int32_t>(n_ubatch, rows_joined.size() - offset))) {
++                return false;
++            }
++        }
++
+         return true;
+     }
+ 
+@@ -3211,6 +3233,20 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
+     return spec->synth_probs;
+ }
+ 
++bool common_speculative_is_dflash_only(const common_params_speculative & params) {
++    bool res = false;
++    for (const auto t : params.types) {
++        if (t == COMMON_SPECULATIVE_TYPE_NONE) {
++            continue;
++        }
++        if (t != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH && t != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
++            return false;
++        }
++        res = true;
++    }
++    return res;
++}
++
+ common_params common_base_params_to_speculative(const common_params & params) {
+     const bool has_draft = params.speculative.has_dft();
+ 
+@@ -3274,6 +3310,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
+         if (params_spec.backend_sampling) {
+             result.n_outputs_max_per_seq = per_seq;
+         }
++
++        // without it a non-causal batch is split by KV stream, one draft pass per sequence
++        if (params_spec.kv_unified && params.n_parallel > 1 && common_speculative_is_dflash_only(params.speculative)) {
++            result.kv_unified = true;
++        }
+     }
+ 
+     return result;
+@@ -3307,6 +3348,10 @@ common_speculative_init_result::common_speculative_init_result(
+ 
+     // the draft context holds as many tokens per sequence as the target context
+     cparams.n_ctx = llama_n_ctx(ctx_tgt);
++    if (has_draft && params.speculative.draft.kv_unified) {
++        // the noise blocks of all sequences come on top and are placed together: one full pool must not stop the drafts of all
++        cparams.n_ctx += params.n_parallel*(params.speculative.draft.n_max + 1);
++    }
+ 
+     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
+     //       the extra memory for small models is likely negligible?
+@@ -3326,6 +3371,15 @@ common_speculative_init_result::common_speculative_init_result(
+ 
+         pimpl->model.reset(model_dft);
+ 
++        // draft-dflash runs every drafter of the family, the loaded model tells which one it is
++        if (params.speculative.draft.kv_unified) {
++            const auto variant = llama_model_dflash_variant(model_dft);
++            if (variant != LLAMA_DFLASH_VARIANT_DFLASH && variant != LLAMA_DFLASH_VARIANT_DFLASH2) {
++                LOG_ERR("%s: --spec-draft-kv-unified needs a DFlash or DFlash2 draft model\n", __func__);
++                return;
++            }
++        }
++
+         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
+         if (ctx_dft == nullptr) {
+             LOG_ERR("%s: failed to create MTP context\n", __func__);
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..f4c02049a 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -37,6 +37,9 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
+ 
+ common_params common_base_params_to_speculative(const common_params & params);
+ 
++// true if draft-dflash or draft-dflash2 is the only enabled type
++bool common_speculative_is_dflash_only(const common_params_speculative & params);
++
+ struct common_speculative_output_limits {
+     int32_t total;
+     int32_t per_seq;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794b1..c463acf99 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1418,6 +1418,31 @@ private:
+             }
+         }
+ 
++        // a unified KV cache for the draft only
++        if (params_base.speculative.draft.kv_unified) {
++            const auto & draft = params_base.speculative.draft;
++
++            const int64_t n_rows   = params_base.n_parallel*((int64_t) draft.n_max + 1);
++            const int64_t n_ubatch = std::min(draft.n_ubatch > 0 ? draft.n_ubatch : params_base.n_ubatch, params_base.n_batch);
++
++            const char * reason = nullptr;
++            if (!common_speculative_is_dflash_only(params_base.speculative)) {
++                reason = "it needs draft-dflash or draft-dflash2 as the only type of speculative decoding";
++            } else if (params_base.ctx_shift || params_base.n_cache_reuse > 0) {
++                reason = "it does not work with --context-shift and --cache-reuse, slots can share the shifted cells";
++            } else if (params_base.n_parallel > 1 && n_rows > n_ubatch) {
++                reason = "the drafts of all slots do not fit in the physical batch of the draft context";
++            }
++            if (reason) {
++                SRV_ERR("--spec-draft-kv-unified: %s\n", reason);
++                return false;
++            }
++            if (params_base.n_parallel == 1) {
++                SRV_INF("%s", "--spec-draft-kv-unified has no effect with one slot\n");
++                params_base.speculative.draft.kv_unified = false;
++            }
++        }
++
+         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+         // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
+         params_base.speculative.draft.ctx_paired = true;
+@@ -4461,15 +4486,19 @@ private:
+ 
+                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
+ 
++                                // copied prompts share the cells of a draft-only unified cache, shares_cells is about the target
++                                const bool is_dft_unified = ctx_dft && params_base.speculative.draft.kv_unified;
++
+                                 // a shared cell cannot be shifted, it would move for the other slot too
+                                 const bool can_cache_reuse =
+                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                     !slot.prompt.tokens.has_mtmd &&
+-                                    !slot.shares_cells;
++                                    !slot.shares_cells &&
++                                    !is_dft_unified;
+ 
+                                 if (!can_cache_reuse && n_cache_reuse > 0) {
+                                     SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
+-                                            slot.shares_cells ? " for a prompt shared with another slot" : "", n_cache_reuse);
++                                            slot.shares_cells ? " for a prompt shared with another slot" : is_dft_unified ? " with --spec-draft-kv-unified" : "", n_cache_reuse);
+                                 }
+ 
+                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position
