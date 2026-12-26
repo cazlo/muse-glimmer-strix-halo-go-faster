@@ -1,0 +1,790 @@
+From b29324f6d883740df2ff76d5176dd7fbce0f570c Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:56:45 -0800
+Subject: [PATCH] tests: unit test for LLAMA_SAMPLER_FAST_TOPK conditions
+ and ties
+
+---
+ tests/CMakeLists.txt             |   1 +
+ tests/test-sampler-fast-topk.cpp | 757 +++++++++++++++++++++++++++++++
+ 2 files changed, 758 insertions(+)
+ create mode 100644 tests/test-sampler-fast-topk.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4ce1919a4..911e0b47b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -195,6 +195,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
+     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
++    llama_build_and_test(test-sampler-fast-topk.cpp  LABEL behavior)
+     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
+     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+diff --git a/tests/test-sampler-fast-topk.cpp b/tests/test-sampler-fast-topk.cpp
+new file mode 100644
+index 000000000..5cf1f883b
+--- /dev/null
++++ b/tests/test-sampler-fast-topk.cpp
+@@ -0,0 +1,757 @@
++// Unit tests for LLAMA_SAMPLER_FAST_TOPK=1 in common/sampling.cpp.
++// Verifies all six eligibility conditions, tie/non-finite handling, grammar resampling,
++// drafted multi-token verification, and clone/copy without a GPU or external model file.
++
++#include "common.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "gguf.h"
++#include "llama.h"
++#include "sampling.h"
++
++#undef NDEBUG
++#include <algorithm>
++#include <cassert>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <numeric>
++#include <random>
++#include <string>
++#include <vector>
++
++namespace {
++
++static constexpr llama_token TOK_UNK        = 0;
++static constexpr llama_token TOK_BOS        = 1;
++static constexpr llama_token TOK_EOS        = 2;
++static constexpr llama_token TOK_THINK_BEG  = 3;
++static constexpr llama_token TOK_THINK_END  = 4;
++static constexpr llama_token TOK_TOOL       = 5;
++static constexpr llama_token TOK_FIRST_CHAR = 6;   // 'a'..'z' are 6..31
++static constexpr int         N_VOCAB        = 300; // non-multiple of 32 to exercise SSE2 + scalar tail
++
++static void set_env_fast_topk(const char * val) {
++    if (val == nullptr) {
++        unsetenv("LLAMA_SAMPLER_FAST_TOPK");
++    } else {
++        setenv("LLAMA_SAMPLER_FAST_TOPK", val, 1);
++    }
++}
++
++static void init_tensor_random(ggml_tensor * tensor, void * userdata) {
++    auto & rng = *(std::mt19937 *) userdata;
++    std::normal_distribution<float> dis(0.0f, 0.1f);
++    std::vector<float> data(ggml_nelements(tensor));
++    for (auto & x : data) {
++        x = std::strstr(tensor->name, "norm") != nullptr ? 1.0f : dis(rng);
++    }
++    GGML_ASSERT(tensor->type == GGML_TYPE_F32);
++    ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
++}
++
++static llama_model_ptr make_model(const std::vector<int32_t> & suppress_tokens = {}) {
++    gguf_context_ptr meta(gguf_init_empty());
++    auto * g = meta.get();
++
++    std::vector<std::string> text = { "<unk>", "<s>", "</s>", "<think>", "</think>", "<tool>" };
++    std::vector<int32_t>     type = {
++        LLAMA_TOKEN_TYPE_UNKNOWN,
++        LLAMA_TOKEN_TYPE_CONTROL,
++        LLAMA_TOKEN_TYPE_CONTROL,
++        LLAMA_TOKEN_TYPE_CONTROL,
++        LLAMA_TOKEN_TYPE_CONTROL,
++        LLAMA_TOKEN_TYPE_CONTROL,
++    };
++    for (int i = 0; i < 26; ++i) {
++        text.push_back(std::string(1, (char) ('a' + i)));
++        type.push_back(LLAMA_TOKEN_TYPE_NORMAL);
++    }
++    while ((int) text.size() < N_VOCAB) {
++        text.push_back("t" + std::to_string(text.size()));
++        type.push_back(LLAMA_TOKEN_TYPE_NORMAL);
++    }
++
++    std::vector<const char *> ptrs;
++    ptrs.reserve(text.size());
++    for (const auto & t : text) {
++        ptrs.push_back(t.c_str());
++    }
++    const std::vector<float> scores(text.size(), 0.0f);
++
++    gguf_set_val_str(g, "general.architecture", "llama");
++    gguf_set_val_u32(g, "llama.vocab_size", (uint32_t) text.size());
++    gguf_set_val_u32(g, "llama.context_length", 64);
++    gguf_set_val_u32(g, "llama.embedding_length", 32);
++    gguf_set_val_u32(g, "llama.block_count", 1);
++    gguf_set_val_u32(g, "llama.feed_forward_length", 32);
++    gguf_set_val_u32(g, "llama.attention.head_count", 2);
++    gguf_set_val_u32(g, "llama.rope.dimension_count", 16);
++    gguf_set_val_f32(g, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
++    gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
++    gguf_set_arr_str(g, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
++    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, type.data(), type.size());
++    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
++    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", (uint32_t) TOK_BOS);
++    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", (uint32_t) TOK_EOS);
++    gguf_set_val_bool(g, "tokenizer.ggml.add_space_prefix", false);
++    if (!suppress_tokens.empty()) {
++        gguf_set_arr_data(g, "tokenizer.ggml.suppress_tokens", GGUF_TYPE_INT32,
++                          suppress_tokens.data(), suppress_tokens.size());
++    }
++
++    ggml_backend_dev_t devs[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
++    auto mparams = llama_model_default_params();
++    mparams.devices      = devs;
++    mparams.n_gpu_layers = 0;
++
++    std::mt19937 rng(123);
++    llama_model_ptr model(llama_model_init_from_user(g, init_tensor_random, &rng, mparams));
++    GGML_ASSERT(model != nullptr);
++    return model;
++}
++
++static llama_context_ptr make_ctx(llama_model * model, uint32_t n_batch = 16) {
++    auto cparams = llama_context_default_params();
++    cparams.n_ctx           = 64;
++    cparams.n_batch         = n_batch;
++    cparams.n_ubatch        = n_batch;
++    cparams.n_threads       = 1;
++    cparams.n_threads_batch = 1;
++    llama_context_ptr ctx(llama_init_from_model(model, cparams));
++    GGML_ASSERT(ctx != nullptr);
++    return ctx;
++}
++
++static void decode_rows(llama_context * ctx, int n_rows) {
++    llama_memory_clear(llama_get_memory(ctx), true);
++    common_batch batch(ctx);
++    for (int i = 0; i < n_rows; ++i) {
++        batch.add((i == 0) ? TOK_BOS : (TOK_FIRST_CHAR + (i % 10)), i, 0, true);
++    }
++    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++}
++
++static void write_logits(llama_context * ctx, int idx, const std::vector<float> & vals) {
++    GGML_ASSERT((int) vals.size() == N_VOCAB);
++    float * dst = llama_get_logits_ith(ctx, idx);
++    GGML_ASSERT(dst != nullptr);
++    std::memcpy(dst, vals.data(), vals.size() * sizeof(float));
++}
++
++// Strictly distinct pseudo-random logits across all N_VOCAB entries.
++static std::vector<float> make_distinct_logits(uint32_t seed) {
++    std::vector<int> perm(N_VOCAB);
++    std::iota(perm.begin(), perm.end(), 0);
++    std::mt19937 rng(seed);
++    std::shuffle(perm.begin(), perm.end(), rng);
++    std::vector<float> logits(N_VOCAB);
++    for (int rank = 0; rank < N_VOCAB; ++rank) {
++        logits[perm[rank]] = 10.0f - 0.05f * (float) rank;
++    }
++    return logits;
++}
++
++static common_params_sampling base_sampling(int top_k = 16, float temp = 1.0f, uint32_t seed = 42) {
++    common_params_sampling p;
++    p.seed             = seed;
++    p.top_k            = top_k;
++    p.top_p            = 0.95f;
++    p.min_p            = 0.05f;
++    p.temp             = temp;
++    p.penalty_repeat   = 1.0f;
++    p.penalty_freq     = 0.0f;
++    p.penalty_present  = 0.0f;
++    p.dry_multiplier   = 0.0f;
++    p.top_n_sigma      = -1.0f;
++    p.mirostat         = 0;
++    p.backend_sampling = false;
++    return p;
++}
++
++static void assert_same_candidates(const llama_token_data_array * a, const llama_token_data_array * b, const char * tag) {
++    if (a->size != b->size || a->selected != b->selected || a->sorted != b->sorted) {
++        std::fprintf(stderr, "FAIL [%s]: candidate header mismatch: size %zu vs %zu, sel %lld vs %lld, sorted %d vs %d\n",
++            tag, a->size, b->size, (long long) a->selected, (long long) b->selected, (int) a->sorted, (int) b->sorted);
++        std::abort();
++    }
++    for (size_t i = 0; i < a->size; ++i) {
++        const bool logit_eq = (a->data[i].logit == b->data[i].logit) ||
++                              (std::isnan(a->data[i].logit) && std::isnan(b->data[i].logit));
++        const bool prob_eq  = (a->data[i].p == b->data[i].p) ||
++                              (std::isnan(a->data[i].p) && std::isnan(b->data[i].p));
++        if (a->data[i].id != b->data[i].id || !logit_eq || !prob_eq) {
++            std::fprintf(stderr, "FAIL [%s]: cand[%zu] mismatch: (%d, %g, %g) vs (%d, %g, %g)\n",
++                tag, i, a->data[i].id, a->data[i].logit, a->data[i].p,
++                b->data[i].id, b->data[i].logit, b->data[i].p);
++            std::abort();
++        }
++    }
++}
++
++static void check_case(
++        const char *               tag,
++        llama_model *              model,
++        llama_context *            ctx,
++        common_params_sampling     params,
++        const std::vector<float> & logits,
++        bool                       grammar_first,
++        const llama_tokens &       history = {},
++        const char *               env_val = "1") {
++    write_logits(ctx, 0, logits);
++
++    set_env_fast_topk(nullptr);
++    auto p_off = params;
++    common_sampler_ptr s_off(common_sampler_init(model, p_off));
++    for (llama_token tok : history) {
++        common_sampler_accept(s_off.get(), tok, true);
++    }
++    const llama_token tok_off = common_sampler_sample(s_off.get(), ctx, 0, grammar_first);
++
++    set_env_fast_topk(env_val);
++    auto p_on = params;
++    common_sampler_ptr s_on(common_sampler_init(model, p_on));
++    for (llama_token tok : history) {
++        common_sampler_accept(s_on.get(), tok, true);
++    }
++    const llama_token tok_on = common_sampler_sample(s_on.get(), ctx, 0, grammar_first);
++
++    if (tok_off != tok_on) {
++        std::fprintf(stderr, "FAIL [%s]: token mismatch off=%d on=%d\n", tag, tok_off, tok_on);
++        std::abort();
++    }
++    assert_same_candidates(common_sampler_get_candidates(s_off.get(), false),
++                           common_sampler_get_candidates(s_on.get(), false), tag);
++    set_env_fast_topk(nullptr);
++    std::printf("PASS: %s (tok=%d, cand=%zu)\n",
++        tag, tok_on, common_sampler_get_candidates(s_on.get(), false)->size);
++}
++
++// Condition 1: backend sampling results for the row, and Mirostat.
++static void test_condition_1(llama_model * model, llama_context * ctx) {
++    const auto logits = make_distinct_logits(101);
++
++    check_case("env_unset", model, ctx, base_sampling(16), logits, false, {}, nullptr);
++    check_case("env_zero",  model, ctx, base_sampling(16), logits, false, {}, "0");
++    check_case("env_empty", model, ctx, base_sampling(16), logits, false, {}, "");
++    check_case("env_true",  model, ctx, base_sampling(16), logits, false, {}, "true");
++    check_case("env_one",   model, ctx, base_sampling(16), logits, false, {}, "1");
++
++    {
++        auto p = base_sampling(16);
++        p.mirostat = 1;
++        check_case("cond1_mirostat1", model, ctx, p, logits, false);
++    }
++    {
++        auto p = base_sampling(16);
++        p.mirostat = 2;
++        check_case("cond1_mirostat2", model, ctx, p, logits, false);
++    }
++
++    // Backend sampling results attached to ctx: sampled_token / sampled_logits / sampled_probs
++    {
++        auto ctx_be = make_ctx(model, 4);
++        auto p = base_sampling(16, 1.0f, 42);
++        p.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
++        p.backend_sampling = true;
++
++        set_env_fast_topk(nullptr);
++        auto p_off = p;
++        common_sampler_ptr s_off(common_sampler_init(model, p_off));
++        GGML_ASSERT(llama_set_sampler(ctx_be.get(), 0, common_sampler_get(s_off.get())));
++        decode_rows(ctx_be.get(), 1);
++        GGML_ASSERT(llama_get_sampled_token_ith(ctx_be.get(), 0) != LLAMA_TOKEN_NULL ||
++                    llama_get_sampled_logits_ith(ctx_be.get(), 0) != nullptr ||
++                    llama_get_sampled_probs_ith(ctx_be.get(), 0) != nullptr);
++        const llama_token tok_off = common_sampler_sample(s_off.get(), ctx_be.get(), 0, false);
++
++        set_env_fast_topk("1");
++        auto p_on = p;
++        common_sampler_ptr s_on(common_sampler_init(model, p_on));
++        GGML_ASSERT(llama_set_sampler(ctx_be.get(), 0, common_sampler_get(s_on.get())));
++        decode_rows(ctx_be.get(), 1);
++        GGML_ASSERT(llama_get_sampled_token_ith(ctx_be.get(), 0) != LLAMA_TOKEN_NULL ||
++                    llama_get_sampled_logits_ith(ctx_be.get(), 0) != nullptr ||
++                    llama_get_sampled_probs_ith(ctx_be.get(), 0) != nullptr);
++        const llama_token tok_on = common_sampler_sample(s_on.get(), ctx_be.get(), 0, false);
++        set_env_fast_topk(nullptr);
++
++        GGML_ASSERT(tok_off == tok_on);
++        assert_same_candidates(common_sampler_get_candidates(s_off.get(), false),
++                               common_sampler_get_candidates(s_on.get(), false), "cond1_backend_sampling");
++        std::printf("PASS: cond1_backend_sampling (tok=%d)\n", tok_on);
++    }
++}
++
++// Condition 2: first active sampler is top-k with 0 < k <= 128.
++static void test_condition_2(llama_model * model, llama_context * ctx) {
++    const auto logits = make_distinct_logits(202);
++    std::vector<int> order(N_VOCAB);
++    std::iota(order.begin(), order.end(), 0);
++    std::sort(order.begin(), order.end(), [&](int a, int b) { return logits[a] > logits[b]; });
++
++    // Valid k bounds
++    check_case("cond2_k1",     model, ctx, base_sampling(1),        logits, false);
++    check_case("cond2_k64",    model, ctx, base_sampling(64),       logits, false);
++    check_case("cond2_k128",   model, ctx, base_sampling(128),      logits, false);
++    check_case("cond2_greedy", model, ctx, base_sampling(40, 0.0f), logits, false);
++
++    // Invalid k bounds
++    check_case("cond2_k0",     model, ctx, base_sampling(0),   logits, false);
++    check_case("cond2_kneg",   model, ctx, base_sampling(-1),  logits, false);
++    check_case("cond2_k129",   model, ctx, base_sampling(129), logits, false);
++
++    // Active penalties before top-k: penalize all top-16 raw tokens so a token outside raw top-16 wins
++    llama_tokens top16_hist(order.begin(), order.begin() + 16);
++    {
++        auto p = base_sampling(16, 0.0f);
++        p.penalty_repeat = 2.0f;
++        check_case("cond2_penalty_repeat", model, ctx, p, logits, false, top16_hist);
++    }
++    {
++        auto p = base_sampling(16, 0.0f);
++        p.penalty_freq = 2.0f;
++        check_case("cond2_penalty_freq", model, ctx, p, logits, false, top16_hist);
++    }
++    {
++        auto p = base_sampling(16, 0.0f);
++        p.penalty_present = 2.0f;
++        check_case("cond2_penalty_present", model, ctx, p, logits, false, top16_hist);
++    }
++    {
++        auto p = base_sampling(16);
++        p.penalty_last_n = 0;
++        p.penalty_repeat = 1.2f;
++        check_case("cond2_penalty_disabled", model, ctx, p, logits, false, top16_hist);
++    }
++    {
++        // Active DRY before top-k: history ends with repeating sequence leading to order[0]
++        auto p = base_sampling(16, 0.0f);
++        p.dry_multiplier     = 5.0f;
++        p.dry_base           = 2.0f;
++        p.dry_allowed_length = 1;
++        llama_tokens dry_hist = { TOK_FIRST_CHAR, TOK_FIRST_CHAR + 1, order[0], TOK_FIRST_CHAR, TOK_FIRST_CHAR + 1 };
++        check_case("cond2_dry", model, ctx, p, logits, false, dry_hist);
++    }
++    {
++        auto p = base_sampling(16);
++        p.top_n_sigma = 1.0f;
++        check_case("cond2_top_n_sigma", model, ctx, p, logits, false);
++    }
++
++    // Changed sampler order before top-k
++    {
++        auto p = base_sampling(16);
++        p.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++        check_case("cond2_order_top_p_first", model, ctx, p, logits, false);
++    }
++    {
++        auto p = base_sampling(16);
++        p.samplers = { COMMON_SAMPLER_TYPE_MIN_P, COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++        check_case("cond2_order_min_p_first", model, ctx, p, logits, false);
++    }
++    {
++        auto p = base_sampling(16, 0.8f);
++        p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_K };
++        check_case("cond2_order_temp_first", model, ctx, p, logits, false);
++    }
++    {
++        auto p = base_sampling(16, 0.0f);
++        p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_K };
++        check_case("cond2_order_temp0_first", model, ctx, p, logits, false);
++    }
++    {
++        auto p = base_sampling(16);
++        p.samplers = { COMMON_SAMPLER_TYPE_INFILL, COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++        check_case("cond2_order_infill_first", model, ctx, p, logits, false);
++    }
++    {
++        auto p = base_sampling(16);
++        p.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE };
++        check_case("cond2_no_topk_in_chain", model, ctx, p, logits, false);
++    }
++}
++
++// Condition 3: reasoning budget absent or not in forcing state (including with lazy grammar).
++static void test_condition_3(llama_model * model, llama_context * ctx) {
++    auto logits = make_distinct_logits(303);
++    // Give TOK_THINK_END the lowest logit so forcing MUST come from full list, not top-k.
++    const float min_v = *std::min_element(logits.begin(), logits.end());
++    logits[TOK_THINK_END] = min_v - 5.0f;
++    write_logits(ctx, 0, logits);
++
++    auto p = base_sampling(16, 1.0f, 77);
++    p.grammar                 = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= \"<tool>\" \"a\"");
++    p.grammar_lazy            = true;
++    p.grammar_triggers        = { { COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN, "<tool>", TOK_TOOL } };
++    p.reasoning_budget_start  = { TOK_THINK_BEG };
++    p.reasoning_budget_end    = { { TOK_THINK_END } };
++    p.reasoning_budget_forced = { TOK_THINK_END };
++    p.reasoning_budget_tokens = 1;
++
++    set_env_fast_topk(nullptr);
++    auto p_off = p;
++    common_sampler_ptr s_off(common_sampler_init(model, p_off));
++
++    set_env_fast_topk("1");
++    auto p_on = p;
++    common_sampler_ptr s_on(common_sampler_init(model, p_on));
++    set_env_fast_topk(nullptr);
++
++    auto step_and_check = [&](const char * label, llama_token accept_tok, bool expect_forced = false) {
++        const llama_token t_off = common_sampler_sample(s_off.get(), ctx, 0, false);
++        const llama_token t_on  = common_sampler_sample(s_on.get(), ctx, 0, false);
++        GGML_ASSERT(t_off == t_on);
++        if (expect_forced) {
++            GGML_ASSERT(t_on == TOK_THINK_END);
++        }
++        assert_same_candidates(common_sampler_get_candidates(s_off.get(), false),
++                               common_sampler_get_candidates(s_on.get(), false), label);
++        common_sampler_accept(s_off.get(), accept_tok, true);
++        common_sampler_accept(s_on.get(),  accept_tok, true);
++        std::printf("PASS: %s (tok=%d)\n", label, t_on);
++    };
++
++    step_and_check("cond3_rbudget_idle",     TOK_THINK_BEG);
++    step_and_check("cond3_rbudget_counting", TOK_FIRST_CHAR);
++    step_and_check("cond3_rbudget_forcing",  TOK_THINK_END, true);
++    step_and_check("cond3_rbudget_done",     TOK_FIRST_CHAR);
++}
++
++// Condition 4: grammar_first not in effect, and resampling on grammar rejection uses full list.
++static void test_condition_4(llama_model * model, llama_context * ctx) {
++    const llama_token tok_b = TOK_FIRST_CHAR + 1;
++    auto p = base_sampling(16, 0.0f, 42);
++    p.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= \"b\"");
++
++    // Case A: grammar_first = true with active grammar, 'b' ranked LAST (outside top-16)
++    {
++        auto logits = make_distinct_logits(401);
++        const float min_v = *std::min_element(logits.begin(), logits.end());
++        logits[tok_b] = min_v - 5.0f;
++        check_case("cond4_grammar_first_active_outside_topk", model, ctx, p, logits, true);
++    }
++
++    // Case B: grammar_first = false, 'b' is #1 -> fast path succeeds, grammar accepts
++    {
++        auto logits = make_distinct_logits(402);
++        logits[tok_b] = 50.0f;
++        check_case("cond4_grammar_reject_accepts_first", model, ctx, p, logits, false);
++    }
++
++    // Case C: grammar_first = false, 'b' ranked LAST -> first draw rejected, resample uses full list
++    {
++        auto logits = make_distinct_logits(403);
++        const float min_v = *std::min_element(logits.begin(), logits.end());
++        logits[tok_b] = min_v - 5.0f;
++        check_case("cond4_grammar_resample_uses_full", model, ctx, p, logits, false);
++    }
++
++    // Case D: grammar_first = true, NO grammar -> line 654 not in effect
++    {
++        auto logits = make_distinct_logits(404);
++        check_case("cond4_grammar_first_no_grammar", model, ctx, base_sampling(16, 0.0f), logits, true);
++    }
++}
++
++// Condition 5: logit biases and model suppressed tokens all -INFINITY; any other bias falls back.
++static void test_condition_5(llama_model * model, llama_context * ctx) {
++    auto logits = make_distinct_logits(505);
++    std::vector<int> order(N_VOCAB);
++    std::iota(order.begin(), order.end(), 0);
++    std::sort(order.begin(), order.end(), [&](int a, int b) { return logits[a] > logits[b]; });
++
++    // All -INFINITY user biases (suppressing the top-2 raw tokens + duplicate + out-of-range)
++    {
++        auto p = base_sampling(16, 1.0f, 55);
++        p.logit_bias = {
++            { order[0], -INFINITY },
++            { order[1], -INFINITY },
++            { order[0], -INFINITY },
++            { -1,       -INFINITY },
++            { N_VOCAB,  -INFINITY },
++        };
++        check_case("cond5_user_neginf_only", model, ctx, p, logits, false);
++    }
++
++    // Positive bias on a token OUTSIDE raw top-16 makes it #1; wrong truncation would miss it
++    {
++        auto p = base_sampling(16, 0.0f, 55);
++        p.logit_bias = { { order[0], -INFINITY }, { order[N_VOCAB - 1], +50.0f } };
++        check_case("cond5_bias_pos_outside_topk", model, ctx, p, logits, false);
++    }
++
++    // Negative finite bias on all raw top-16 tokens lets rank-16 token win
++    {
++        auto p = base_sampling(16, 0.0f, 55);
++        for (int r = 0; r < 16; ++r) {
++            p.logit_bias.push_back({ order[r], -50.0f });
++        }
++        check_case("cond5_bias_neg_all_topk", model, ctx, p, logits, false);
++    }
++
++    // Other non--INFINITY biases (0.0, +INF, NaN)
++    for (const auto & [name, bias] : std::vector<std::pair<const char *, float>>{
++            { "cond5_bias_zero",    0.0f },
++            { "cond5_bias_posinf", +INFINITY },
++            { "cond5_bias_nan",     std::numeric_limits<float>::quiet_NaN() },
++        }) {
++        auto p = base_sampling(16, 1.0f, 55);
++        p.logit_bias = { { order[0], -INFINITY }, { order[2], bias } };
++        check_case(name, model, ctx, p, logits, false);
++    }
++
++    // Too many -INFINITY biases (k + n_suppressed > 256)
++    {
++        auto p = base_sampling(64, 1.0f, 55);
++        for (int i = 0; i < 200; ++i) {
++            p.logit_bias.push_back({ i, -INFINITY });
++        }
++        check_case("cond5_too_many_suppressed", model, ctx, p, logits, false);
++    }
++
++    // Model-level suppress_tokens from GGUF metadata (suppressing top-2 raw tokens)
++    {
++        auto model_supp = make_model({ order[0], order[1], order[3] });
++        auto ctx_supp   = make_ctx(model_supp.get());
++        decode_rows(ctx_supp.get(), 1);
++        check_case("cond5_model_suppress_tokens", model_supp.get(), ctx_supp.get(),
++                   base_sampling(16, 1.0f, 55), logits, false);
++
++        auto p_mix = base_sampling(16, 0.0f, 55);
++        p_mix.logit_bias = { { order[N_VOCAB - 1], +50.0f } };
++        check_case("cond5_model_suppress_plus_finite_bias", model_supp.get(), ctx_supp.get(),
++                   p_mix, logits, false);
++    }
++}
++
++// Condition 6: no two equal logits among kept, none equal to boundary outside, plus non-finite edge cases.
++static void test_condition_6_ties(llama_model * model, llama_context * ctx) {
++    const int k = 16;
++    const auto base = make_distinct_logits(606);
++    std::vector<int> order(N_VOCAB);
++    std::iota(order.begin(), order.end(), 0);
++    std::sort(order.begin(), order.end(), [&](int a, int b) { return base[a] > base[b]; });
++
++    // Internal ties: rank 0 == rank 1, mid (rank 7 == rank 8), rank k-2 == rank k-1
++    {
++        auto l = base;
++        l[order[1]] = l[order[0]];
++        check_case("cond6_tie_top01", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        auto l = base;
++        l[order[8]] = l[order[7]];
++        check_case("cond6_tie_mid", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        auto l = base;
++        l[order[k - 1]] = l[order[k - 2]];
++        check_case("cond6_tie_last_two_kept", model, ctx, base_sampling(k), l, false);
++    }
++
++    // Boundary tie: rank k-1 == rank k == rank k+1 (both in SIMD body and in scalar tail)
++    {
++        auto l = base;
++        l[order[k]]     = l[order[k - 1]];
++        l[order[k + 1]] = l[order[k - 1]];
++        check_case("cond6_tie_boundary", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        std::vector<float> l(N_VOCAB);
++        for (int i = 0; i < N_VOCAB; ++i) {
++            l[i] = -1.0f - 0.01f * (float) i;
++        }
++        for (int r = 0; r < k; ++r) {
++            l[r] = 20.0f - (float) r;
++        }
++        l[N_VOCAB - 1] = l[k - 1];
++        check_case("cond6_tie_boundary_scalar_tail", model, ctx, base_sampling(k), l, false);
++    }
++
++    // Boundary tie at k + n_suppressed (rank k+1 == rank k+2 with 2 suppressed tokens)
++    {
++        auto p = base_sampling(k);
++        p.logit_bias = { { order[0], -INFINITY }, { order[1], -INFINITY } };
++        auto l = base;
++        l[order[k + 2]] = l[order[k + 1]];
++        check_case("cond6_tie_boundary_with_suppressed", model, ctx, p, l, false);
++    }
++
++    // Signed zero tie (-0.0f vs +0.0f) inside top-k and at boundary
++    {
++        std::vector<float> l(N_VOCAB, -5.0f);
++        for (int r = 0; r < k - 2; ++r) {
++            l[r] = 10.0f - (float) r;
++        }
++        l[k - 2] = +0.0f;
++        l[k - 1] = -0.0f;
++        check_case("cond6_tie_signed_zero_inside", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        std::vector<float> l(N_VOCAB, -5.0f);
++        for (int r = 0; r < k - 1; ++r) {
++            l[r] = 10.0f - (float) r;
++        }
++        l[k - 1]  = +0.0f;
++        l[k + 40] = -0.0f;
++        check_case("cond6_tie_signed_zero_boundary", model, ctx, base_sampling(k), l, false);
++    }
++
++    // Ties ONLY outside top-k
++    {
++        std::vector<float> l(N_VOCAB, -5.0f);
++        for (int r = 0; r < k; ++r) {
++            l[50 + r * 7] = 10.0f - 0.5f * (float) r;
++        }
++        check_case("cond6_ties_outside_only_fast", model, ctx, base_sampling(k), l, false);
++    }
++
++    // Earlier boundary tie evicted by strictly larger values later
++    {
++        std::vector<float> l(N_VOCAB, -10.0f);
++        for (int i = 0; i < k + 2; ++i) {
++            l[i] = 1.0f;
++        }
++        for (int r = 0; r < k; ++r) {
++            l[100 + r] = 5.0f + 0.25f * (float) r;
++        }
++        check_case("cond6_evicted_tie_still_fast", model, ctx, base_sampling(k), l, false);
++    }
++
++    // Non-finite logits: NaN (initial, SIMD body, scalar tail), +INF, -INF
++    {
++        auto l = base;
++        l[0] = std::numeric_limits<float>::quiet_NaN();
++        check_case("cond6_nan_initial", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        auto l = base;
++        l[100] = std::numeric_limits<float>::quiet_NaN();
++        check_case("cond6_nan_simd", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        auto l = base;
++        l[N_VOCAB - 1] = std::numeric_limits<float>::quiet_NaN();
++        check_case("cond6_nan_tail", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        auto l = base;
++        l[order[0]] = +INFINITY;
++        check_case("cond6_posinf_in_topk", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        std::vector<float> l(N_VOCAB, -INFINITY);
++        for (int r = 0; r < k - 1; ++r) {
++            l[r] = 10.0f - (float) r;
++        }
++        check_case("cond6_neginf_in_topk", model, ctx, base_sampling(k), l, false);
++    }
++    {
++        std::vector<float> l(N_VOCAB, -INFINITY);
++        for (int r = 0; r < k; ++r) {
++            l[10 + r * 3] = 10.0f - (float) r;
++        }
++        check_case("cond6_neginf_outside_only_fast", model, ctx, base_sampling(k), l, false);
++    }
++
++    // Monotonic ascending and descending logits
++    {
++        std::vector<float> asc(N_VOCAB), desc(N_VOCAB);
++        for (int i = 0; i < N_VOCAB; ++i) {
++            asc[i]  = (float) i * 0.05f;
++            desc[i] = (float) (N_VOCAB - i) * 0.05f;
++        }
++        check_case("cond6_ascending_fast",  model, ctx, base_sampling(k), asc,  false);
++        check_case("cond6_descending_fast", model, ctx, base_sampling(k), desc, false);
++    }
++}
++
++// Multi-token drafted verification + clone/copy (including Fix 3: clone cur_p re-pointing).
++static void test_draft_and_clone_copy(llama_model * model) {
++    auto ctx = make_ctx(model, 8);
++    const int n_rows = 5;
++    decode_rows(ctx.get(), n_rows);
++
++    std::vector<std::vector<float>> rows(n_rows);
++    for (int r = 0; r < n_rows; ++r) {
++        rows[r] = make_distinct_logits(700 + r);
++        write_logits(ctx.get(), r, rows[r]);
++    }
++
++    auto p = base_sampling(32, 0.0f, 42);
++    set_env_fast_topk(nullptr);
++    auto p_off = p;
++    common_sampler_ptr s_off(common_sampler_init(model, p_off));
++
++    set_env_fast_topk("1");
++    auto p_on = p;
++    common_sampler_ptr s_on(common_sampler_init(model, p_on));
++    set_env_fast_topk(nullptr);
++
++    llama_tokens draft(4);
++    for (int r = 0; r < 4; ++r) {
++        draft[r] = (llama_token) (std::max_element(rows[r].begin(), rows[r].end()) - rows[r].begin());
++    }
++    const std::vector<int> idxs = { 0, 1, 2, 3, 4 };
++
++    const auto res_off = common_sampler_sample_and_accept_n(s_off.get(), ctx.get(), idxs, draft, false);
++    const auto res_on  = common_sampler_sample_and_accept_n(s_on.get(),  ctx.get(), idxs, draft, false);
++    GGML_ASSERT(res_off.size() == 5);
++    GGML_ASSERT(res_off == res_on);
++
++    // Clone after short-list fast selection: cur_p.data must point to clone's own buffer,
++    // not s_on's buffer (even after s_on reallocates to full vocab on a tie).
++    common_sampler_ptr s_clone(common_sampler_clone(s_on.get()));
++    const auto * clone_cands = common_sampler_get_candidates(s_clone.get(), false);
++    const auto * orig_cands  = common_sampler_get_candidates(s_on.get(), false);
++    GGML_ASSERT(clone_cands->data != nullptr);
++    GGML_ASSERT(clone_cands->data != orig_cands->data);
++    const llama_token saved_id = clone_cands->data[0].id;
++
++    // Trigger full-vocab fallback (tie) on s_on so s_on->cur grows and reallocates
++    std::vector<float> tied(N_VOCAB, 1.0f);
++    write_logits(ctx.get(), 0, tied);
++    common_sampler_sample(s_on.get(), ctx.get(), 0, false);
++    GGML_ASSERT(common_sampler_get_candidates(s_clone.get(), false)->data[0].id == saved_id);
++
++    // Restore row 0 and verify clone + copy sample identically
++    write_logits(ctx.get(), 0, rows[0]);
++    const llama_token t_clone = common_sampler_sample(s_clone.get(), ctx.get(), 0, false);
++    GGML_ASSERT(t_clone == res_off[0]);
++
++    set_env_fast_topk(nullptr);
++    auto p_dst = p;
++    common_sampler_ptr s_dst(common_sampler_init(model, p_dst));
++    common_sampler_copy(s_on.get(), s_dst.get());
++    const llama_token t_copy = common_sampler_sample(s_dst.get(), ctx.get(), 0, false);
++    GGML_ASSERT(t_copy == res_off[0]);
++
++    std::printf("PASS: draft_and_clone_copy (accepted=%zu, clone buffer independent)\n", res_on.size());
++}
++
++} // namespace
++
++int main() {
++    ggml_backend_load_all();
++    llama_backend_init();
++
++    auto model = make_model();
++    auto ctx   = make_ctx(model.get());
++    decode_rows(ctx.get(), 1);
++
++    test_condition_1(model.get(), ctx.get());
++    test_condition_2(model.get(), ctx.get());
++    test_condition_3(model.get(), ctx.get());
++    test_condition_4(model.get(), ctx.get());
++    test_condition_5(model.get(), ctx.get());
++    test_condition_6_ties(model.get(), ctx.get());
++    test_draft_and_clone_copy(model.get());
++
++    llama_backend_free();
++    std::printf("ALL FAST-TOPK UNIT TESTS PASSED\n");
++    return 0;
++}
+-- 
+2.56.1
+
