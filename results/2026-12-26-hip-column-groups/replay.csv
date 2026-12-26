@@ -1,0 +1,5 @@
+workload,setting,total_s,thinking_plus_code_s,w4_ms,w3_ms,w2_ms,w1_ms,accepted_drafts
+w4-short,unset,182.62,99.85,140.77,132.62,105.8,108.21,10006
+w1-short,unset,190.51,138.94,,,,102.84,6575
+w4-short,groups,179.54,98.22,136.07,131.14,105.85,107.94,10005
+w1-short,groups,190.17,138.39,,,,102.74,6579

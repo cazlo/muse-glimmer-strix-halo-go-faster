@@ -1,0 +1,12 @@
+build,setting,rows,texts,flips,mean_kl,p99_kl,note
+before_rev,stock_frozen,32,5,72,0.000384,0.00434,frozen reference
+before_rev,wide_frozen,32,5,63,0.0004,0.0048,frozen reference
+before_rev,groups,24,5,73,0.00044,0.00533,row count not frozen beforehand
+before_rev,groups,32,5,73,0.000446,0.00527,pass
+before_rev,wide_o_unrestricted,24,5,69,0.000433,0.00489,earlier build before 17-32 cap
+before_rev,wide_o_unrestricted,32,5,74,0.000432,0.005,pass
+before_rev,wide_o_unrestricted,64,5,70,0.000434,0.00507,earlier build; published switch leaves >32 on stock
+before_rev,wide_o_unrestricted,256,5,87,0.0004,0.00457,earlier build; 3 under 90 limit; published switch leaves >32 on stock
+before_rev,wide_o_unrestricted,504,5,70,0.000431,0.00547,earlier build; published switch leaves >32 on stock
+before_rev,wide_o_unrestricted,512,5,74,0.000412,0.00496,earlier build; published switch leaves >32 on stock
+final,groups_and_wide_o_all_switches,32,5,60,0.000414,0.00473,"pass, all switches on together"

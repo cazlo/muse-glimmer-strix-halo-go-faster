@@ -1,0 +1,6 @@
+setting,cases,view_cases,bit_exact_grouped,products_in_groups,failed,all_ok
+c64,69,9,50,100,0,1
+calls,69,9,30,60,0,1
+off,69,9,0,0,0,1
+on,69,9,30,60,0,1
+plain,69,9,30,60,0,1
