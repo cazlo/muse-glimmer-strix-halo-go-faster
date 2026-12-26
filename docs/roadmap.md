@@ -153,6 +153,6 @@ Trees of 32 rows wait until replays show that they pay: in Gufo's E25, 32 rows c
 
 **Before anything is built on it:**
 
-- find out why a slot's drafts can depend on another slot's prompt on HIP, by replaying the saved attention call with one changed value, and remove the effect or keep it documented as a limit;
+- remove the effect of a neighbour's prompt on HIP, or keep it documented as a limit. A [replay](../results/2026-12-25-draft-kv-unified/README.md#replay-of-the-attention-call) shows that with flash attention the sign of a masked value is enough to change a result. Which instruction does it is open;
 - measure it with real agents, over a longer time, and on Vulkan;
 - test cancelled requests, prompt reuse and failures in that setting.
