@@ -1,0 +1,5 @@
+workload,setting,runs,total_s,main_writers_ms_per_step,reading_full_tok_s,notes
+four_agents_short,off,1,181.24,140.5,477.0,"second combined build, 15,7,7,7 drafts, 32 rows"
+four_agents_short,on,1,170.51,125.92,497.66,"build before review (fused FMA exp2), 15,7,7,7 drafts, 32 rows"
+one_agent_short,off,3,190.74,102.81,515.01,"mean of 3 runs (190.38, 191.27, 190.57 s), 15 drafts"
+one_agent_short,on,1,176.96,95.42,555.01,"build before review (fused FMA exp2), 15 drafts"

@@ -20,6 +20,8 @@ A series for llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`), HIP 
 | `0012-tests-wide-q4k-fuse-round.patch` | Tests of 0011 | test only |
 | `0013-hip-graph-replay-use-counts.patch` | A fix that 0009 and 0011 need: a captured graph is not replayed when a result has a new reader | same as 0009 |
 | `0014-tests-graph-replay-use-counts.patch` | A test that fails without 0013 | test only |
+| `0015-hip-fattn-gqa16.patch` | [Grouped attention](#grouped-attention-0015-to-0016): reads K/V once for 16 grouped Q heads (`gfx11`, head size 128) | `GGML_HIP_FATTN_GQA16=1` |
+| `0016-tests-fattn-gqa16.patch` | Attention FP64/timing driver and whole-model step driver | test only |
 
 A second series, after 0001 to 0005 and **instead of** 0006 to 0014:
 
@@ -44,6 +46,7 @@ Our builds also had the three test patches named there, and 0004 and 0005. The c
 - [The uniform kernel (0002 to 0005)](#the-uniform-kernel-0002-to-0005)
 - [The wide kernel (0006 to 0008)](#the-wide-kernel-0006-to-0008)
 - [Fusion inside the wide kernel (0009 to 0014)](#fusion-inside-the-wide-kernel-0009-to-0014)
+- [Grouped attention (0015 to 0016)](#grouped-attention-0015-to-0016)
 - [The fusion (`fuse-glu/`)](#the-fusion-fuse-glu)
 
 # The small patch (0001)
@@ -221,6 +224,29 @@ The first fused product is logged as a warning, so that the server's log shows t
 - **Same bits:** 1,664 small results, 84 cases with real weights and the logits of the whole model at seven row counts equal those of the separate products. So do 416 small and 42 real cases of the rounded bytes. What the [wide kernel](#the-wide-kernel-0006-to-0008) loses in accuracy against stock therefore stays the same.
 - **Dispatch:** all cases right in twelve settings, among them a second reader, a result that is an output, weights that are not converted, and no scratch memory.
 - **Not checked:** a full test, prompts of 60K, whole-model logits on the build with 0013, a stock fusion in the same replay situation. [Full list](../../results/2026-12-26-hip-wide-fusion/README.md#not-covered).
+
+# Grouped attention (0015 to 0016)
+
+**Off by default (`GGML_HIP_FATTN_GQA16=1`), prototype, measured on one machine (Gorgon Halo, Radeon 8065S).** At 40,000 tokens per slot, whole target steps save 6.8 ms at 1 x 16 rows (84.0 to 77.3 ms), 11.7 ms at 4 x 4 rows (96.6 to 84.9 ms), 14.6 ms at 4 x 8 rows (113.3 to 98.6 ms), and 124 ms (12%) on a 512-row reading batch. **The step gain is from 40K tokens; gains are smaller at shorter contexts.** [Results](../../results/2026-12-26-hip-grouped-attention/README.md).
+
+## What it does
+
+- **16 grouped Q heads per K/V head:** Muse Glimmer 1.5 has 32 Q heads and 2 K/V heads (16:1). Stock llama.cpp groups at most 8 Q heads in a 64-column tile, reading K and V two to four times per slot. `0015` adds 64-, 128- and 256-column tiles covering 4, 8 and 16 rows of all 16 heads (`fattn-mma-f16-gqa16.cu`).
+- **Own K/V loop:** prefetches the next K, V and mask tiles while computing the current one, applies the mask only where needed, transposes V once per tile, and computes softmax weights with subtract-max, scale, then `exp2`. Uses 192 VGPRs with 704, 532 and 312 bytes of scratch per lane for the 64-, 128- and 256-column tiles.
+- **Not bit-equal to stock:** the order of sums inside a tile is unchanged, but split-K cuts depend on tile count.
+
+## When it is used
+
+- `GGML_HIP_FATTN_GQA16=1`, HIP on `gfx11` (RDNA 3 / 3.5; non-RDNA3 targets compile stubs), head size 128, a multiple of 16 Q heads per K/V head, at least 2 rows per slot, aligned Q/K/V/mask views with full mask coverage and matching V extents.
+- Single-row steps, the drafter (4:1), ALiBi, softcap, head-specific or absent masks, and non-matching views stay on stock.
+- `GGML_HIP_FATTN_TILE=64|128|256` forces one tile size for testing only.
+
+## Checks and dependencies
+
+- **Whole-model logits (final build):** passes frozen limits at 4, 16, 32 and 512 rows, **with 32 rows at 91% of the mean KL limit (`4.64e-4` of `5.08e-4`) and 93% of p99 (`0.00594` of `0.00641`)**.
+- **Slot isolation and FP64:** 33 of 33 wrapped-window gap checks match stock's split pieces; 0 repeat, masked-cell or cross-stream bit changes across 120 FP64 cases; switch off produces identical device code for all 673 functions of the changed files.
+- **Applies:** `0015` applies alone on b13489 or after `0001` to `0014`. `0016` needs `0001` to `0008` and [`patches/server/0004`](../server/README.md) before it, for its `tests/CMakeLists.txt` context. To apply everything: `0001` to `0014`, then all server patches, then `0015` onward.
+- **Origin and licence:** written for these patches against b13489 inside `ggml/src/ggml-cuda/` and `tests/`, MIT (Copyright (c) 2023-2026 The ggml authors). No code was taken from other repositories.
 
 # The fusion (`fuse-glu/`)
 
