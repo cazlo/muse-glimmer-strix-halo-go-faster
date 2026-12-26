@@ -2,3 +2,6 @@ e168ea9e0d3919a0e59d7fd0becb60c0d0465de4eeca561c7fd302b575b2d78c  0001-server-sp
 c3dc99daf2dc13eec9a9a5d8e50b0bdc12d9c0af20381614010fdbec7accaa90  0002-server-spec-draft-n-by-slots.patch
 ca3ca58039dc0d961e5c592526bdc6f2f79c832168bd7789e6980dde64431382  0003-kv-cache-stream-gaps.patch
 be64b1240cfe590da58c09987c6665b606bbb31d390df65f8befd35c0a67c3da  0004-tests-kv-stream-gaps.patch
+e66f9f3daad9be5dd8d2993f55942a8174380da2b23fc76b40c1f888043409f9  0005-unicode-cache-compiled-regex.patch
+00ccf029b70fff246b6dd68321cec771aa3cc0b9dcbae6d54b411bb2c870dc87  0006-server-chat-token-cache.patch
+d3efa0ecff7d4523aa4fd1c1b3a7b54db1c9f672478831129dfcfd60dc57209e  0007-tests-chat-token-cache.patch
