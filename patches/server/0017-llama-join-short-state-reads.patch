@@ -1,0 +1,83 @@
+From 765ad34d415a66f03d6da4da3c339ca472b0b99f Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:20:05 -0800
+Subject: [PATCH] llama : optionally join short state reads of a shared
+ cache
+
+---
+ src/llama-context.cpp | 52 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 454d4fe9e..75d9a1c12 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3706,7 +3706,23 @@ public:
+         if (winfos.empty()) {
+             return;
+         }
+ 
++        const char * LLAMA_STATE_JOIN_READS = getenv("LLAMA_STATE_JOIN_READS");
++        if (LLAMA_STATE_JOIN_READS && atoi(LLAMA_STATE_JOIN_READS) != 0) {
++            read_joined();
++            if (atoi(LLAMA_STATE_JOIN_READS) == 2) {
++                // test: the same bytes as with single reads
++                std::vector<uint8_t> one;
++                for (const auto & winfo : winfos) {
++                    one.resize(winfo.size);
++                    ggml_backend_tensor_get(winfo.tensor, one.data(), winfo.offset, winfo.size);
++                    GGML_ASSERT(memcmp(one.data(), base_ptr + winfo.data_offset, winfo.size) == 0 && "joined state read differs");
++                }
++                LLAMA_LOG_INFO("%s: %zu reads checked\n", __func__, winfos.size());
++            }
++            return;
++        }
++
+         std::vector<ggml_tensor *> tensors;
+         std::vector<size_t> offsets;
+         std::vector<size_t> sizes;
+@@ -3766,6 +3782,42 @@ private:
+         size_t offset;
+     };
+     std::vector<write_info> winfos;
++
++    // LLAMA_STATE_JOIN_READS=1 (2 also checks the bytes): the cells of a sequence in a cache that it shares with others lie in many short ranges, and each read
++    // from the device costs more than the bytes of a short gap. Read neighbouring ranges with the gaps between them, then pick.
++    void read_joined() {
++        constexpr size_t max_gap  =   64*1024;
++        constexpr size_t max_span = 1024*1024;
++
++        std::unique_ptr<uint8_t[]> buf;
++
++        for (size_t i = 0, next; i < winfos.size(); i = next) {
++            const auto & first = winfos[i];
++
++            size_t end = first.offset + first.size;
++            for (next = i + 1; next < winfos.size(); ++next) {
++                const auto & cur = winfos[next];
++                if (cur.tensor != first.tensor || cur.offset < end || cur.offset - end > max_gap ||
++                        cur.offset + cur.size - first.offset > max_span) {
++                    break;
++                }
++                end = cur.offset + cur.size;
++            }
++
++            if (next == i + 1) {
++                ggml_backend_tensor_get(first.tensor, base_ptr + first.data_offset, first.offset, first.size);
++                continue;
++            }
++
++            if (!buf) {
++                buf.reset(new uint8_t[max_span]);
++            }
++            ggml_backend_tensor_get(first.tensor, buf.get(), first.offset, end - first.offset);
++            for (size_t k = i; k < next; ++k) {
++                memcpy(base_ptr + winfos[k].data_offset, buf.get() + (winfos[k].offset - first.offset), winfos[k].size);
++            }
++        }
++    }
+ };
+ 
+ class llama_io_read_host : public llama_io_read_i {
+-- 
+2.56.1
