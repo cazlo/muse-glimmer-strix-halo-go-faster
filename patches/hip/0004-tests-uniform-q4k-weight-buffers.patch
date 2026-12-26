@@ -1,0 +1,2015 @@
+From 93f6d32d3088ca65921299b4cd86161f60db23f2 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:15:54 -0800
+Subject: [PATCH 4/5] tests: add uniform Q4_K weight-buffer cases and glimmer
+ Q4_K lifecycle test
+
+---
+ tests/CMakeLists.txt              |   12 +
+ tests/test-backend-ops/gemm.cpp   |   68 ++
+ tests/test-glimmer-hip-inject.cpp |  197 ++++
+ tests/test-glimmer-hip-inject.map |    9 +
+ tests/test-glimmer-q4k.cpp        | 1662 +++++++++++++++++++++++++++++
+ 5 files changed, 1948 insertions(+)
+ create mode 100644 tests/test-glimmer-hip-inject.cpp
+ create mode 100644 tests/test-glimmer-hip-inject.map
+ create mode 100644 tests/test-glimmer-q4k.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3c61e1c06..395d036f6 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -386,6 +386,18 @@ llama_build(test-backend-ops/main.cpp
+ llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+ unset(LLAMA_TEST_NAME)
+ llama_build(test-backend-allreduce.cpp LINK ggml)
++if (UNIX AND GGML_HIP)
++    add_library(test-glimmer-hip-inject SHARED test-glimmer-hip-inject.cpp)
++    target_link_libraries(test-glimmer-hip-inject PRIVATE ${CMAKE_DL_LIBS})
++    target_link_options(test-glimmer-hip-inject PRIVATE
++        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/test-glimmer-hip-inject.map")
++    set_target_properties(test-glimmer-hip-inject PROPERTIES
++        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
++
++    llama_build(test-glimmer-q4k.cpp LINK ggml Threads::Threads ${CMAKE_DL_LIBS})
++    target_include_directories(test-glimmer-q4k PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
++    add_dependencies(test-glimmer-q4k test-glimmer-hip-inject)
++endif()
+ 
+ # MoE cache internal ops and compute buffer borrowing
+ llama_build_and_test(test-moe-cache-ops.cpp)
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 293e7dd2c..914de8206 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -239,6 +239,55 @@ struct test_mul_mat : public test_case {
+     }
+ };
+ 
++// Uniform (or explicitly non-uniform fallback) Q4_K weights in a WEIGHTS-usage buffer, for
++// exercising private-layout uniform Q4_K paths and fallback controls.
++struct test_mul_mat_q4k_uniform : public test_mul_mat {
++    const bool uniform;
++
++    test_mul_mat_q4k_uniform(ggml_type type_b, int64_t m, int64_t n, int64_t k, bool uniform = true)
++        : test_mul_mat(GGML_TYPE_Q4_K, type_b, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, /*weights =*/ true),
++          uniform(uniform) {}
++
++    std::string vars() override {
++        return test_mul_mat::vars() + (uniform ? ",uniform_q4k=1" : ",uniform_q4k=0,fallback=1");
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type != GGML_TYPE_Q4_K || t->view_src != nullptr) {
++                init_tensor_uniform(t);
++                continue;
++            }
++            const int64_t nels = ggml_nelements(t);
++            std::vector<float> vals(nels);
++            std::mt19937 gen(static_cast<uint32_t>(m * 131 + n * 17 + k));
++            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++            for (int64_t i = 0; i < nels; ++i) {
++                vals[i] = dist(gen);
++            }
++            std::vector<uint8_t> dataq(ggml_row_size(GGML_TYPE_Q4_K, nels));
++            const int64_t blck_size = ggml_blck_size(GGML_TYPE_Q4_K);
++            ggml_quantize_chunk(GGML_TYPE_Q4_K, vals.data(), dataq.data(), 0, nels / blck_size, blck_size, nullptr);
++            for (size_t b = 0; b * 144 < dataq.size(); ++b) {
++                uint8_t * scales = dataq.data() + b * 144 + 4;
++                const uint8_t sc = scales[0] & 63u;
++                const uint8_t mn = scales[4] & 63u;
++                for (int i = 0; i < 4; ++i) {
++                    scales[i]     = sc | ((sc >> 4) << 6);
++                    scales[i + 4] = mn | ((mn >> 4) << 6);
++                    scales[i + 8] = (sc & 0xFu) | ((mn & 0xFu) << 4);
++                }
++            }
++            if (!uniform && dataq.size() >= 144) {
++                // Flip a single sub-block scale bit in the middle block to force non-uniform stock fallback.
++                const size_t mid = (dataq.size() / 144) / 2;
++                dataq[mid * 144 + 4 + 1] ^= 1u;
++            }
++            ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
++        }
++    }
++};
++
+ // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
+ struct test_mul_mat_compute_type : public test_mul_mat {
+     const ggml_type type_dst;
+@@ -1150,6 +1199,25 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+         }
+     }
+ 
++    // Uniform Q4_K weights in WEIGHTS-usage buffers across 1 to 17 rows:
++    // - Default-eligible shapes (M >= 2048, including odd M = 2049 and BF16 activations)
++    // - Small-M shapes (M <= 256, exercised with GGML_HIP_GLIMMER_Q4K_MIN_ROWS=1; fallback under default MIN_ROWS=2048)
++    // - Explicit non-uniform fallback controls (uniform_q4k=0,fallback=1 at M = 2048)
++    for (int n = 1; n <= 17; ++n) {
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_F32, 2048, n, 2048, true));
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_F32,  256, n, 2048, true));
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_F32,  255, n, 2048, true));
++    }
++    for (int n : { 1, 2, 3, 8, 9, 16, 17 }) {
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_F32,  2049, n, 2048, true));
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_BF16, 2048, n, 2048, true));
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_F32,   129, n, 4096, true));
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_BF16,  255, n, 2048, true));
++    }
++    for (int n : { 3, 8, 16 }) {
++        test_cases.emplace_back(new test_mul_mat_q4k_uniform(GGML_TYPE_F32,  2048, n, 2048, false));
++    }
++
+     // The SYCL backend picks between one and two output rows per subgroup by row count when there
+     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
+     // sides of that boundary, including an odd row count above it for the row-pair tail.
+diff --git a/tests/test-glimmer-hip-inject.cpp b/tests/test-glimmer-hip-inject.cpp
+new file mode 100644
+index 000000000..5589bcb7d
+--- /dev/null
++++ b/tests/test-glimmer-hip-inject.cpp
+@@ -0,0 +1,197 @@
++// Test-only HIP allocation & meminfo interposer for test-glimmer-q4k.
++// Loaded via dlopen(..., RTLD_NOW | RTLD_GLOBAL) before ggml_backend_load_all* so that
++// libggml-hip.so's hipMalloc@hip_4.2, hipFree@hip_4.2, and hipMemGetInfo@hip_4.2 calls
++// route through this library for deterministic OOM, meminfo-failure, and leak verification.
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <dlfcn.h>
++#include <link.h>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++
++struct test_glimmer_hip_inject_state {
++    std::atomic<uint64_t> fail_malloc_size{0};
++    std::atomic<uint64_t> fail_malloc_non_oom_size{0};
++    std::atomic<int>      fail_malloc_non_oom_err{0};
++    std::atomic<int>      fail_meminfo_err{0};
++    std::atomic<uint64_t> fake_free_mem{0};
++
++    std::atomic<uint64_t> malloc_oom_fired{0};
++    std::atomic<uint64_t> malloc_non_oom_fired{0};
++    std::atomic<uint64_t> meminfo_fail_fired{0};
++    std::atomic<int64_t>  live_bytes{0};
++    std::atomic<int64_t>  live_allocs{0};
++};
++
++static test_glimmer_hip_inject_state g_state;
++
++using hipMalloc_fn     = int (*)(void **, size_t);
++using hipFree_fn       = int (*)(void *);
++using hipMemGetInfo_fn = int (*)(size_t *, size_t *);
++
++static std::mutex g_alloc_mutex;
++static std::unordered_map<void *, size_t> g_alloc_sizes;
++
++static std::string find_loaded_amdhip_path() {
++    std::string found;
++    dl_iterate_phdr([](struct dl_phdr_info * info, size_t, void * data) -> int {
++        if (info != nullptr && info->dlpi_name != nullptr && std::strstr(info->dlpi_name, "libamdhip64.so") != nullptr) {
++            *static_cast<std::string *>(data) = info->dlpi_name;
++            return 1;
++        }
++        return 0;
++    }, &found);
++    return found;
++}
++
++static void * resolve_hip_sym(const char * name) {
++    void * sym = dlvsym(RTLD_NEXT, name, "hip_4.2");
++    if (sym != nullptr) {
++        return sym;
++    }
++    sym = dlsym(RTLD_NEXT, name);
++    if (sym != nullptr) {
++        return sym;
++    }
++    const std::string hip_path = find_loaded_amdhip_path();
++    void * h = nullptr;
++    if (!hip_path.empty()) {
++        h = dlopen(hip_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
++    }
++    if (h == nullptr) {
++        h = dlopen("libamdhip64.so.7", RTLD_LAZY | RTLD_NOLOAD);
++    }
++    if (h == nullptr) {
++        h = dlopen("libamdhip64.so.6", RTLD_LAZY | RTLD_NOLOAD);
++    }
++    if (h == nullptr) {
++        h = dlopen("libamdhip64.so", RTLD_LAZY);
++    }
++    if (h != nullptr) {
++        sym = dlvsym(h, name, "hip_4.2");
++        if (sym == nullptr) {
++            sym = dlsym(h, name);
++        }
++    }
++    return sym;
++}
++
++static hipMalloc_fn get_real_hipMalloc() {
++    static hipMalloc_fn fn = reinterpret_cast<hipMalloc_fn>(resolve_hip_sym("hipMalloc"));
++    return fn;
++}
++
++static hipFree_fn get_real_hipFree() {
++    static hipFree_fn fn = reinterpret_cast<hipFree_fn>(resolve_hip_sym("hipFree"));
++    return fn;
++}
++
++static hipMemGetInfo_fn get_real_hipMemGetInfo() {
++    static hipMemGetInfo_fn fn = reinterpret_cast<hipMemGetInfo_fn>(resolve_hip_sym("hipMemGetInfo"));
++    return fn;
++}
++
++extern "C" {
++
++test_glimmer_hip_inject_state * test_glimmer_hip_inject_get_state();
++int hipMalloc(void ** ptr, size_t size);
++int hipFree(void * ptr);
++int hipMemGetInfo(size_t * free_bytes, size_t * total_bytes);
++
++test_glimmer_hip_inject_state * test_glimmer_hip_inject_get_state() {
++    return &g_state;
++}
++
++int hipMalloc(void ** ptr, size_t size) {
++    hipMalloc_fn real_fn = get_real_hipMalloc();
++    if (real_fn == nullptr) {
++        return 1; // hipErrorInvalidValue
++    }
++
++    const uint64_t oom_sz = g_state.fail_malloc_size.load(std::memory_order_acquire);
++    if (oom_sz != 0 && size == static_cast<size_t>(oom_sz)) {
++        g_state.fail_malloc_size.store(0, std::memory_order_release);
++        g_state.malloc_oom_fired.fetch_add(1, std::memory_order_relaxed);
++        // Trigger a real ROCm hipMalloc failure so HIP's real per-thread error state is set to hipErrorMemoryAllocation.
++        void * dummy = nullptr;
++        int rc = real_fn(&dummy, static_cast<size_t>(1ULL << 50));
++        if (ptr != nullptr) {
++            *ptr = nullptr;
++        }
++        return rc != 0 ? rc : 2; // hipErrorMemoryAllocation
++    }
++
++    const uint64_t non_oom_sz = g_state.fail_malloc_non_oom_size.load(std::memory_order_acquire);
++    if (non_oom_sz != 0 && size == static_cast<size_t>(non_oom_sz)) {
++        const int want_err = g_state.fail_malloc_non_oom_err.load(std::memory_order_acquire);
++        g_state.fail_malloc_non_oom_size.store(0, std::memory_order_release);
++        g_state.malloc_non_oom_fired.fetch_add(1, std::memory_order_relaxed);
++        // Trigger a real hipErrorInvalidValue inside ROCm runtime.
++        int rc = real_fn(nullptr, 16);
++        if (ptr != nullptr) {
++            *ptr = nullptr;
++        }
++        return want_err != 0 ? want_err : (rc != 0 ? rc : 1);
++    }
++
++    int rc = real_fn(ptr, size);
++    if (rc == 0 && ptr != nullptr && *ptr != nullptr) {
++        std::lock_guard<std::mutex> lock(g_alloc_mutex);
++        g_alloc_sizes[*ptr] = size;
++        g_state.live_bytes.fetch_add(static_cast<int64_t>(size), std::memory_order_relaxed);
++        g_state.live_allocs.fetch_add(1, std::memory_order_relaxed);
++    }
++    return rc;
++}
++
++int hipFree(void * ptr) {
++    hipFree_fn real_fn = get_real_hipFree();
++    if (real_fn == nullptr) {
++        return 1;
++    }
++    if (ptr != nullptr) {
++        std::lock_guard<std::mutex> lock(g_alloc_mutex);
++        auto it = g_alloc_sizes.find(ptr);
++        if (it != g_alloc_sizes.end()) {
++            g_state.live_bytes.fetch_sub(static_cast<int64_t>(it->second), std::memory_order_relaxed);
++            g_state.live_allocs.fetch_sub(1, std::memory_order_relaxed);
++            g_alloc_sizes.erase(it);
++        }
++    }
++    return real_fn(ptr);
++}
++
++int hipMemGetInfo(size_t * free_bytes, size_t * total_bytes) {
++    hipMemGetInfo_fn real_fn = get_real_hipMemGetInfo();
++    if (real_fn == nullptr) {
++        return 1;
++    }
++
++    const int inj_err = g_state.fail_meminfo_err.load(std::memory_order_acquire);
++    if (inj_err != 0) {
++        g_state.meminfo_fail_fired.fetch_add(1, std::memory_order_relaxed);
++        return inj_err;
++    }
++
++    int rc = real_fn(free_bytes, total_bytes);
++    if (rc == 0 && free_bytes != nullptr) {
++        const uint64_t fake_free = g_state.fake_free_mem.load(std::memory_order_acquire);
++        if (fake_free != 0) {
++            *free_bytes = static_cast<size_t>(fake_free);
++            if (total_bytes != nullptr && *total_bytes < *free_bytes) {
++                *total_bytes = *free_bytes;
++            }
++        }
++    }
++    return rc;
++}
++
++} // extern "C"
+diff --git a/tests/test-glimmer-hip-inject.map b/tests/test-glimmer-hip-inject.map
+new file mode 100644
+index 000000000..a343bfb80
+--- /dev/null
++++ b/tests/test-glimmer-hip-inject.map
+@@ -0,0 +1,9 @@
++hip_4.2 {
++    global:
++        hipMalloc;
++        hipFree;
++        hipMemGetInfo;
++        test_glimmer_hip_inject_get_state;
++    local:
++        *;
++};
+diff --git a/tests/test-glimmer-q4k.cpp b/tests/test-glimmer-q4k.cpp
+new file mode 100644
+index 000000000..33817b389
+--- /dev/null
++++ b/tests/test-glimmer-q4k.cpp
+@@ -0,0 +1,1662 @@
++// Lifecycle, round-trip, invalidation, HIP graph recapture/replay, concurrency, OOM,
++// stride-alignment, per-shape dispatch, and leak tests for the private-layout uniform Q4_K HIP path.
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-impl.h"
++#include "ggml-quants.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dlfcn.h>
++#include <map>
++#include <random>
++#include <sstream>
++#include <string>
++#include <sys/wait.h>
++#include <thread>
++#include <tuple>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++struct test_glimmer_hip_inject_state {
++    std::atomic<uint64_t> fail_malloc_size{0};
++    std::atomic<uint64_t> fail_malloc_non_oom_size{0};
++    std::atomic<int>      fail_malloc_non_oom_err{0};
++    std::atomic<int>      fail_meminfo_err{0};
++    std::atomic<uint64_t> fake_free_mem{0};
++
++    std::atomic<uint64_t> malloc_oom_fired{0};
++    std::atomic<uint64_t> malloc_non_oom_fired{0};
++    std::atomic<uint64_t> meminfo_fail_fired{0};
++    std::atomic<int64_t>  live_bytes{0};
++    std::atomic<int64_t>  live_allocs{0};
++};
++
++using test_hook_fn = void (*)(void *);
++using set_test_hooks_fn = void (*)(test_hook_fn, void *, test_hook_fn, void *);
++using dispatched_count_fn = uint64_t (*)(void);
++
++static test_glimmer_hip_inject_state * g_hip_inject      = nullptr;
++static set_test_hooks_fn               g_set_test_hooks  = nullptr;
++static dispatched_count_fn             g_dispatched_fn   = nullptr;
++static std::string                     g_self_exe;
++static std::string                     g_backend_dir;
++static bool                            g_allow_prod_malloc_swallow = false;
++
++constexpr int kRowGroup = 128;
++
++struct packed_layout {
++    int64_t nrows       = 0;
++    int64_t nunits      = 0;
++    int64_t nrows_pad   = 0;
++    size_t  qs_offset   = 0;
++    size_t  meta_offset = 0;
++    size_t  nbytes      = 0;
++};
++
++static packed_layout make_layout(int64_t ne00, int64_t ne01) {
++    packed_layout l;
++    l.nrows       = ne01;
++    l.nunits      = ne00 / QK_K;
++    l.nrows_pad   = (ne01 + kRowGroup - 1) / kRowGroup * kRowGroup;
++    l.qs_offset   = 0;
++    l.meta_offset = static_cast<size_t>(l.nrows_pad) * static_cast<size_t>(l.nunits) * 128u;
++    l.nbytes      = l.meta_offset + static_cast<size_t>(l.nrows_pad) * static_cast<size_t>(l.nunits) * 8u;
++    return l;
++}
++
++static size_t block_index(const packed_layout & l, int64_t row, int64_t g) {
++    return (static_cast<size_t>(row / kRowGroup) * static_cast<size_t>(l.nunits) + static_cast<size_t>(g)) * kRowGroup
++        + static_cast<size_t>(row % kRowGroup);
++}
++
++static bool host_block_is_uniform(const block_q4_K & b) {
++    uint32_t w0 = 0, w1 = 0, w2 = 0;
++    std::memcpy(&w0, b.scales + 0, 4);
++    std::memcpy(&w1, b.scales + 4, 4);
++    std::memcpy(&w2, b.scales + 8, 4);
++    const uint32_t s    = w0 & 63u;
++    const uint32_t m    = w1 & 63u;
++    const uint32_t exp0 = (s | ((s >> 4) << 6)) * 0x01010101u;
++    const uint32_t exp1 = (m | ((m >> 4) << 6)) * 0x01010101u;
++    const uint32_t exp2 = ((s & 15u) | ((m & 15u) << 4)) * 0x01010101u;
++    return w0 == exp0 && w1 == exp1 && w2 == exp2;
++}
++
++static void set_uniform_scales(block_q4_K & b, uint8_t sc, uint8_t mn) {
++    sc &= 63u;
++    mn &= 63u;
++    for (int i = 0; i < 4; ++i) {
++        b.scales[i]     = static_cast<uint8_t>(sc | ((sc >> 4) << 6));
++        b.scales[i + 4] = static_cast<uint8_t>(mn | ((mn >> 4) << 6));
++        b.scales[i + 8] = static_cast<uint8_t>((sc & 0xFu) | ((mn & 0xFu) << 4));
++    }
++}
++
++static void host_pack_uniform(const block_q4_K * blocks, int64_t K, int64_t M, std::vector<uint8_t> & packed, packed_layout & l) {
++    l = make_layout(K, M);
++    packed.assign(l.nbytes, 0);
++    for (int64_t row = 0; row < M; ++row) {
++        for (int64_t g = 0; g < l.nunits; ++g) {
++            const block_q4_K & blk = blocks[row * l.nunits + g];
++            const size_t bidx = block_index(l, row, g);
++            std::memcpy(packed.data() + l.qs_offset + bidx * 128u, blk.qs, 128u);
++            const float sb[2] = {
++                ggml_fp16_to_fp32(blk.d) * static_cast<float>(blk.scales[0] & 63u),
++                -ggml_fp16_to_fp32(blk.dmin) * static_cast<float>(blk.scales[4] & 63u),
++            };
++            std::memcpy(packed.data() + l.meta_offset + bidx * 8u, sb, sizeof(sb));
++        }
++    }
++}
++
++static void host_decode_block(const uint8_t * packed, const packed_layout & l, int64_t row, int64_t g, float * out) {
++    const size_t bidx = block_index(l, row, g);
++    const uint8_t * qs = packed + l.qs_offset + bidx * 128u;
++    float sb[2];
++    std::memcpy(sb, packed + l.meta_offset + bidx * 8u, sizeof(sb));
++    for (int j = 0; j < 4; ++j) {
++        for (int i = 0; i < 32; ++i) {
++            out[64 * j + i]      = sb[0] * static_cast<float>(qs[32 * j + i] & 0xFu) + sb[1];
++            out[64 * j + 32 + i] = sb[0] * static_cast<float>(qs[32 * j + i] >> 4)   + sb[1];
++        }
++    }
++}
++
++static std::vector<block_q4_K> make_uniform_q4k(int64_t M, int64_t K, uint32_t seed, bool exact_pow2 = false) {
++    const int64_t G = K / QK_K;
++    std::vector<block_q4_K> out(static_cast<size_t>(M * G));
++    std::mt19937 rng(seed);
++    std::uniform_int_distribution<int> sc_dist(1, 63);
++    std::uniform_int_distribution<int> byte_dist(0, 255);
++    std::uniform_real_distribution<float> f_dist(0.01f, 0.25f);
++    const float pow2_scales[4] = { 0.0625f, 0.125f, 0.25f, 0.5f };
++
++    for (size_t i = 0; i < out.size(); ++i) {
++        block_q4_K & b = out[i];
++        const float d    = exact_pow2 ? pow2_scales[rng() & 3u] : f_dist(rng);
++        const float dmin = exact_pow2 ? pow2_scales[rng() & 3u] : f_dist(rng);
++        b.d    = ggml_fp32_to_fp16(d);
++        b.dmin = ggml_fp32_to_fp16(dmin);
++        set_uniform_scales(b, static_cast<uint8_t>(sc_dist(rng)), static_cast<uint8_t>(sc_dist(rng)));
++        for (int j = 0; j < QK_K / 2; ++j) {
++            b.qs[j] = static_cast<uint8_t>(byte_dist(rng));
++        }
++    }
++    return out;
++}
++
++static std::vector<float> make_activations(int64_t K, int64_t N, uint32_t seed) {
++    std::vector<float> x(static_cast<size_t>(K * N));
++    std::mt19937 rng(seed);
++    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++    for (float & v : x) {
++        v = dist(rng);
++    }
++    return x;
++}
++
++static std::vector<float> cpu_ref_mul_mat(const block_q4_K * W, const float * X, int64_t M, int64_t K, int64_t N) {
++    const auto to_float = ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float;
++    std::vector<float> row_f(static_cast<size_t>(K));
++    std::vector<float> dst(static_cast<size_t>(M * N), 0.0f);
++    const int64_t G = K / QK_K;
++    for (int64_t r = 0; r < M; ++r) {
++        to_float(W + r * G, row_f.data(), K);
++        for (int64_t c = 0; c < N; ++c) {
++            double acc = 0.0;
++            const float * xc = X + c * K;
++            for (int64_t k = 0; k < K; ++k) {
++                acc += static_cast<double>(row_f[static_cast<size_t>(k)]) * static_cast<double>(xc[k]);
++            }
++            dst[static_cast<size_t>(c * M + r)] = static_cast<float>(acc);
++        }
++    }
++    return dst;
++}
++
++static float rel_rms_err(const std::vector<float> & got, const std::vector<float> & ref, float * out_max_abs = nullptr) {
++    double num = 0.0;
++    double den = 0.0;
++    float max_abs = 0.0f;
++    for (size_t i = 0; i < got.size(); ++i) {
++        if (!std::isfinite(got[i])) {
++            return 1e9f;
++        }
++        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
++        num += d * d;
++        den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
++        max_abs = std::max(max_abs, static_cast<float>(std::fabs(d)));
++    }
++    if (out_max_abs) {
++        *out_max_abs = max_abs;
++    }
++    if (den == 0.0) {
++        return std::sqrt(static_cast<float>(num / std::max<size_t>(1, got.size())));
++    }
++    return static_cast<float>(std::sqrt(num / den));
++}
++
++struct glimmer_stats {
++    uint64_t dispatched        = 0;
++    uint64_t tensors_packed    = 0;
++    uint64_t packed_bytes_cur  = 0;
++    uint64_t packed_bytes_peak = 0;
++    uint64_t packed_bytes_tot  = 0;
++    uint64_t invalidations     = 0;
++    uint64_t refused_disabled  = 0;
++    uint64_t refused_device    = 0;
++    uint64_t refused_type      = 0;
++    uint64_t refused_shape     = 0;
++    uint64_t refused_view      = 0;
++    uint64_t refused_cols      = 0;
++    uint64_t refused_nonunif   = 0;
++    uint64_t refused_oom       = 0;
++    uint64_t refused_graph     = 0;
++    bool     parsed            = false;
++    std::map<std::tuple<int64_t, int64_t, int64_t>, uint64_t> by_shape;
++};
++
++static glimmer_stats parse_stats_text(const std::string & text) {
++    glimmer_stats s;
++    const size_t pos = text.rfind("ggml_glimmer_q4k_stats:");
++    if (pos == std::string::npos) {
++        return s;
++    }
++    const char * line = text.c_str() + pos;
++    int matched = std::sscanf(line,
++        "ggml_glimmer_q4k_stats: dispatched=%lu tensors_packed=%lu packed_bytes_cur=%lu packed_bytes_peak=%lu "
++        "packed_bytes_total=%lu invalidations=%lu refused_disabled=%lu refused_device=%lu refused_type=%lu "
++        "refused_shape=%lu refused_view=%lu refused_cols=%lu refused_nonuniform=%lu refused_oom=%lu refused_graph=%lu",
++        &s.dispatched, &s.tensors_packed, &s.packed_bytes_cur, &s.packed_bytes_peak,
++        &s.packed_bytes_tot, &s.invalidations, &s.refused_disabled, &s.refused_device, &s.refused_type,
++        &s.refused_shape, &s.refused_view, &s.refused_cols, &s.refused_nonunif, &s.refused_oom, &s.refused_graph);
++    s.parsed = (matched == 15);
++
++    std::istringstream iss(text.substr(pos));
++    std::string ln;
++    while (std::getline(iss, ln)) {
++        long m = 0, n = 0, k = 0;
++        unsigned long cnt = 0;
++        if (std::sscanf(ln.c_str(), "ggml_glimmer_q4k_shape: M=%ld N=%ld K=%ld dispatched=%lu", &m, &n, &k, &cnt) == 4) {
++            s.by_shape[{m, n, k}] = cnt;
++        }
++    }
++    return s;
++}
++
++static glimmer_stats stats_delta(const glimmer_stats & after, const glimmer_stats & before) {
++    glimmer_stats d;
++    d.parsed            = after.parsed;
++    d.dispatched        = after.dispatched - before.dispatched;
++    d.tensors_packed    = after.tensors_packed - before.tensors_packed;
++    d.packed_bytes_cur  = after.packed_bytes_cur;
++    d.packed_bytes_peak = after.packed_bytes_peak;
++    d.packed_bytes_tot  = after.packed_bytes_tot - before.packed_bytes_tot;
++    d.invalidations     = after.invalidations - before.invalidations;
++    d.refused_disabled  = after.refused_disabled - before.refused_disabled;
++    d.refused_device    = after.refused_device - before.refused_device;
++    d.refused_type      = after.refused_type - before.refused_type;
++    d.refused_shape     = after.refused_shape - before.refused_shape;
++    d.refused_view      = after.refused_view - before.refused_view;
++    d.refused_cols      = after.refused_cols - before.refused_cols;
++    d.refused_nonunif   = after.refused_nonunif - before.refused_nonunif;
++    d.refused_oom       = after.refused_oom - before.refused_oom;
++    d.refused_graph     = after.refused_graph - before.refused_graph;
++    for (const auto & kv : after.by_shape) {
++        auto it = before.by_shape.find(kv.first);
++        const uint64_t prev_v = it == before.by_shape.end() ? 0 : it->second;
++        if (kv.second > prev_v) {
++            d.by_shape[kv.first] = kv.second - prev_v;
++        }
++    }
++    return d;
++}
++
++static glimmer_stats free_backend_and_read_stats(ggml_backend_t backend) {
++    setenv("GGML_HIP_GLIMMER_Q4K_STATS", "1", 1);
++    std::fflush(stderr);
++    int pipefd[2];
++    if (pipe(pipefd) != 0) {
++        ggml_backend_free(backend);
++        return {};
++    }
++    const int saved_stderr = dup(STDERR_FILENO);
++    dup2(pipefd[1], STDERR_FILENO);
++    close(pipefd[1]);
++
++    ggml_backend_free(backend);
++    std::fflush(stderr);
++
++    dup2(saved_stderr, STDERR_FILENO);
++    close(saved_stderr);
++
++    std::string captured;
++    char buf[1024];
++    ssize_t n = 0;
++    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
++        captured.append(buf, static_cast<size_t>(n));
++    }
++    close(pipefd[0]);
++    return parse_stats_text(captured);
++}
++
++// Read cumulative stats snapshot without destroying an active backend (by creating/freeing a helper backend).
++static glimmer_stats read_stats_snapshot() {
++    ggml_backend_reg_t reg = ggml_backend_reg_by_name("ROCm");
++    ggml_backend_t tmp = ggml_backend_dev_init(ggml_backend_reg_dev_get(reg, 0), nullptr);
++    return free_backend_and_read_stats(tmp);
++}
++
++static ggml_backend_t create_rocm_backend() {
++    ggml_backend_reg_t reg = ggml_backend_reg_by_name("ROCm");
++    if (!reg || ggml_backend_reg_dev_count(reg) == 0) {
++        std::fprintf(stderr, "ERROR: ROCm backend/device not found\n");
++        std::exit(1);
++    }
++    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (!backend) {
++        std::fprintf(stderr, "ERROR: failed to initialize ROCm backend\n");
++        std::exit(1);
++    }
++    return backend;
++}
++
++#define CHECK(cond, msg, ...) do { \
++    if (!(cond)) { \
++        std::fprintf(stderr, "FAIL [%s:%d]: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
++        std::exit(1); \
++    } \
++} while (0)
++
++struct simple_mulmat_ctx {
++    ggml_context * ctx_w = nullptr;
++    ggml_context * ctx_c = nullptr;
++    ggml_backend_buffer_t buf_w = nullptr;
++    ggml_backend_buffer_t buf_c = nullptr;
++    ggml_tensor * W = nullptr;
++    ggml_tensor * X = nullptr;
++    ggml_tensor * Y = nullptr;
++    ggml_cgraph * gf = nullptr;
++
++    void init(ggml_backend_t backend, int64_t M, int64_t K, int64_t N, bool weight_usage = true, bool is_view = false, int64_t view_row_off = 0) {
++        ggml_init_params pw = { ggml_tensor_overhead() * 16, nullptr, true };
++        ggml_init_params pc = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
++        ctx_w = ggml_init(pw);
++        ctx_c = ggml_init(pc);
++        const int64_t M_alloc = is_view ? M + view_row_off + 16 : M;
++        ggml_tensor * W_base = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q4_K, K, M_alloc);
++        buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
++        CHECK(buf_w != nullptr, "alloc buf_w failed");
++        if (weight_usage) {
++            ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        }
++        W = is_view ? ggml_view_2d(ctx_c, W_base, K, M, W_base->nb[1], static_cast<size_t>(view_row_off) * W_base->nb[1]) : W_base;
++        X = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K, N);
++        Y = ggml_mul_mat(ctx_c, W, X);
++        buf_c = ggml_backend_alloc_ctx_tensors(ctx_c, backend);
++        CHECK(buf_c != nullptr, "alloc buf_c failed");
++        gf = ggml_new_graph(ctx_c);
++        ggml_build_forward_expand(gf, Y);
++    }
++
++    std::vector<float> run(ggml_backend_t backend, const float * x_data, int64_t M, int64_t K, int64_t N) {
++        ggml_backend_tensor_set(X, x_data, 0, static_cast<size_t>(K * N) * sizeof(float));
++        CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "graph_compute failed");
++        ggml_backend_synchronize(backend);
++        std::vector<float> out(static_cast<size_t>(M * N));
++        ggml_backend_tensor_get(Y, out.data(), 0, out.size() * sizeof(float));
++        return out;
++    }
++
++    void free_all() {
++        if (buf_c) { ggml_backend_buffer_free(buf_c); buf_c = nullptr; }
++        if (buf_w) { ggml_backend_buffer_free(buf_w); buf_w = nullptr; }
++        if (ctx_c) { ggml_free(ctx_c); ctx_c = nullptr; }
++        if (ctx_w) { ggml_free(ctx_w); ctx_w = nullptr; }
++    }
++};
++
++// Test 1: Host layout + decode bit-exact against dequantize_row_q4_K, and 3-word uniform check exhaustive bit-flip.
++static void test_host_roundtrip_and_uniform_check() {
++    const auto to_float = ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float;
++    for (int64_t M : { int64_t(1), int64_t(17), int64_t(127), int64_t(129), int64_t(255) }) {
++        const int64_t K = 2048;
++        const int64_t G = K / QK_K;
++        auto blocks = make_uniform_q4k(M, K, static_cast<uint32_t>(100 + M));
++        for (int64_t i = 0; i < std::min<int64_t>(M * G, 64); ++i) {
++            set_uniform_scales(blocks[static_cast<size_t>(i)], static_cast<uint8_t>(i), static_cast<uint8_t>(63 - i));
++        }
++
++        std::vector<uint8_t> packed;
++        packed_layout layout;
++        host_pack_uniform(blocks.data(), K, M, packed, layout);
++
++        std::vector<float> ref_row(static_cast<size_t>(K));
++        float dec_blk[QK_K];
++        for (int64_t row = 0; row < M; ++row) {
++            to_float(blocks.data() + row * G, ref_row.data(), K);
++            for (int64_t g = 0; g < G; ++g) {
++                CHECK(host_block_is_uniform(blocks[static_cast<size_t>(row * G + g)]), "uniform block rejected");
++                host_decode_block(packed.data(), layout, row, g, dec_blk);
++                CHECK(std::memcmp(dec_blk, ref_row.data() + g * QK_K, QK_K * sizeof(float)) == 0,
++                      "host round-trip mismatch at M=%ld row=%ld g=%ld", (long)M, (long)row, (long)g);
++            }
++        }
++        for (int64_t row = M; row < layout.nrows_pad; ++row) {
++            for (int64_t g = 0; g < G; ++g) {
++                host_decode_block(packed.data(), layout, row, g, dec_blk);
++                for (int i = 0; i < QK_K; ++i) {
++                    CHECK(dec_blk[i] == 0.0f, "non-zero padding row=%ld g=%ld i=%d", (long)row, (long)g, i);
++                }
++            }
++        }
++    }
++
++    block_q4_K base = {};
++    base.d = ggml_fp32_to_fp16(0.25f);
++    base.dmin = ggml_fp32_to_fp16(0.125f);
++    for (uint8_t sc : { uint8_t(0), uint8_t(1), uint8_t(15), uint8_t(16), uint8_t(42), uint8_t(63) }) {
++        for (uint8_t mn : { uint8_t(0), uint8_t(7), uint8_t(31), uint8_t(63) }) {
++            set_uniform_scales(base, sc, mn);
++            CHECK(host_block_is_uniform(base), "valid uniform (%u,%u) rejected", sc, mn);
++            for (int byte_i = 0; byte_i < 12; ++byte_i) {
++                for (int bit = 0; bit < 8; ++bit) {
++                    block_q4_K bad = base;
++                    bad.scales[byte_i] ^= static_cast<uint8_t>(1u << bit);
++                    CHECK(!host_block_is_uniform(bad), "bit flip byte=%d bit=%d not rejected", byte_i, bit);
++                }
++            }
++        }
++    }
++    std::printf("[PASS] test_host_roundtrip_and_uniform_check\n");
++}
++
++// Test 2: GPU end-to-end bit-exact round-trip of EVERY value (M=129, K=2048 = 264,192 values) against dequantize_row_q4_K.
++static glimmer_stats test_gpu_roundtrip_every_value(const glimmer_stats & prev) {
++    const int64_t M = 129;
++    const int64_t K = 2048;
++    const int64_t N = 16;
++    const int64_t G = K / QK_K;
++
++    auto blocks = make_uniform_q4k(M, K, 2026, /*exact_pow2 =*/ true);
++    const auto to_float = ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float;
++    std::vector<float> ref_matrix(static_cast<size_t>(M * K));
++    for (int64_t r = 0; r < M; ++r) {
++        to_float(blocks.data() + r * G, ref_matrix.data() + r * K, K);
++    }
++
++    ggml_backend_t backend = create_rocm_backend();
++    simple_mulmat_ctx mm;
++    mm.init(backend, M, K, N, true);
++    ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++
++    std::vector<float> x_probe(static_cast<size_t>(K * N), 0.0f);
++    for (int64_t k0 = 0; k0 < K; k0 += N) {
++        std::fill(x_probe.begin(), x_probe.end(), 0.0f);
++        for (int64_t c = 0; c < N; ++c) {
++            x_probe[static_cast<size_t>(c * K + k0 + c)] = 127.0f;
++        }
++        auto y = mm.run(backend, x_probe.data(), M, K, N);
++        for (int64_t c = 0; c < N; ++c) {
++            const int64_t k = k0 + c;
++            for (int64_t r = 0; r < M; ++r) {
++                const float got = y[static_cast<size_t>(c * M + r)];
++                const float expected = 127.0f * ref_matrix[static_cast<size_t>(r * K + k)];
++                CHECK(got == expected, "GPU round-trip mismatch at row=%ld col=%ld: got=%g expected=%g",
++                      (long)r, (long)k, got, expected);
++            }
++        }
++    }
++
++    mm.free_all();
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(after.parsed, "failed to parse stats");
++    CHECK(d.tensors_packed == 1, "expected 1 tensor packed, got %lu", d.tensors_packed);
++    CHECK(d.dispatched >= 2, "expected dispatches >= 2, got %lu", d.dispatched);
++    CHECK(d.by_shape.count({M, N, K}) && d.by_shape.at({M, N, K}) >= 2, "missing per-shape dispatch for (129,16,2048)");
++    CHECK(after.packed_bytes_cur == 0, "leak: packed_bytes_cur=%lu", after.packed_bytes_cur);
++    std::printf("[PASS] test_gpu_roundtrip_every_value (264,192 values bit-exact, shape dispatched=%lu)\n",
++                d.by_shape.at({M, N, K}));
++    return after;
++}
++
++// Test 3: One uneven block refuses (both last block scale flip and first block min flip).
++static glimmer_stats test_one_uneven_block_refuses(const glimmer_stats & prev) {
++    const int64_t M = 129, K = 2048, N = 8;
++    auto x = make_activations(K, N, 301);
++
++    ggml_backend_t backend = create_rocm_backend();
++
++    for (int which = 0; which < 2; ++which) {
++        auto blocks = make_uniform_q4k(M, K, 300 + which);
++        if (which == 0) {
++            blocks.back().scales[1] ^= 1u;
++        } else {
++            blocks.front().scales[6] ^= 1u;
++        }
++        auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        auto got = mm.run(backend, x.data(), M, K, N);
++        const float err = rel_rms_err(got, ref);
++        CHECK(err < 1e-2f, "uneven block fallback error too high: %g", err);
++        mm.free_all();
++    }
++
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.dispatched == 0, "uneven block should not dispatch, got %lu", d.dispatched);
++    CHECK(d.tensors_packed == 0, "uneven block should not pack, got %lu", d.tensors_packed);
++    CHECK(d.refused_nonunif == 2, "expected refused_nonuniform==2, got %lu", d.refused_nonunif);
++    CHECK(after.packed_bytes_cur == 0, "leak: packed_bytes_cur=%lu", after.packed_bytes_cur);
++    std::printf("[PASS] test_one_uneven_block_refuses (refused_nonuniform=%lu)\n", d.refused_nonunif);
++    return after;
++}
++
++// Test 4: Odd row counts (1, 17, 127, 129, 255, 257) across N = 1, 2, 3, 8, 9, 16, 17.
++// Also verifies Finding 3 (N=17 prefill does NOT pack) and Finding 5 (per-shape dispatch proof).
++static glimmer_stats test_odd_row_counts_and_per_shape(const glimmer_stats & prev) {
++    const int64_t K = 2048;
++    ggml_backend_t backend = create_rocm_backend();
++
++    uint64_t expected_dispatches = 0;
++    uint64_t expected_col_refusals = 0;
++    uint64_t expected_packs = 0;
++
++    for (int64_t M : { int64_t(1), int64_t(17), int64_t(127), int64_t(129), int64_t(255), int64_t(257) }) {
++        auto blocks = make_uniform_q4k(M, K, static_cast<uint32_t>(400 + M));
++        auto x17 = make_activations(K, 17, static_cast<uint32_t>(500 + M));
++        auto ref17 = cpu_ref_mul_mat(blocks.data(), x17.data(), M, K, 17);
++
++        std::vector<float> col0_at_n3;
++        for (int64_t N : { int64_t(1), int64_t(2), int64_t(3), int64_t(8), int64_t(9), int64_t(16), int64_t(17) }) {
++            simple_mulmat_ctx mm;
++            mm.init(backend, M, K, N, true);
++            ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++            auto got = mm.run(backend, x17.data(), M, K, N);
++            std::vector<float> ref_n(ref17.begin(), ref17.begin() + static_cast<size_t>(M * N));
++            const float err = rel_rms_err(got, ref_n);
++            CHECK(err < 2e-2f, "odd M=%ld N=%ld err=%g", (long)M, (long)N, err);
++
++            if (N >= 3 && N <= 16) {
++                expected_dispatches++;
++                expected_packs++;
++                if (N == 3) {
++                    col0_at_n3.assign(got.begin(), got.begin() + static_cast<size_t>(M));
++                } else {
++                    CHECK(std::memcmp(got.data(), col0_at_n3.data(), static_cast<size_t>(M) * sizeof(float)) == 0,
++                          "width invariance violated for M=%ld N=%ld vs N=3", (long)M, (long)N);
++                }
++            } else {
++                expected_col_refusals++;
++            }
++            mm.free_all();
++        }
++    }
++
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.dispatched == expected_dispatches, "expected %lu dispatches, got %lu", expected_dispatches, d.dispatched);
++    CHECK(d.tensors_packed == expected_packs, "expected %lu packs (N=1,2,17 must not pack), got %lu", expected_packs, d.tensors_packed);
++    CHECK(d.refused_cols == expected_col_refusals, "expected %lu col refusals, got %lu", expected_col_refusals, d.refused_cols);
++    for (int64_t M : { int64_t(1), int64_t(17), int64_t(127), int64_t(129), int64_t(255), int64_t(257) }) {
++        for (int64_t N : { int64_t(3), int64_t(8), int64_t(9), int64_t(16) }) {
++            CHECK(d.by_shape.count({M, N, K}) && d.by_shape.at({M, N, K}) == 1,
++                  "expected per-shape dispatch==1 for M=%ld N=%ld K=%ld", (long)M, (long)N, (long)K);
++        }
++    }
++    CHECK(after.packed_bytes_cur == 0, "leak: packed_bytes_cur=%lu", after.packed_bytes_cur);
++    std::printf("[PASS] test_odd_row_counts_and_per_shape (dispatched=%lu, packed=%lu, refused_cols=%lu, 24 shapes proved)\n",
++                d.dispatched, d.tensors_packed, d.refused_cols);
++    return after;
++}
++
++// Test 5: Views and misaligned src1 stride refuse cleanly (Findings 4 and 5).
++static glimmer_stats test_views_and_misaligned_src1_refuse(const glimmer_stats & prev) {
++    const int64_t M = 128, K = 2048, N = 8;
++    auto x = make_activations(K, N, 601);
++    ggml_backend_t backend = create_rocm_backend();
++
++    // 5a. Weight views (offset 0 and non-zero offset)
++    for (int64_t off : { int64_t(0), int64_t(16) }) {
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, /*weight_usage =*/ true, /*is_view =*/ true, off);
++        ggml_tensor * W_base = mm.W->view_src;
++        auto base_blocks = make_uniform_q4k(W_base->ne[1], K, static_cast<uint32_t>(610 + off));
++        ggml_backend_tensor_set(W_base, base_blocks.data(), 0, base_blocks.size() * sizeof(block_q4_K));
++        auto got = mm.run(backend, x.data(), M, K, N);
++        auto ref = cpu_ref_mul_mat(base_blocks.data() + off * (K / QK_K), x.data(), M, K, N);
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "view fallback error too high");
++        mm.free_all();
++    }
++
++    // 5b. Aligned src1 base, MISALIGNED src1 stride nb[1] = (K + 1) * 4 (Finding 4!)
++    {
++        auto blocks = make_uniform_q4k(M, K, 620);
++        ggml_init_params pw = { ggml_tensor_overhead() * 8, nullptr, true };
++        ggml_init_params pc = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++        ggml_context * ctx_w = ggml_init(pw);
++        ggml_context * ctx_c = ggml_init(pc);
++        ggml_tensor * W = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
++        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        // Allocate X_pad with K+1 floats per row -> base is 16-byte aligned, but nb[1] = (K+1)*4 is NOT 16-byte aligned!
++        ggml_tensor * X_pad = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K + 1, N);
++        ggml_tensor * X_view = ggml_view_2d(ctx_c, X_pad, K, N, X_pad->nb[1], 0);
++        ggml_tensor * Y = ggml_mul_mat(ctx_c, W, X_view);
++        ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors(ctx_c, backend);
++
++        ggml_backend_tensor_set(W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        std::vector<float> x_padded(static_cast<size_t>((K + 1) * N), 0.0f);
++        for (int64_t c = 0; c < N; ++c) {
++            std::memcpy(x_padded.data() + c * (K + 1), x.data() + c * K, static_cast<size_t>(K) * sizeof(float));
++        }
++        ggml_backend_tensor_set(X_pad, x_padded.data(), 0, x_padded.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx_c);
++        ggml_build_forward_expand(gf, Y);
++        CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "misaligned src1 graph_compute failed");
++        ggml_backend_synchronize(backend);
++
++        std::vector<float> got(static_cast<size_t>(M * N));
++        ggml_backend_tensor_get(Y, got.data(), 0, got.size() * sizeof(float));
++        auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "misaligned src1 fallback error too high");
++
++        ggml_backend_buffer_free(buf_c);
++        ggml_backend_buffer_free(buf_w);
++        ggml_free(ctx_c);
++        ggml_free(ctx_w);
++    }
++
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.dispatched == 0, "view/misaligned should not dispatch, got %lu", d.dispatched);
++    CHECK(d.tensors_packed == 0, "view/misaligned should not pack, got %lu", d.tensors_packed);
++    CHECK(d.refused_view == 2, "expected refused_view==2, got %lu", d.refused_view);
++    CHECK(d.refused_shape == 1, "expected refused_shape==1 for misaligned src1 stride, got %lu", d.refused_shape);
++    std::printf("[PASS] test_views_and_misaligned_src1_refuse (refused_view=%lu, refused_shape=%lu)\n",
++                d.refused_view, d.refused_shape);
++    return after;
++}
++
++// Test 6: Overwritten weights via every write hook, plus Finding 2 (set_tensor_n across two buffers + fresh in-graph CPY).
++static glimmer_stats test_overwritten_weights_all_hooks(const glimmer_stats & prev) {
++    const int64_t M = 129, K = 2048, N = 8;
++    const size_t nbytes = static_cast<size_t>(M * (K / QK_K)) * sizeof(block_q4_K);
++    const size_t row_bytes = static_cast<size_t>(K / QK_K) * sizeof(block_q4_K);
++    auto x = make_activations(K, N, 701);
++
++    ggml_backend_t backend = create_rocm_backend();
++    simple_mulmat_ctx mm;
++    mm.init(backend, M, K, N, true);
++
++    ggml_init_params ps = { ggml_tensor_overhead() * 8, nullptr, true };
++    ggml_context * ctx_src = ggml_init(ps);
++    ggml_tensor * W_src = ggml_new_tensor_2d(ctx_src, GGML_TYPE_Q4_K, K, M);
++    ggml_backend_buffer_t buf_src = ggml_backend_alloc_ctx_tensors(ctx_src, backend);
++    CHECK(buf_src != nullptr, "alloc buf_src failed");
++
++    auto check_matches = [&](const std::vector<block_q4_K> & expected_blocks, const char * label) {
++        auto got = mm.run(backend, x.data(), M, K, N);
++        auto ref = cpu_ref_mul_mat(expected_blocks.data(), x.data(), M, K, N);
++        const float err = rel_rms_err(got, ref);
++        CHECK(err < 2e-2f, "hook %s returned stale or wrong output (rel_rms_err=%g)", label, err);
++    };
++
++    auto w0 = make_uniform_q4k(M, K, 710);
++    ggml_backend_tensor_set(mm.W, w0.data(), 0, nbytes);
++    check_matches(w0, "initial");
++
++    // 1. set_tensor (partial 1-row overwrite)
++    auto w1 = w0;
++    auto w1_new = make_uniform_q4k(1, K, 711);
++    std::memcpy(w1.data() + 64 * (K / QK_K), w1_new.data(), row_bytes);
++    ggml_backend_tensor_set(mm.W, w1_new.data(), 64 * row_bytes, row_bytes);
++    check_matches(w1, "set_tensor_partial");
++
++    // 2. set_tensor_2d
++    auto w2 = w1;
++    auto w2_rows = make_uniform_q4k(4, K, 712);
++    for (int r = 0; r < 4; ++r) {
++        std::memcpy(w2.data() + (10 + r * 2) * (K / QK_K), w2_rows.data() + r * (K / QK_K), row_bytes);
++    }
++    ggml_backend_tensor_set_2d(mm.W, w2_rows.data(), 10 * row_bytes, row_bytes, 4, 2 * row_bytes, row_bytes);
++    check_matches(w2, "set_tensor_2d");
++
++    // 3. set_tensor_n across TWO SEPARATE weight buffers (Finding 2!)
++    {
++        simple_mulmat_ctx mm2;
++        mm2.init(backend, M, K, N, true);
++        auto w2a = make_uniform_q4k(M, K, 7120);
++        ggml_backend_tensor_set(mm2.W, w2a.data(), 0, nbytes);
++        auto got2a = mm2.run(backend, x.data(), M, K, N);
++        CHECK(rel_rms_err(got2a, cpu_ref_mul_mat(w2a.data(), x.data(), M, K, N)) < 2e-2f, "mm2 initial mismatch");
++
++        auto w3a = make_uniform_q4k(M, K, 713);
++        auto w3b = make_uniform_q4k(M, K, 7130);
++        std::vector<uint8_t> combined(2 * nbytes);
++        std::memcpy(combined.data(),          w3a.data(), nbytes);
++        std::memcpy(combined.data() + nbytes, w3b.data(), nbytes);
++        ggml_tensor * t_arr[2] = { mm.W, mm2.W };
++        size_t off_arr[2]  = { 0, 0 };
++        size_t sz_arr[2]   = { nbytes, nbytes };
++        size_t doff_arr[2] = { 0, nbytes };
++        ggml_backend_tensor_set_n(t_arr, combined.data(), off_arr, sz_arr, doff_arr, 2);
++
++        check_matches(w3a, "set_tensor_n_buf1");
++        auto got2b = mm2.run(backend, x.data(), M, K, N);
++        CHECK(rel_rms_err(got2b, cpu_ref_mul_mat(w3b.data(), x.data(), M, K, N)) < 2e-2f,
++              "set_tensor_n across two buffers left second buffer stale");
++        mm2.free_all();
++    }
++
++    // 4. memset_tensor
++    std::vector<block_q4_K> w_zero(w0.size());
++    std::memset(w_zero.data(), 0, nbytes);
++    ggml_backend_tensor_memset(mm.W, 0, 0, nbytes);
++    check_matches(w_zero, "memset_tensor");
++
++    // 5. cpy_tensor (D2D)
++    auto w5 = make_uniform_q4k(M, K, 715);
++    ggml_backend_tensor_set(W_src, w5.data(), 0, nbytes);
++    ggml_backend_tensor_copy(W_src, mm.W);
++    check_matches(w5, "cpy_tensor");
++
++    // 6. cpy_tensor_n (D2D)
++    auto w6 = make_uniform_q4k(M, K, 716);
++    ggml_backend_tensor_set(W_src, w6.data(), 0, nbytes);
++    const ggml_tensor * src_arr[1] = { W_src };
++    ggml_tensor * dst_arr[1] = { mm.W };
++    ggml_backend_tensor_copy_n(src_arr, dst_arr, 1);
++    check_matches(w6, "cpy_tensor_n");
++
++    // 7. buffer_clear
++    ggml_backend_buffer_clear(mm.buf_w, 0);
++    check_matches(w_zero, "buffer_clear");
++
++    // 8. set_tensor_async
++    auto w8 = make_uniform_q4k(M, K, 718);
++    ggml_backend_tensor_set_async(backend, mm.W, w8.data(), 0, nbytes);
++    ggml_backend_synchronize(backend);
++    check_matches(w8, "set_tensor_async");
++
++    // 9. set_tensor_2d_async
++    auto w9 = w8;
++    auto w9_rows = make_uniform_q4k(3, K, 719);
++    for (int r = 0; r < 3; ++r) {
++        std::memcpy(w9.data() + (5 + r * 3) * (K / QK_K), w9_rows.data() + r * (K / QK_K), row_bytes);
++    }
++    ggml_backend_tensor_set_2d_async(backend, mm.W, w9_rows.data(), 5 * row_bytes, row_bytes, 3, 3 * row_bytes, row_bytes);
++    ggml_backend_synchronize(backend);
++    check_matches(w9, "set_tensor_2d_async");
++
++    // 10. cpy_tensor_async
++    auto w10 = make_uniform_q4k(M, K, 720);
++    ggml_backend_tensor_set(W_src, w10.data(), 0, nbytes);
++    ggml_backend_tensor_copy_async(backend, backend, W_src, mm.W);
++    ggml_backend_synchronize(backend);
++    check_matches(w10, "cpy_tensor_async");
++
++    // 11. In-graph CPY(new, W) then MUL_MAT(W, X) — both on already-packed W AND on fresh never-packed W (Finding 2!)
++    for (int fresh = 0; fresh < 2; ++fresh) {
++        simple_mulmat_ctx mm_fresh;
++        ggml_tensor * target_W = mm.W;
++        if (fresh == 1) {
++            mm_fresh.init(backend, M, K, N, true);
++            auto w_old = make_uniform_q4k(M, K, 7220);
++            ggml_backend_tensor_set(mm_fresh.W, w_old.data(), 0, nbytes);
++            target_W = mm_fresh.W; // never packed yet!
++        }
++
++        auto w_new = make_uniform_q4k(M, K, 721 + fresh);
++        ggml_init_params pg = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++        ggml_context * ctx_g = ggml_init(pg);
++        ggml_tensor * src_f32 = ggml_new_tensor_1d(ctx_g, GGML_TYPE_F32, static_cast<int64_t>(nbytes / sizeof(float)));
++        ggml_tensor * dst_alias = ggml_view_1d(ctx_g, target_W, QK_K, 0);
++        dst_alias->type  = GGML_TYPE_F32;
++        dst_alias->ne[0] = static_cast<int64_t>(nbytes / sizeof(float));
++        dst_alias->nb[0] = sizeof(float);
++        dst_alias->nb[1] = nbytes;
++        dst_alias->nb[2] = nbytes;
++        dst_alias->nb[3] = nbytes;
++        ggml_tensor * cpy_node = ggml_cpy(ctx_g, src_f32, dst_alias);
++        ggml_tensor * mm_node  = ggml_mul_mat(ctx_g, target_W, mm.X);
++        ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, backend);
++        CHECK(buf_g != nullptr, "alloc buf_g failed");
++        ggml_backend_tensor_set(src_f32, w_new.data(), 0, nbytes);
++        ggml_cgraph * gf2 = ggml_new_graph(ctx_g);
++        ggml_build_forward_expand(gf2, cpy_node);
++        ggml_build_forward_expand(gf2, mm_node);
++        ggml_backend_tensor_set(mm.X, x.data(), 0, static_cast<size_t>(K * N) * sizeof(float));
++        CHECK(ggml_backend_graph_compute(backend, gf2) == GGML_STATUS_SUCCESS, "in-graph cpy compute failed");
++        ggml_backend_synchronize(backend);
++        std::vector<float> got(static_cast<size_t>(M * N));
++        ggml_backend_tensor_get(mm_node, got.data(), 0, got.size() * sizeof(float));
++        auto ref = cpu_ref_mul_mat(w_new.data(), x.data(), M, K, N);
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "in-graph cpy (fresh=%d) returned stale output", fresh);
++        ggml_backend_buffer_free(buf_g);
++        ggml_free(ctx_g);
++        if (fresh == 1) {
++            mm_fresh.free_all();
++        }
++    }
++
++    ggml_backend_buffer_free(buf_src);
++    ggml_free(ctx_src);
++    mm.free_all();
++
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.tensors_packed >= 12, "expected >=12 repacks across hooks, got %lu", d.tensors_packed);
++    CHECK(d.invalidations >= 13, "expected >=13 invalidations across hooks, got %lu", d.invalidations);
++    CHECK(after.packed_bytes_cur == 0, "leak: packed_bytes_cur=%lu", after.packed_bytes_cur);
++    std::printf("[PASS] test_overwritten_weights_all_hooks (packed=%lu, invalidations=%lu, 2-buf set_n + fresh in-graph CPY)\n",
++                d.tensors_packed, d.invalidations);
++    return after;
++}
++
++// Test 7: Captured HIP graph (fixed uid) with PROVED actual replay (dispatched==2 over 4 calls),
++// different input X AND poisoned output Y on EVERY call so skipping replay fails, followed by
++// rewritten weights (uniform -> uniform -> nonuniform -> uniform) on same uid & graph key.
++static glimmer_stats test_captured_graph_rewritten_weights(const glimmer_stats & prev) {
++    CHECK(getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr, "GGML_CUDA_DISABLE_GRAPHS must be unset for graph capture test");
++
++    const int64_t M = 129, K = 2048, N = 8;
++    const size_t nbytes = static_cast<size_t>(M * (K / QK_K)) * sizeof(block_q4_K);
++    const std::vector<float> poison(static_cast<size_t>(M * N), -99999.0f);
++
++    ggml_backend_t backend = create_rocm_backend();
++    simple_mulmat_ctx mm;
++    mm.init(backend, M, K, N, true);
++    mm.gf->uid = 424242;
++    const void * const initial_w_ptr     = mm.W->data;
++    const void * const initial_graph_key = mm.gf->nodes[0];
++
++    ggml_init_params ps = { ggml_tensor_overhead() * 8, nullptr, true };
++    ggml_context * ctx_src = ggml_init(ps);
++    ggml_tensor * W_src = ggml_new_tensor_2d(ctx_src, GGML_TYPE_Q4_K, K, M);
++    ggml_backend_buffer_t buf_src = ggml_backend_alloc_ctx_tensors(ctx_src, backend);
++
++    uint32_t x_seed = 801;
++    auto run_4x = [&](const std::vector<block_q4_K> & expected, const char * phase) {
++        std::vector<float> prev_got;
++        for (int iter = 0; iter < 4; ++iter) {
++            CHECK(mm.W->data == initial_w_ptr, "W device address changed unexpectedly");
++            CHECK(mm.gf->nodes[0] == initial_graph_key, "graph key changed unexpectedly");
++            auto x_iter = make_activations(K, N, x_seed + static_cast<uint32_t>(iter) * 97u);
++            auto ref    = cpu_ref_mul_mat(expected.data(), x_iter.data(), M, K, N);
++            // Poison Y before every compute so a skipped replay fails immediately.
++            ggml_backend_tensor_set(mm.Y, poison.data(), 0, poison.size() * sizeof(float));
++            auto got = mm.run(backend, x_iter.data(), M, K, N);
++            const float err = rel_rms_err(got, ref);
++            CHECK(err < 2e-2f, "graph phase=%s iter=%d stale/wrong output (err=%g)", phase, iter, err);
++            if (!prev_got.empty()) {
++                CHECK(rel_rms_err(got, prev_got) > 1e-1f,
++                      "graph phase=%s iter=%d output did not change with new input X", phase, iter);
++            }
++            prev_got = std::move(got);
++        }
++        x_seed += 1000u;
++    };
++
++    // Phase 1: uniform W1 -> call 1 direct+pack, call 2 capture, calls 3-4 REPLAY (must only add 2 dispatches!)
++    glimmer_stats s0 = read_stats_snapshot();
++    auto w1 = make_uniform_q4k(M, K, 811);
++    ggml_backend_tensor_set(mm.W, w1.data(), 0, nbytes);
++    run_4x(w1, "W1_uniform");
++    glimmer_stats s1 = read_stats_snapshot();
++    CHECK(s1.dispatched - s0.dispatched == 2,
++          "Phase 1: expected exactly 2 host dispatches over 4 calls (proving 2 HIP graph replays), got %lu",
++          s1.dispatched - s0.dispatched);
++
++    // Phase 2: rewrite to uniform W2 on SAME cgraph & uid -> epoch forces recapture + 2 new replays!
++    auto w2 = make_uniform_q4k(M, K, 812);
++    ggml_backend_tensor_set(mm.W, w2.data(), 0, nbytes);
++    run_4x(w2, "W2_uniform_after_capture");
++    glimmer_stats s2 = read_stats_snapshot();
++    CHECK(s2.dispatched - s1.dispatched == 2,
++          "Phase 2: expected exactly 2 host dispatches over 4 calls (recapture + 2 replays), got %lu",
++          s2.dispatched - s1.dispatched);
++
++    // Phase 3: rewrite to NON-UNIFORM W3 via async D2D copy on SAME cgraph & uid -> fallback to stock!
++    auto w3 = make_uniform_q4k(M, K, 813);
++    w3[w3.size() / 2].scales[2] ^= 1u;
++    ggml_backend_tensor_set(W_src, w3.data(), 0, nbytes);
++    ggml_backend_tensor_copy_async(backend, backend, W_src, mm.W);
++    ggml_backend_synchronize(backend);
++    run_4x(w3, "W3_nonuniform_after_capture");
++    glimmer_stats s3 = read_stats_snapshot();
++    CHECK(s3.dispatched == s2.dispatched, "Phase 3 non-uniform should not dispatch glimmer");
++    CHECK(s3.refused_nonunif - s2.refused_nonunif == 2,
++          "Phase 3: expected 2 refused_nonuniform over 4 calls (capture + 2 stock replays), got %lu",
++          s3.refused_nonunif - s2.refused_nonunif);
++
++    // Phase 4: rewrite back to uniform W4 on SAME cgraph & uid -> epoch forces re-pack & recapture!
++    auto w4 = make_uniform_q4k(M, K, 814);
++    ggml_backend_tensor_set(mm.W, w4.data(), 0, nbytes);
++    run_4x(w4, "W4_uniform_again");
++    glimmer_stats s4 = read_stats_snapshot();
++    CHECK(s4.dispatched - s3.dispatched == 2,
++          "Phase 4: expected exactly 2 host dispatches over 4 calls (recapture + 2 replays), got %lu",
++          s4.dispatched - s3.dispatched);
++
++    ggml_backend_buffer_free(buf_src);
++    ggml_free(ctx_src);
++    mm.free_all();
++
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.tensors_packed == 3, "expected 3 packed tensors (W1,W2,W4), got %lu", d.tensors_packed);
++    CHECK(d.invalidations >= 4, "expected >=4 invalidations, got %lu", d.invalidations);
++    CHECK(after.packed_bytes_cur == 0, "leak: packed_bytes_cur=%lu", after.packed_bytes_cur);
++    std::printf("[PASS] test_captured_graph_rewritten_weights (replay proved with varying X & poisoned Y: 2+2+0+2 host dispatches across 16 calls)\n");
++    return after;
++}
++
++struct hook_barrier_state {
++    std::atomic<bool> armed{false};
++    std::atomic<bool> entered_hook{false};
++    std::atomic<bool> writer_started{false};
++    std::atomic<bool> writer_finished{false};
++    std::atomic<bool> writer_blocked_during_hook{false};
++};
++
++static void pause_hook_cb(void * arg) {
++    auto * st = static_cast<hook_barrier_state *>(arg);
++    if (!st->armed.exchange(false, std::memory_order_acq_rel)) {
++        return;
++    }
++    st->entered_hook.store(true, std::memory_order_release);
++    // Wait until the writer thread is actively trying to enter set_tensor.
++    while (!st->writer_started.load(std::memory_order_acquire)) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    // Hold the critical section for 60 ms; writer MUST remain blocked by lifecycle_mutex.
++    std::this_thread::sleep_for(std::chrono::milliseconds(60));
++    st->writer_blocked_during_hook.store(!st->writer_finished.load(std::memory_order_acquire), std::memory_order_release);
++}
++
++// Test 8: Forced deterministic overlap at BOTH critical points (pack->insert and epoch-check->replay enqueue),
++// two contexts with complete expected result comparisons, and reload on reused graph key (Finding 1).
++static glimmer_stats test_concurrent_two_contexts_replay_and_reload(const glimmer_stats & prev) {
++    CHECK(g_set_test_hooks != nullptr, "ggml_cuda_glimmer_q4k_set_test_hooks symbol missing from libggml-hip.so");
++
++    const int64_t M = 129, K = 2048, N = 8;
++    const size_t nbytes = static_cast<size_t>(M * (K / QK_K)) * sizeof(block_q4_K);
++    auto x1 = make_activations(K, N, 850);
++    auto x2 = make_activations(K, N, 860);
++
++    auto w_a = make_uniform_q4k(M, K, 851);
++    auto w_b = make_uniform_q4k(M, K, 852);
++    auto w_c = make_uniform_q4k(M, K, 853);
++    w_c[w_c.size() / 3].scales[1] ^= 1u; // non-uniform state
++
++    auto ref_a1 = cpu_ref_mul_mat(w_a.data(), x1.data(), M, K, N);
++    auto ref_b1 = cpu_ref_mul_mat(w_b.data(), x1.data(), M, K, N);
++    auto ref_b2 = cpu_ref_mul_mat(w_b.data(), x2.data(), M, K, N);
++    auto ref_c1 = cpu_ref_mul_mat(w_c.data(), x1.data(), M, K, N);
++    CHECK(rel_rms_err(ref_a1, ref_b1) > 0.2f, "w_a and w_b references must be distinct");
++
++    ggml_backend_t backend_compute = create_rocm_backend();
++    ggml_backend_t backend_second  = create_rocm_backend();
++    const int64_t live_before = g_hip_inject ? g_hip_inject->live_bytes.load(std::memory_order_acquire) : 0;
++
++    // Part A: Forced overlap at Critical Point 1 — between check_and_pack() and insert()
++    {
++        simple_mulmat_ctx mm;
++        mm.init(backend_compute, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, w_a.data(), 0, nbytes);
++
++        hook_barrier_state hs;
++        hs.armed.store(true, std::memory_order_release);
++        g_set_test_hooks(pause_hook_cb, &hs, nullptr, nullptr);
++
++        std::thread writer([&]() {
++            while (!hs.entered_hook.load(std::memory_order_acquire)) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            }
++            hs.writer_started.store(true, std::memory_order_release);
++            ggml_backend_tensor_set(mm.W, w_b.data(), 0, nbytes);
++            hs.writer_finished.store(true, std::memory_order_release);
++        });
++
++        auto got_first = mm.run(backend_compute, x1.data(), M, K, N);
++        writer.join();
++        g_set_test_hooks(nullptr, nullptr, nullptr, nullptr);
++
++        CHECK(hs.entered_hook.load(), "after_pack test hook never fired (did packing run?)");
++        CHECK(hs.writer_blocked_during_hook.load(),
++              "CRITICAL RACE: writer completed set_tensor during pack->insert gap!");
++        // First compute ran with packed w_a before writer's drop+overwrite ran (wait: writer ran AFTER unlock,
++        // so first compute must have read private packed w_a -> exact ref_a1!).
++        CHECK(rel_rms_err(got_first, ref_a1) < 2e-2f,
++              "first compute during pack->insert overlap did not match complete expected ref_a1");
++
++        // Second compute MUST observe w_b (writer MUST NOT have missed the unpublished entry and left stale w_a!).
++        auto got_second = mm.run(backend_compute, x1.data(), M, K, N);
++        CHECK(rel_rms_err(got_second, ref_b1) < 2e-2f,
++              "post-overlap compute returned stale w_a instead of complete expected ref_b1");
++        mm.free_all();
++    }
++
++    // Part B: Forced overlap at Critical Point 2 — between epoch check (graph reuse) and replay enqueue
++    {
++        simple_mulmat_ctx mm;
++        mm.init(backend_compute, M, K, N, true);
++        mm.gf->uid = 999001;
++        ggml_backend_tensor_set(mm.W, w_a.data(), 0, nbytes);
++
++        // Warmup (call 1) + capture (call 2) so call 3 takes the actual HIP graph replay path!
++        for (int i = 0; i < 2; ++i) {
++            auto got = mm.run(backend_compute, x1.data(), M, K, N);
++            CHECK(rel_rms_err(got, ref_a1) < 2e-2f, "Part B warmup/capture iter %d mismatch", i);
++        }
++
++        hook_barrier_state hs;
++        hs.armed.store(true, std::memory_order_release);
++        g_set_test_hooks(nullptr, nullptr, pause_hook_cb, &hs);
++
++        std::thread writer([&]() {
++            while (!hs.entered_hook.load(std::memory_order_acquire)) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            }
++            hs.writer_started.store(true, std::memory_order_release);
++            ggml_backend_tensor_set(mm.W, w_b.data(), 0, nbytes);
++            hs.writer_finished.store(true, std::memory_order_release);
++        });
++
++        // Call 3: replayed HIP graph with P_A while writer tries to drop/free P_A and write w_b!
++        const uint64_t d_before = g_dispatched_fn ? g_dispatched_fn() : 0;
++        auto got_replayed = mm.run(backend_compute, x1.data(), M, K, N);
++        const uint64_t d_after = g_dispatched_fn ? g_dispatched_fn() : 0;
++        writer.join();
++        g_set_test_hooks(nullptr, nullptr, nullptr, nullptr);
++
++        CHECK(hs.entered_hook.load(), "before_replay test hook never fired (did HIP graph replay run?)");
++        CHECK(d_after == d_before, "expected 0 new host dispatches on replayed call");
++        CHECK(hs.writer_blocked_during_hook.load(),
++              "CRITICAL RACE: writer completed drop/free during epoch-check->replay-enqueue gap!");
++        CHECK(rel_rms_err(got_replayed, ref_a1) < 2e-2f,
++              "replayed output corrupted or wrong generation (expected complete ref_a1)");
++
++        // Subsequent calls on BOTH backend_compute (same graph & uid) and backend_second must match COMPLETE ref_b!
++        auto got_b1 = mm.run(backend_compute, x1.data(), M, K, N);
++        CHECK(rel_rms_err(got_b1, ref_b1) < 2e-2f, "post-replay compute on ctx1 did not match complete ref_b1");
++
++        // Second context reading the same weight tensor with different input x2
++        ggml_init_params pc2 = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++        ggml_context * ctx2 = ggml_init(pc2);
++        ggml_tensor * X2 = ggml_new_tensor_2d(ctx2, GGML_TYPE_F32, K, N);
++        ggml_tensor * Y2 = ggml_mul_mat(ctx2, mm.W, X2);
++        ggml_backend_buffer_t buf2 = ggml_backend_alloc_ctx_tensors(ctx2, backend_second);
++        ggml_cgraph * gf2 = ggml_new_graph(ctx2);
++        ggml_build_forward_expand(gf2, Y2);
++        ggml_backend_tensor_set(X2, x2.data(), 0, x2.size() * sizeof(float));
++        CHECK(ggml_backend_graph_compute(backend_second, gf2) == GGML_STATUS_SUCCESS, "ctx2 compute failed");
++        ggml_backend_synchronize(backend_second);
++        std::vector<float> got_b2(static_cast<size_t>(M * N));
++        ggml_backend_tensor_get(Y2, got_b2.data(), 0, got_b2.size() * sizeof(float));
++        CHECK(rel_rms_err(got_b2, ref_b2) < 2e-2f, "ctx2 output did not match complete ref_b2");
++        ggml_backend_buffer_free(buf2);
++        ggml_free(ctx2);
++
++        // Transition to non-uniform w_c, then back to w_a on same graph key, comparing COMPLETE results
++        ggml_backend_tensor_set(mm.W, w_c.data(), 0, nbytes);
++        auto got_c1 = mm.run(backend_compute, x1.data(), M, K, N);
++        CHECK(rel_rms_err(got_c1, ref_c1) < 2e-2f, "non-uniform w_c transition mismatch");
++        ggml_backend_tensor_set(mm.W, w_a.data(), 0, nbytes);
++        auto got_a_back = mm.run(backend_compute, x1.data(), M, K, N);
++        CHECK(rel_rms_err(got_a_back, ref_a1) < 2e-2f, "return to w_a transition mismatch");
++
++        mm.free_all();
++    }
++
++    // Part C: Free & reload weight buffer on a fixed graph key (and check device address reuse)
++    {
++        ggml_init_params pc = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++        void * first_w_addr = nullptr;
++        int addr_reused = 0;
++        for (int cycle = 0; cycle < 4; ++cycle) {
++            const auto & w_cur   = (cycle % 2 == 0) ? w_a : w_b;
++            const auto & ref_cur = (cycle % 2 == 0) ? ref_a1 : ref_b1;
++            simple_mulmat_ctx mm;
++            mm.init(backend_compute, M, K, N, true);
++            mm.gf->uid = 999002;
++            if (first_w_addr == nullptr) {
++                first_w_addr = mm.W->data;
++            } else if (mm.W->data == first_w_addr) {
++                addr_reused++;
++            }
++            ggml_backend_tensor_set(mm.W, w_cur.data(), 0, nbytes);
++            for (int i = 0; i < 3; ++i) {
++                auto got = mm.run(backend_compute, x1.data(), M, K, N);
++                CHECK(rel_rms_err(got, ref_cur) < 2e-2f, "reload cycle=%d iter=%d mismatch", cycle, i);
++            }
++            mm.free_all();
++        }
++        (void) pc;
++        std::printf("  [info] reload cycles: 4 completed, same device address observed %d/3 times\n", addr_reused);
++    }
++
++    ggml_backend_free(backend_second);
++    const glimmer_stats after = free_backend_and_read_stats(backend_compute);
++    const int64_t live_after = g_hip_inject ? g_hip_inject->live_bytes.load(std::memory_order_acquire) : 0;
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.invalidations >= 8, "expected >=8 invalidations in concurrent/reload test, got %lu", d.invalidations);
++    CHECK(after.packed_bytes_cur == 0, "leak after concurrent/reload: packed_bytes_cur=%lu", after.packed_bytes_cur);
++    if (g_hip_inject) {
++        CHECK(live_after == live_before, "real hipMalloc live_bytes grew after concurrent/reload (%ld -> %ld)",
++              static_cast<long>(live_before), static_cast<long>(live_after));
++    }
++    std::printf("[PASS] test_concurrent_two_contexts_replay_and_reload (forced pack->insert & epoch->replay overlaps, complete refs, packed_bytes_cur=0)\n");
++    return after;
++}
++
++static int run_child_subtest(const char * subtest_name) {
++    pid_t pid = fork();
++    CHECK(pid >= 0, "fork() failed");
++    if (pid == 0) {
++        std::vector<char *> args;
++        args.push_back(const_cast<char *>(g_self_exe.c_str()));
++        if (!g_backend_dir.empty()) {
++            args.push_back(const_cast<char *>("--backend-dir"));
++            args.push_back(const_cast<char *>(g_backend_dir.c_str()));
++        }
++        args.push_back(const_cast<char *>("--subtest"));
++        args.push_back(const_cast<char *>(subtest_name));
++        args.push_back(nullptr);
++        execv(g_self_exe.c_str(), args.data());
++        _exit(127);
++    }
++    int status = 0;
++    CHECK(waitpid(pid, &status, 0) == pid, "waitpid() failed");
++    return status;
++}
++
++// Test 9: Real hipMalloc OOM (packed + flag_dev), OOM recovery after freeing another buffer,
++// failed hipMemGetInfo refusal, dynamic DS4 scratch reserve > fixed 64 MiB, copy budget cap,
++// and non-OOM error surfacing (Finding 3 / review item 4).
++static glimmer_stats test_oom_and_near_capacity(const glimmer_stats & prev) {
++    CHECK(g_hip_inject != nullptr, "libtest-glimmer-hip-inject.so must be loaded for real OOM & meminfo tests");
++
++    const int64_t M = 129, K = 2048, N = 8;
++    const packed_layout l = make_layout(K, M);
++    auto b1 = make_uniform_q4k(M, K, 901);
++    auto b2 = make_uniform_q4k(M, K, 902);
++    auto x = make_activations(K, N, 903);
++    auto ref1 = cpu_ref_mul_mat(b1.data(), x.data(), M, K, N);
++    auto ref2 = cpu_ref_mul_mat(b2.data(), x.data(), M, K, N);
++
++    ggml_backend_t backend = create_rocm_backend();
++
++    // 9a. REAL hipMalloc OOM on packed allocation (triggers actual ROCm hipErrorMemoryAllocation!)
++    // plus 9c: recovery after freeing an unrelated buffer!
++    {
++        setenv("GGML_HIP_GLIMMER_Q4K_RESERVE_BYTES", "0", 1); // bypass reserve so real cudaMalloc runs
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, b1.data(), 0, b1.size() * sizeof(block_q4_K));
++
++        // Allocate an unrelated buffer we will later free to trigger OOM recovery.
++        ggml_init_params pu = { ggml_tensor_overhead() * 4, nullptr, true };
++        ggml_context * ctx_u = ggml_init(pu);
++        ggml_tensor * dummy = ggml_new_tensor_1d(ctx_u, GGML_TYPE_F32, 1024);
++        GGML_UNUSED(dummy);
++        ggml_backend_buffer_t buf_u = ggml_backend_alloc_ctx_tensors(ctx_u, backend);
++
++        const uint64_t fired_before = g_hip_inject->malloc_oom_fired.load();
++        const uint64_t disp_before  = g_dispatched_fn ? g_dispatched_fn() : 0;
++        g_hip_inject->fail_malloc_size.store(l.nbytes, std::memory_order_release);
++
++        auto got_oom = mm.run(backend, x.data(), M, K, N);
++        CHECK(g_hip_inject->malloc_oom_fired.load() == fired_before + 1,
++              "real hipMalloc OOM on packed did not fire!");
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == disp_before,
++              "packed OOM should fall back to stock");
++        CHECK(rel_rms_err(got_oom, ref1) < 2e-2f, "real hipMalloc packed OOM stock fallback mismatch");
++
++        // Free unrelated buffer -> advances oom_gen -> next run MUST recover and pack+dispatch!
++        ggml_backend_buffer_free(buf_u);
++        ggml_free(ctx_u);
++
++        auto got_rec = mm.run(backend, x.data(), M, K, N);
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == disp_before + 1,
++              "OOM recovery after freeing unrelated buffer failed to pack+dispatch!");
++        CHECK(rel_rms_err(got_rec, ref1) < 2e-2f, "post-OOM recovery output mismatch");
++
++        mm.free_all();
++        unsetenv("GGML_HIP_GLIMMER_Q4K_RESERVE_BYTES");
++    }
++
++    // 9b. REAL hipMalloc OOM on check-flag allocation (sizeof(int))
++    {
++        setenv("GGML_HIP_GLIMMER_Q4K_RESERVE_BYTES", "0", 1);
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, b1.data(), 0, b1.size() * sizeof(block_q4_K));
++
++        const uint64_t fired_before = g_hip_inject->malloc_oom_fired.load();
++        const uint64_t disp_before  = g_dispatched_fn ? g_dispatched_fn() : 0;
++        g_hip_inject->fail_malloc_size.store(sizeof(int), std::memory_order_release);
++
++        auto got_oom = mm.run(backend, x.data(), M, K, N);
++        CHECK(g_hip_inject->malloc_oom_fired.load() == fired_before + 1,
++              "real hipMalloc OOM on flag_dev did not fire!");
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == disp_before,
++              "flag_dev OOM should fall back to stock");
++        CHECK(rel_rms_err(got_oom, ref1) < 2e-2f, "real hipMalloc flag_dev OOM stock fallback mismatch");
++        mm.free_all();
++        unsetenv("GGML_HIP_GLIMMER_Q4K_RESERVE_BYTES");
++    }
++
++    // 9d. Failed hipMemGetInfo (hipErrorNotSupported = 801) MUST refuse packing (not permit it!)
++    {
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, b1.data(), 0, b1.size() * sizeof(block_q4_K));
++
++        const uint64_t mf_before   = g_hip_inject->meminfo_fail_fired.load();
++        const uint64_t disp_before = g_dispatched_fn ? g_dispatched_fn() : 0;
++        g_hip_inject->fail_meminfo_err.store(801, std::memory_order_release);
++
++        auto got = mm.run(backend, x.data(), M, K, N);
++        g_hip_inject->fail_meminfo_err.store(0, std::memory_order_release);
++
++        CHECK(g_hip_inject->meminfo_fail_fired.load() > mf_before, "hipMemGetInfo failure hook did not fire");
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == disp_before,
++              "failed hipMemGetInfo permitted packing instead of refusing!");
++        CHECK(rel_rms_err(got, ref1) < 2e-2f, "failed meminfo fallback mismatch");
++        mm.free_all();
++    }
++
++    // 9e. Dynamic DS4 scratch reserve > fixed 64 MiB snapshot:
++    // Report free_mem = l.nbytes + 64 MiB + 1024 B. A fixed 64 MiB reserve would wrongly pack;
++    // our dynamic reserve (64 MiB + pool_look_ahead(ds4_scratch)) MUST refuse!
++    {
++        const uint64_t kFixed64MiB = 64ULL * 1024ULL * 1024ULL;
++        const uint64_t raw_ds4     = static_cast<uint64_t>(K / 256) * 288ULL * 16ULL;
++        const uint64_t la_ds4      = ((raw_ds4 + (raw_ds4 + 19ULL) / 20ULL) + 255ULL) & ~255ULL;
++
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, b1.data(), 0, b1.size() * sizeof(block_q4_K));
++
++        const uint64_t disp_before = g_dispatched_fn ? g_dispatched_fn() : 0;
++        g_hip_inject->fake_free_mem.store(l.nbytes + kFixed64MiB + 1024ULL, std::memory_order_release);
++        auto got_refused = mm.run(backend, x.data(), M, K, N);
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == disp_before,
++              "dynamic scratch reserve failed: packed when free_mem only left 64 MiB + 1 KiB (less than 64 MiB + %lu B DS4 scratch)!",
++              static_cast<unsigned long>(la_ds4));
++        CHECK(rel_rms_err(got_refused, ref1) < 2e-2f, "dynamic scratch reserve fallback mismatch");
++        mm.free_all();
++
++        // Now provide enough headroom for 64 MiB + DS4 scratch + 4 MiB -> MUST pack & dispatch!
++        simple_mulmat_ctx mm2;
++        mm2.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm2.W, b1.data(), 0, b1.size() * sizeof(block_q4_K));
++        g_hip_inject->fake_free_mem.store(l.nbytes + kFixed64MiB + la_ds4 + 4ULL * 1024ULL * 1024ULL, std::memory_order_release);
++        auto got_packed = mm2.run(backend, x.data(), M, K, N);
++        g_hip_inject->fake_free_mem.store(0, std::memory_order_release);
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == disp_before + 1,
++              "failed to pack when free_mem exceeded 64 MiB + DS4 scratch");
++        CHECK(rel_rms_err(got_packed, ref1) < 2e-2f, "dynamic scratch headroom pass mismatch");
++        mm2.free_all();
++    }
++
++    // 9f. Near-capacity copy budget: room for exactly 1 packed copy (1.5 * l.nbytes), graph has W1 & W2
++    {
++        const std::string budget_str = std::to_string(l.nbytes + l.nbytes / 2);
++        setenv("GGML_HIP_GLIMMER_Q4K_MAX_BYTES", budget_str.c_str(), 1);
++
++        ggml_init_params pw = { ggml_tensor_overhead() * 16, nullptr, true };
++        ggml_init_params pc = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
++        ggml_context * ctx_w = ggml_init(pw);
++        ggml_context * ctx_c = ggml_init(pc);
++        ggml_tensor * W1 = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q4_K, K, M);
++        ggml_tensor * W2 = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
++        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        ggml_tensor * X  = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K, N);
++        ggml_tensor * Y1 = ggml_mul_mat(ctx_c, W1, X);
++        ggml_tensor * Y2 = ggml_mul_mat(ctx_c, W2, X);
++        ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors(ctx_c, backend);
++
++        ggml_backend_tensor_set(W1, b1.data(), 0, b1.size() * sizeof(block_q4_K));
++        ggml_backend_tensor_set(W2, b2.data(), 0, b2.size() * sizeof(block_q4_K));
++        ggml_backend_tensor_set(X, x.data(), 0, x.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx_c);
++        ggml_build_forward_expand(gf, Y1);
++        ggml_build_forward_expand(gf, Y2);
++        CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "near-capacity graph_compute failed");
++        ggml_backend_synchronize(backend);
++
++        std::vector<float> got1(static_cast<size_t>(M * N)), got2(static_cast<size_t>(M * N));
++        ggml_backend_tensor_get(Y1, got1.data(), 0, got1.size() * sizeof(float));
++        ggml_backend_tensor_get(Y2, got2.data(), 0, got2.size() * sizeof(float));
++        CHECK(rel_rms_err(got1, ref1) < 2e-2f, "near-capacity W1 mismatch");
++        CHECK(rel_rms_err(got2, ref2) < 2e-2f, "near-capacity W2 stock fallback mismatch");
++
++        ggml_backend_buffer_free(buf_c);
++        ggml_backend_buffer_free(buf_w);
++        ggml_free(ctx_c);
++        ggml_free(ctx_w);
++        unsetenv("GGML_HIP_GLIMMER_Q4K_MAX_BYTES");
++    }
++
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.tensors_packed == 3, "expected 3 packed tensors (9a recovery + 9e pass + 9f W1), got %lu", d.tensors_packed);
++    CHECK(d.dispatched == 3, "expected 3 dispatches, got %lu", d.dispatched);
++    CHECK(d.refused_oom == 5, "expected refused_oom==5 (9a + 9b + 9d + 9e + 9f W2), got %lu", d.refused_oom);
++    CHECK(after.packed_bytes_cur == 0, "OOM left packed_bytes_cur=%lu", after.packed_bytes_cur);
++
++    // 9g. Non-OOM hipMemGetInfo error (hipErrorInvalidValue = 1) MUST surface (abort child), NOT be swallowed!
++    {
++        const int st = run_child_subtest("nonoom-meminfo");
++        const bool aborted = WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
++        CHECK(aborted, "non-OOM hipMemGetInfo error was silently swallowed instead of surfacing!");
++    }
++
++    // 9h. Non-OOM hipMalloc error (hipErrorInvalidValue = 1) MUST surface (abort child), NOT be swallowed!
++    {
++        const int st = run_child_subtest("nonoom-malloc");
++        const bool aborted = WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
++        if (!g_allow_prod_malloc_swallow) {
++            CHECK(aborted, "non-OOM hipMalloc error was silently swallowed instead of surfacing!");
++        } else if (!aborted) {
++            std::printf("  [NOTE] non-OOM hipMalloc error swallowed by loaded kernel (expected until i-kernel checks err==cudaErrorMemoryAllocation)\n");
++        }
++    }
++
++    std::printf("[PASS] test_oom_and_near_capacity (real hipMalloc OOM packed+flag_dev, OOM recovery, failed meminfo, dynamic DS4 scratch reserve, budget cap, non-OOM surfacing)\n");
++    return after;
++}
++
++// Test 10: Repeated buffer alloc/pack/free without leaks (verified via BOTH packed_bytes_cur AND real hipMalloc/hipFree live_bytes).
++static glimmer_stats test_freed_buffers_no_leaks(const glimmer_stats & prev) {
++    const int64_t M = 256, K = 2048, N = 8;
++    auto blocks = make_uniform_q4k(M, K, 1001);
++    auto x = make_activations(K, N, 1002);
++    auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++
++    ggml_backend_t backend = create_rocm_backend();
++    // Warm up pool with one iteration so pool cache reaches steady state before measuring live_bytes delta.
++    {
++        simple_mulmat_ctx warm;
++        warm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(warm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        (void) warm.run(backend, x.data(), M, K, N);
++        warm.free_all();
++    }
++    const int64_t live_before = g_hip_inject ? g_hip_inject->live_bytes.load(std::memory_order_acquire) : 0;
++
++    for (int i = 0; i < 20; ++i) {
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        auto got = mm.run(backend, x.data(), M, K, N);
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "leak-loop iter %d mismatch", i);
++        mm.free_all();
++    }
++
++    const int64_t live_after = g_hip_inject ? g_hip_inject->live_bytes.load(std::memory_order_acquire) : 0;
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    const glimmer_stats d = stats_delta(after, prev);
++    CHECK(d.tensors_packed == 21, "expected 21 packed, got %lu", d.tensors_packed);
++    CHECK(d.invalidations == 21, "expected 21 invalidations on buffer free, got %lu", d.invalidations);
++    CHECK(d.dispatched == 21, "expected 21 dispatches, got %lu", d.dispatched);
++    CHECK(after.packed_bytes_cur == 0, "LEAK: packed_bytes_cur=%lu after freeing all buffers", after.packed_bytes_cur);
++    if (g_hip_inject) {
++        CHECK(live_after == live_before, "REAL GPU LEAK: hipMalloc live_bytes %ld -> %ld after 20 cycles",
++              static_cast<long>(live_before), static_cast<long>(live_after));
++    }
++    std::printf("[PASS] test_freed_buffers_no_leaks (20 buffers freed, packed_bytes_cur=0, real hipMalloc delta=0 B, peak=%lu B)\n",
++                after.packed_bytes_peak);
++    return after;
++}
++
++// Test 12 (Defaults mode, NO MIN_ROWS override): default-eligible shapes (M >= 2048, including odd M = 2049)
++// MUST dispatch glimmer (fails if silently running stock), plus explicit fallback controls marked as such.
++static void test_default_eligible_shapes_and_fallbacks() {
++    CHECK(getenv("GGML_HIP_GLIMMER_Q4K_MIN_ROWS") == nullptr,
++          "defaults mode must run WITHOUT GGML_HIP_GLIMMER_Q4K_MIN_ROWS override");
++
++    const int64_t K = 2048;
++    ggml_backend_t backend = create_rocm_backend();
++
++    // Positive default-eligible shapes: M = 2048 and odd M = 2049, N in {3, 8, 9, 16}
++    for (int64_t M : { int64_t(2048), int64_t(2049) }) {
++        auto blocks = make_uniform_q4k(M, K, static_cast<uint32_t>(1200 + M));
++        for (int64_t N : { int64_t(3), int64_t(8), int64_t(9), int64_t(16) }) {
++            auto x = make_activations(K, N, static_cast<uint32_t>(1300 + M + N));
++            auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++            simple_mulmat_ctx mm;
++            mm.init(backend, M, K, N, true);
++            ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++            const uint64_t db = g_dispatched_fn ? g_dispatched_fn() : 0;
++            auto got = mm.run(backend, x.data(), M, K, N);
++            const uint64_t da = g_dispatched_fn ? g_dispatched_fn() : 0;
++            CHECK(da == db + 1, "DEFAULT-ELIGIBLE shape (M=%ld,N=%ld,K=%ld) silently fell back to stock!",
++                  static_cast<long>(M), static_cast<long>(N), static_cast<long>(K));
++            CHECK(rel_rms_err(got, ref) < 2e-2f, "default-eligible (M=%ld,N=%ld) mismatch",
++                  static_cast<long>(M), static_cast<long>(N));
++            mm.free_all();
++        }
++    }
++
++    // Explicit fallback control 1: M = 256 < default MIN_ROWS (2048) -> MUST refuse with refused_shape
++    {
++        const int64_t M = 256, N = 8;
++        auto blocks = make_uniform_q4k(M, K, 1401);
++        auto x = make_activations(K, N, 1402);
++        auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        const uint64_t db = g_dispatched_fn ? g_dispatched_fn() : 0;
++        auto got = mm.run(backend, x.data(), M, K, N);
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == db, "fallback M=256 unexpectedly dispatched glimmer");
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "fallback M=256 stock mismatch");
++        mm.free_all();
++    }
++
++    // Explicit fallback control 2: N = 17 > MAX_COLS at M = 2048 -> MUST refuse with refused_cols
++    {
++        const int64_t M = 2048, N = 17;
++        auto blocks = make_uniform_q4k(M, K, 1403);
++        auto x = make_activations(K, N, 1404);
++        auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        const uint64_t db = g_dispatched_fn ? g_dispatched_fn() : 0;
++        auto got = mm.run(backend, x.data(), M, K, N);
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == db, "fallback N=17 unexpectedly dispatched glimmer");
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "fallback N=17 stock mismatch");
++        mm.free_all();
++    }
++
++    // Explicit fallback control 3: uneven block at M = 2048 -> MUST refuse with refused_nonuniform
++    {
++        const int64_t M = 2048, N = 8;
++        auto blocks = make_uniform_q4k(M, K, 1405);
++        blocks[blocks.size() / 2].scales[1] ^= 1u;
++        auto x = make_activations(K, N, 1406);
++        auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, true);
++        ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        const uint64_t db = g_dispatched_fn ? g_dispatched_fn() : 0;
++        auto got = mm.run(backend, x.data(), M, K, N);
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == db, "fallback uneven block unexpectedly dispatched glimmer");
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "fallback uneven block stock mismatch");
++        mm.free_all();
++    }
++
++    // Explicit fallback control 4: non-WEIGHTS buffer at M = 2048 -> MUST refuse with refused_view
++    {
++        const int64_t M = 2048, N = 8;
++        auto blocks = make_uniform_q4k(M, K, 1407);
++        auto x = make_activations(K, N, 1408);
++        auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, N, /*weight_usage=*/false);
++        ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        const uint64_t db = g_dispatched_fn ? g_dispatched_fn() : 0;
++        auto got = mm.run(backend, x.data(), M, K, N);
++        CHECK((g_dispatched_fn ? g_dispatched_fn() : 0) == db, "fallback non-weight buffer unexpectedly dispatched glimmer");
++        CHECK(rel_rms_err(got, ref) < 2e-2f, "fallback non-weight buffer stock mismatch");
++        mm.free_all();
++    }
++
++    const glimmer_stats st = free_backend_and_read_stats(backend);
++    CHECK(st.parsed, "defaults mode: failed to parse stats");
++    CHECK(st.dispatched == 8, "defaults mode: expected 8 positive dispatches (M=2048,2049 x N=3,8,9,16), got %lu", st.dispatched);
++    CHECK(st.tensors_packed == 8, "defaults mode: expected 8 packed tensors, got %lu", st.tensors_packed);
++    CHECK(st.refused_shape >= 1, "defaults mode: expected refused_shape >= 1 for M=256 fallback, got %lu", st.refused_shape);
++    CHECK(st.refused_cols >= 1, "defaults mode: expected refused_cols >= 1 for N=17 fallback, got %lu", st.refused_cols);
++    CHECK(st.refused_nonunif >= 1, "defaults mode: expected refused_nonuniform >= 1, got %lu", st.refused_nonunif);
++    CHECK(st.refused_view >= 1, "defaults mode: expected refused_view >= 1, got %lu", st.refused_view);
++    CHECK(st.packed_bytes_cur == 0, "defaults mode leak: packed_bytes_cur=%lu", st.packed_bytes_cur);
++    for (int64_t M : { int64_t(2048), int64_t(2049) }) {
++        for (int64_t N : { int64_t(3), int64_t(8), int64_t(9), int64_t(16) }) {
++            auto it = st.by_shape.find({M, N, K});
++            CHECK(it != st.by_shape.end() && it->second >= 1,
++                  "defaults mode missing per-shape dispatch for (%ld,%ld,%ld)",
++                  static_cast<long>(M), static_cast<long>(N), static_cast<long>(K));
++        }
++    }
++    std::printf("[PASS] test_default_eligible_shapes_and_fallbacks (8 default-eligible M>=2048 dispatches proved + 4 explicit fallbacks)\n");
++}
++
++static void run_nonoom_subtest(const std::string & subtest) {
++    CHECK(g_hip_inject != nullptr, "interposer missing in child subtest");
++    const int64_t M = 129, K = 2048, N = 8;
++    const packed_layout l = make_layout(K, M);
++    auto b1 = make_uniform_q4k(M, K, 999);
++    auto x  = make_activations(K, N, 998);
++
++    ggml_backend_t backend = create_rocm_backend();
++    simple_mulmat_ctx mm;
++    mm.init(backend, M, K, N, true);
++    ggml_backend_tensor_set(mm.W, b1.data(), 0, b1.size() * sizeof(block_q4_K));
++
++    if (subtest == "nonoom-meminfo") {
++        g_hip_inject->fail_meminfo_err.store(1, std::memory_order_release); // hipErrorInvalidValue
++    } else if (subtest == "nonoom-malloc") {
++        setenv("GGML_HIP_GLIMMER_Q4K_RESERVE_BYTES", "0", 1);
++        g_hip_inject->fail_malloc_non_oom_err.store(1, std::memory_order_release);
++        g_hip_inject->fail_malloc_non_oom_size.store(l.nbytes, std::memory_order_release);
++    } else {
++        std::fprintf(stderr, "unknown subtest: %s\n", subtest.c_str());
++        std::exit(2);
++    }
++
++    (void) mm.run(backend, x.data(), M, K, N);
++    // Reaching here means the non-OOM error was swallowed! Exit 0 so parent catches the bug.
++    mm.free_all();
++    ggml_backend_free(backend);
++}
++
++// Test 11: Verify GGML_HIP_GLIMMER_Q4K unset runs stock with zero packing and zero dispatches.
++static void test_disabled_runs_stock() {
++    const int64_t M = 2048, K = 2048, N = 8;
++    auto blocks = make_uniform_q4k(M, K, 1101);
++    auto x = make_activations(K, N, 1102);
++    auto ref = cpu_ref_mul_mat(blocks.data(), x.data(), M, K, N);
++
++    ggml_backend_t backend = create_rocm_backend();
++    simple_mulmat_ctx mm;
++    mm.init(backend, M, K, N, true);
++    ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++    auto got = mm.run(backend, x.data(), M, K, N);
++    CHECK(rel_rms_err(got, ref) < 2e-2f, "disabled stock path mismatch");
++    mm.free_all();
++
++    const glimmer_stats after = free_backend_and_read_stats(backend);
++    CHECK(after.parsed, "failed to parse stats");
++    CHECK(after.dispatched == 0 && after.tensors_packed == 0 && after.packed_bytes_tot == 0 && after.invalidations == 0,
++          "disabled path should not touch glimmer Q4_K (disp=%lu packed=%lu bytes=%lu inv=%lu)",
++          after.dispatched, after.tensors_packed, after.packed_bytes_tot, after.invalidations);
++    std::printf("[PASS] test_disabled_runs_stock (M=2048 default-eligible shape, zero packs, zero dispatches)\n");
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    g_self_exe = argv[0];
++    bool expect_disabled = false;
++    std::string mode = "full";
++    std::string subtest;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--expect-disabled") == 0) {
++            expect_disabled = true;
++        } else if (std::strcmp(argv[i], "--backend-dir") == 0 && i + 1 < argc) {
++            g_backend_dir = argv[++i];
++        } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
++            mode = argv[++i];
++        } else if (std::strcmp(argv[i], "--subtest") == 0 && i + 1 < argc) {
++            subtest = argv[++i];
++        } else if (std::strcmp(argv[i], "--allow-prod-malloc-swallow") == 0) {
++            g_allow_prod_malloc_swallow = true;
++        }
++    }
++
++    // Load test-glimmer-hip-inject.so globally BEFORE ggml loads libggml-hip.so so hipMalloc/hipFree/hipMemGetInfo
++    // calls inside libggml-hip.so bind to our interposer.
++    {
++        std::string inject_path;
++        const size_t slash = g_self_exe.rfind('/');
++        if (slash != std::string::npos) {
++            inject_path = g_self_exe.substr(0, slash + 1) + "libtest-glimmer-hip-inject.so";
++        } else {
++            inject_path = "./libtest-glimmer-hip-inject.so";
++        }
++        void * ih = dlopen(inject_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
++        if (ih == nullptr && !g_backend_dir.empty()) {
++            inject_path = g_backend_dir + "/libtest-glimmer-hip-inject.so";
++            ih = dlopen(inject_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
++        }
++        if (ih != nullptr) {
++            using get_state_fn = test_glimmer_hip_inject_state * (*)();
++            auto fn = reinterpret_cast<get_state_fn>(dlsym(ih, "test_glimmer_hip_inject_get_state"));
++            if (fn != nullptr) {
++                g_hip_inject = fn();
++            }
++        }
++    }
++
++    if (!g_backend_dir.empty()) {
++        ggml_backend_load_all_from_path(g_backend_dir.c_str());
++    } else {
++        ggml_backend_load_all();
++    }
++
++    // Resolve optional hook & dispatched-count symbols from the loaded libggml-hip.so.
++    {
++        void * hh = nullptr;
++        if (!g_backend_dir.empty()) {
++            hh = dlopen((g_backend_dir + "/libggml-hip.so").c_str(), RTLD_NOLOAD | RTLD_LAZY);
++        }
++        if (hh == nullptr) {
++            hh = dlopen("libggml-hip.so", RTLD_NOLOAD | RTLD_LAZY);
++        }
++        void * scope = hh != nullptr ? hh : RTLD_DEFAULT;
++        g_set_test_hooks = reinterpret_cast<set_test_hooks_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_set_test_hooks"));
++        g_dispatched_fn  = reinterpret_cast<dispatched_count_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_dispatched_count"));
++    }
++
++    // Enable stats (including per-shape dispatch counters) before any dispatch runs.
++    setenv("GGML_HIP_GLIMMER_Q4K_STATS", "1", 1);
++
++    if (!subtest.empty()) {
++        run_nonoom_subtest(subtest);
++        return 0;
++    }
++
++    if (expect_disabled) {
++        test_disabled_runs_stock();
++        std::printf("ALL DISABLED CHECKS PASSED\n");
++        return 0;
++    }
++
++    if (mode == "defaults") {
++        test_default_eligible_shapes_and_fallbacks();
++        std::printf("ALL DEFAULT-THRESHOLD CHECKS PASSED\n");
++        return 0;
++    }
++
++    test_host_roundtrip_and_uniform_check();
++
++    glimmer_stats st;
++    st = test_gpu_roundtrip_every_value(st);
++    st = test_one_uneven_block_refuses(st);
++    st = test_odd_row_counts_and_per_shape(st);
++    st = test_views_and_misaligned_src1_refuse(st);
++    st = test_overwritten_weights_all_hooks(st);
++    st = test_captured_graph_rewritten_weights(st);
++    st = test_concurrent_two_contexts_replay_and_reload(st);
++    st = test_oom_and_near_capacity(st);
++    st = test_freed_buffers_no_leaks(st);
++
++    std::printf("ALL GLIMMER Q4_K BUFFER, CONCURRENCY & LIFECYCLE TESTS PASSED\n");
++    return 0;
++}
+-- 
+2.56.1
+

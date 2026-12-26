@@ -1,0 +1,7 @@
+DIFF  glimmer_q4k_check_kernel(char const*, int*, long) 81 56e085323406 86 1cc2af445d5b
+SAME  glimmer_q4k_pack_kernel(char const*, HIP_vector_type<unsigned int, 4u>*, HIP_vector_type<float, 2u>*, long, lo 397 0f7a5f4c987c 397 0f7a5f4c987c
+SAME  void glimmer_q4k_mul_mat_kernel<false, 0>(HIP_vector_type<unsigned int, 4u> const*, HIP_vector_type<float, 2u> 1107 6263b1738f34 1107 6263b1738f34
+SAME  void glimmer_q4k_mul_mat_kernel<false, 1>(HIP_vector_type<unsigned int, 4u> const*, HIP_vector_type<float, 2u> 440 5a0bbc7afb5e 440 5a0bbc7afb5e
+SAME  void glimmer_q4k_mul_mat_kernel<false, 2>(HIP_vector_type<unsigned int, 4u> const*, HIP_vector_type<float, 2u> 790 0c96df5c1b28 790 0c96df5c1b28
+SAME  void glimmer_q4k_mul_mat_kernel<true, 0>(HIP_vector_type<unsigned int, 4u> const*, HIP_vector_type<float, 2u>  908 3536c7fd9bad 908 3536c7fd9bad
+functions: 6 and 6; same 5, different or only in one 1

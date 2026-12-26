@@ -1,0 +1,338 @@
+"""Original Python implementation written from scratch for deterministic evaluation.
+
+Implements a discrete-event workflow DAG scheduler with critical-path priority
+ordering, typed resource pools, bounded retry backoff, and schedule invariant checks.
+"""
+
+from __future__ import annotations
+
+import heapq
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+
+class TaskStatus(Enum):
+    PENDING = "pending"
+    READY = "ready"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class ResourceDemand:
+    cpu_cores: int = 1
+    memory_mib: int = 256
+    gpu_slots: int = 0
+
+    def fits_in(self, capacity: "ResourceDemand") -> bool:
+        return (
+            self.cpu_cores <= capacity.cpu_cores
+            and self.memory_mib <= capacity.memory_mib
+            and self.gpu_slots <= capacity.gpu_slots
+        )
+
+    def add(self, other: "ResourceDemand") -> "ResourceDemand":
+        return ResourceDemand(
+            cpu_cores=self.cpu_cores + other.cpu_cores,
+            memory_mib=self.memory_mib + other.memory_mib,
+            gpu_slots=self.gpu_slots + other.gpu_slots,
+        )
+
+    def sub(self, other: "ResourceDemand") -> "ResourceDemand":
+        return ResourceDemand(
+            cpu_cores=self.cpu_cores - other.cpu_cores,
+            memory_mib=self.memory_mib - other.memory_mib,
+            gpu_slots=self.gpu_slots - other.gpu_slots,
+        )
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    task_id: str
+    duration_ms: int
+    demand: ResourceDemand
+    deps: Tuple[str, ...] = ()
+    max_retries: int = 0
+    retry_backoff_ms: int = 100
+    deadline_ms: Optional[int] = None
+    fail_on_attempts: Tuple[int, ...] = ()
+
+
+@dataclass
+class AttemptRecord:
+    task_id: str
+    attempt: int
+    start_ms: int
+    end_ms: int
+    succeeded: bool
+
+
+@dataclass
+class ScheduleReport:
+    makespan_ms: int
+    statuses: Dict[str, TaskStatus]
+    attempts: List[AttemptRecord]
+    critical_path_ms: Dict[str, int]
+    peak_usage: ResourceDemand
+    missed_deadlines: List[str] = field(default_factory=list)
+
+
+class CycleError(ValueError):
+    """Raised when the task dependency graph contains a cycle."""
+
+
+class GraphValidationError(ValueError):
+    """Raised when a DAG definition references missing tasks or impossible demands."""
+
+
+def validate_dag(specs: Sequence[TaskSpec], cluster_cap: ResourceDemand) -> Tuple[List[str], Dict[str, int]]:
+    """Validate acyclicity, dependencies, and capacities; return topo order and critical path lengths."""
+    by_id: Dict[str, TaskSpec] = {}
+    for spec in specs:
+        if spec.task_id in by_id:
+            raise GraphValidationError(f"duplicate task id: {spec.task_id}")
+        if spec.duration_ms <= 0:
+            raise GraphValidationError(f"task {spec.task_id} must have positive duration")
+        if not spec.demand.fits_in(cluster_cap):
+            raise GraphValidationError(
+                f"task {spec.task_id} demand {spec.demand} exceeds cluster capacity {cluster_cap}"
+            )
+        by_id[spec.task_id] = spec
+
+    indegree: Dict[str, int] = {tid: 0 for tid in by_id}
+    children: Dict[str, List[str]] = defaultdict(list)
+    for spec in specs:
+        for dep in spec.deps:
+            if dep not in by_id:
+                raise GraphValidationError(f"task {spec.task_id} depends on unknown task {dep}")
+            children[dep].append(spec.task_id)
+            indegree[spec.task_id] += 1
+
+    queue: deque[str] = deque(sorted(tid for tid, deg in indegree.items() if deg == 0))
+    topo: List[str] = []
+    while queue:
+        cur = queue.popleft()
+        topo.append(cur)
+        for nxt in sorted(children[cur]):
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                queue.append(nxt)
+
+    if len(topo) != len(by_id):
+        stuck = sorted(tid for tid, deg in indegree.items() if deg > 0)
+        raise CycleError(f"dependency cycle involving tasks: {', '.join(stuck)}")
+
+    # Bottom-level critical path length: duration plus max critical path among descendants.
+    cp_ms: Dict[str, int] = {}
+    for tid in reversed(topo):
+        desc_max = max((cp_ms[c] for c in children[tid]), default=0)
+        cp_ms[tid] = by_id[tid].duration_ms + desc_max
+    return topo, cp_ms
+
+
+class DagSimulator:
+    """Deterministic discrete-event scheduler using critical-path-first backfilling."""
+
+    def __init__(self, specs: Sequence[TaskSpec], capacity: ResourceDemand) -> None:
+        self.capacity = capacity
+        self.topo_order, self.cp_ms = validate_dag(specs, capacity)
+        self.specs: Dict[str, TaskSpec] = {s.task_id: s for s in specs}
+        self.children: Dict[str, List[str]] = defaultdict(list)
+        for s in specs:
+            for dep in s.deps:
+                self.children[dep].append(s.task_id)
+
+    def _priority_key(self, task_id: str) -> Tuple[int, int, str]:
+        spec = self.specs[task_id]
+        # Prefer longer remaining critical path, then tighter deadline, then lexicographic id.
+        deadline_rank = spec.deadline_ms if spec.deadline_ms is not None else (1 << 60)
+        return (-self.cp_ms[task_id], deadline_rank, task_id)
+
+    def run(self) -> ScheduleReport:
+        now_ms = 0
+        used = ResourceDemand(0, 0, 0)
+        peak = ResourceDemand(0, 0, 0)
+
+        statuses: Dict[str, TaskStatus] = {tid: TaskStatus.PENDING for tid in self.specs}
+        remaining_deps: Dict[str, int] = {tid: len(s.deps) for tid, s in self.specs.items()}
+        attempt_counts: Dict[str, int] = {tid: 0 for tid in self.specs}
+        ready_set: Set[str] = set()
+        attempts: List[AttemptRecord] = []
+
+        # Event heap entries: (timestamp_ms, event_order, event_type, task_id)
+        # event_order: 0 = finish running task, 1 = retry backoff becomes ready
+        events: List[Tuple[int, int, str, str]] = []
+
+        for tid in self.topo_order:
+            if remaining_deps[tid] == 0:
+                statuses[tid] = TaskStatus.READY
+                ready_set.add(tid)
+
+        def try_dispatch() -> None:
+            nonlocal used, peak
+            ordered = sorted(ready_set, key=self._priority_key)
+            for tid in ordered:
+                spec = self.specs[tid]
+                available = self.capacity.sub(used)
+                if spec.demand.fits_in(available):
+                    ready_set.remove(tid)
+                    used = used.add(spec.demand)
+                    peak = ResourceDemand(
+                        cpu_cores=max(peak.cpu_cores, used.cpu_cores),
+                        memory_mib=max(peak.memory_mib, used.memory_mib),
+                        gpu_slots=max(peak.gpu_slots, used.gpu_slots),
+                    )
+                    attempt_counts[tid] += 1
+                    statuses[tid] = TaskStatus.RUNNING
+                    finish_ms = now_ms + spec.duration_ms
+                    heapq.heappush(events, (finish_ms, 0, "finish", tid))
+
+        def cancel_descendants(failed_tid: str) -> None:
+            stack = list(self.children[failed_tid])
+            while stack:
+                cur = stack.pop()
+                if statuses[cur] in (TaskStatus.PENDING, TaskStatus.READY):
+                    statuses[cur] = TaskStatus.CANCELLED
+                    ready_set.discard(cur)
+                    stack.extend(self.children[cur])
+
+        try_dispatch()
+
+        while events:
+            next_time = events[0][0]
+            now_ms = next_time
+            while events and events[0][0] == now_ms:
+                _, _, etype, tid = heapq.heappop(events)
+                spec = self.specs[tid]
+                if etype == "finish":
+                    used = used.sub(spec.demand)
+                    attempt_num = attempt_counts[tid]
+                    failed = attempt_num in spec.fail_on_attempts
+                    attempts.append(
+                        AttemptRecord(
+                            task_id=tid,
+                            attempt=attempt_num,
+                            start_ms=now_ms - spec.duration_ms,
+                            end_ms=now_ms,
+                            succeeded=not failed,
+                        )
+                    )
+                    if not failed:
+                        statuses[tid] = TaskStatus.SUCCEEDED
+                        for child in self.children[tid]:
+                            if statuses[child] == TaskStatus.PENDING:
+                                remaining_deps[child] -= 1
+                                if remaining_deps[child] == 0:
+                                    statuses[child] = TaskStatus.READY
+                                    ready_set.add(child)
+                    elif attempt_num <= spec.max_retries:
+                        statuses[tid] = TaskStatus.PENDING
+                        delay = spec.retry_backoff_ms * (1 << (attempt_num - 1))
+                        heapq.heappush(events, (now_ms + delay, 1, "retry", tid))
+                    else:
+                        statuses[tid] = TaskStatus.FAILED
+                        cancel_descendants(tid)
+                elif etype == "retry":
+                    if statuses[tid] == TaskStatus.PENDING:
+                        statuses[tid] = TaskStatus.READY
+                        ready_set.add(tid)
+
+            try_dispatch()
+
+        missed: List[str] = []
+        finish_by_task: Dict[str, int] = {}
+        for rec in attempts:
+            if rec.succeeded:
+                finish_by_task[rec.task_id] = rec.end_ms
+        for tid, spec in sorted(self.specs.items()):
+            if spec.deadline_ms is not None:
+                done = finish_by_task.get(tid)
+                if done is None or done > spec.deadline_ms:
+                    missed.append(tid)
+
+        return ScheduleReport(
+            makespan_ms=now_ms,
+            statuses=statuses,
+            attempts=attempts,
+            critical_path_ms=self.cp_ms,
+            peak_usage=peak,
+            missed_deadlines=missed,
+        )
+
+
+def verify_schedule_invariants(
+    specs: Sequence[TaskSpec],
+    capacity: ResourceDemand,
+    report: ScheduleReport,
+) -> List[str]:
+    """Check dependency ordering, resource bounds, and status consistency on a completed schedule."""
+    errors: List[str] = []
+    spec_map = {s.task_id: s for s in specs}
+
+    # Verify dependency completion precedes dependent start.
+    success_end: Dict[str, int] = {}
+    first_start: Dict[str, int] = {}
+    for rec in report.attempts:
+        first_start[rec.task_id] = min(first_start.get(rec.task_id, rec.start_ms), rec.start_ms)
+        if rec.succeeded:
+            success_end[rec.task_id] = rec.end_ms
+
+    for tid, start in first_start.items():
+        for dep in spec_map[tid].deps:
+            if dep not in success_end:
+                errors.append(f"{tid} started without succeeded dependency {dep}")
+            elif start < success_end[dep]:
+                errors.append(f"{tid} started at {start} before {dep} ended at {success_end[dep]}")
+
+    # Sweep-line verification that concurrent resource usage never exceeds cluster capacity.
+    deltas: List[Tuple[int, int, ResourceDemand]] = []
+    for rec in report.attempts:
+        d = spec_map[rec.task_id].demand
+        deltas.append((rec.start_ms, 1, d))
+        deltas.append((rec.end_ms, 0, d))
+    deltas.sort(key=lambda item: (item[0], item[1]))
+
+    live = ResourceDemand(0, 0, 0)
+    for ts, kind, dem in deltas:
+        live = live.add(dem) if kind == 1 else live.sub(dem)
+        if not live.fits_in(capacity):
+            errors.append(f"resource overshoot at t={ts}: live={live} > cap={capacity}")
+        if live.cpu_cores < 0 or live.memory_mib < 0 or live.gpu_slots < 0:
+            errors.append(f"negative resource accounting at t={ts}: live={live}")
+
+    return errors
+
+
+def build_sample_workflow() -> Tuple[List[TaskSpec], ResourceDemand]:
+    """Construct a realistic ETL + model-scoring pipeline for self-verification."""
+    cap = ResourceDemand(cpu_cores=8, memory_mib=8192, gpu_slots=1)
+    tasks = [
+        TaskSpec("ingest_a", 120, ResourceDemand(2, 1024, 0)),
+        TaskSpec("ingest_b", 180, ResourceDemand(2, 1024, 0)),
+        TaskSpec("clean_a", 90, ResourceDemand(2, 1024, 0), deps=("ingest_a",), max_retries=1, retry_backoff_ms=50, fail_on_attempts=(1,)),
+        TaskSpec("clean_b", 110, ResourceDemand(4, 2048, 0), deps=("ingest_b",)),
+        TaskSpec("join_features", 150, ResourceDemand(4, 4096, 0), deps=("clean_a", "clean_b")),
+        TaskSpec("gpu_score", 200, ResourceDemand(2, 2048, 1), deps=("join_features",), deadline_ms=750),
+        TaskSpec("audit_summary", 60, ResourceDemand(1, 512, 0), deps=("clean_b",)),
+        TaskSpec("publish", 40, ResourceDemand(1, 512, 0), deps=("gpu_score", "audit_summary")),
+    ]
+    return tasks, cap
+
+
+def _self_test() -> None:
+    tasks, cap = build_sample_workflow()
+    sim = DagSimulator(tasks, cap)
+    report = sim.run()
+    assert report.statuses["publish"] == TaskStatus.SUCCEEDED
+    assert not report.missed_deadlines, f"unexpected missed deadlines: {report.missed_deadlines}"
+    errs = verify_schedule_invariants(tasks, cap, report)
+    assert not errs, f"invariant violations: {errs}"
+    assert report.peak_usage.fits_in(cap)
+
+
+if __name__ == "__main__":
+    _self_test()

@@ -1,0 +1,64 @@
+{
+  "tool": "vk_logits_check",
+  "schema_version": 2,
+  "run_id": "011889a4bb36479795d9c20cffc5354c",
+  "device": "AMD Radeon Graphics",
+  "provenance": {"device": "AMD Radeon Graphics", "libggml_hip_sha256": "f0ed42b95aa25d659f0c64c8ef69d69ebd908846d71d81c7e7e747f1d82f7608", "libllama_sha256": "8d872423260cd60a7bf572a1737154fb612b467d5cacf93d463bc7e75e8804e0", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {}},
+  "ref_logits_sha256": "2dd0df7a172cb38e44f1d38f7269c9215fd69871ff585f6296a6e409e4ddae04",
+  "ref_meta": {"device": "AMD Radeon 8065S (RADV STRIX_HALO)", "libggml_vulkan_sha256": "4a2c947704db6e38fbf0d53bd32879b10f29338648c19db24178712334f01585", "libllama_sha256": "a2c7470e7401c27c5ce8353b5c33f6451b17ad791207d5981913c1e2d4051aa3", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {"GGML_VK_DISABLE_COOPMAT": "1", "GGML_VK_DISABLE_COOPMAT2": "1", "GGML_VK_DISABLE_F16": "1", "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT": "1"}, "texts_sha256": {"c1_rust_wal_engine": "cb027098cba456b6d370e604cdf45a615ca0597894cc07b8228602574d636bcb"}},
+  "n_tokens_ref": 2040,
+  "n_vocab": 202048,
+  "ub_ref": 8,
+  "fault_mode": "none",
+  "corrupt_injected": false,
+  "sections": [
+    {"name": "c1_rust_wal_engine", "start": 0, "end": 2040}
+  ],
+  "results": [
+    {
+      "ub": 8, "n_eval": 2040, "elapsed_s": 24.119, "logits_sha256": "80a07b9a8223455415a494f972359a860ed876776c6feb7d0606936fff648477",
+      "vs_ref": {
+        "n_eval": 2040, "bitwise_equal": false,
+        "mean_kl": 0.000192473482, "p99_kl": 0.00332628478, "worst_kl": 0.0213635056, "worst_kl_pos": 1409,
+        "top20_p99_logit_err": 2.54946768, "top20_max_logit_err": 7.69368696, "top20_max_pos": 566,
+        "max_logit_err": 7.69368696, "max_logit_err_pos": 566,
+        "nan_count": 0, "inf_count": 0,
+        "changed_greedy_count": 5, "max_changed_base_margin": 0.142791748,
+        "per_section": [
+          {"name": "c1_rust_wal_engine", "n_eval": 2040, "mean_kl": 0.000192473482, "p99_kl": 0.00332628478, "worst_kl": 0.0213635056, "top20_p99_logit_err": 2.54946768, "top20_max_logit_err": 7.69368696, "max_logit_err": 7.69368696, "changed_greedy_count": 5, "max_changed_base_margin": 0.142791748}
+        ],
+        "changed_greedy": [{"pos": 2, "base_tok": 38, "cand_tok": 2017, "base_margin": 0.0113239, "kl": 0.000827776, "top20_max_err": 0.255352, "max_logit_err": 0.467444}, {"pos": 36, "base_tok": 16902, "cand_tok": 55774, "base_margin": 0.00996304, "kl": 0.000758831, "top20_max_err": 0.0914097, "max_logit_err": 0.230234}, {"pos": 345, "base_tok": 119572, "cand_tok": 117465, "base_margin": 0.142792, "kl": 0.00883461, "top20_max_err": 0.283875, "max_logit_err": 0.832454}, {"pos": 356, "base_tok": 30328, "cand_tok": 119572, "base_margin": 0.00236893, "kl": 0.0102102, "top20_max_err": 0.242243, "max_logit_err": 1.32849}, {"pos": 1581, "base_tok": 4398, "cand_tok": 10669, "base_margin": 0.0196114, "kl": 0.000812897, "top20_max_err": 0.105528, "max_logit_err": 0.428394}]
+      }
+    },
+    {
+      "ub": 9, "n_eval": 2034, "elapsed_s": 22.514, "logits_sha256": "9622b8b0948a248c905d807264e21d3222a5c9f8d3b8539073c243bbc4e87083",
+      "vs_ref": {
+        "n_eval": 2034, "bitwise_equal": false,
+        "mean_kl": 0.000248596454, "p99_kl": 0.00388326469, "worst_kl": 0.0654951718, "worst_kl_pos": 686,
+        "top20_p99_logit_err": 3.1431303, "top20_max_logit_err": 7.49609232, "top20_max_pos": 566,
+        "max_logit_err": 7.62571335, "max_logit_err_pos": 1186,
+        "nan_count": 0, "inf_count": 0,
+        "changed_greedy_count": 7, "max_changed_base_margin": 0.142791748,
+        "per_section": [
+          {"name": "c1_rust_wal_engine", "n_eval": 2034, "mean_kl": 0.000248596454, "p99_kl": 0.00388326469, "worst_kl": 0.0654951718, "top20_p99_logit_err": 3.1431303, "top20_max_logit_err": 7.49609232, "max_logit_err": 7.62571335, "changed_greedy_count": 7, "max_changed_base_margin": 0.142791748}
+        ],
+        "changed_greedy": [{"pos": 2, "base_tok": 38, "cand_tok": 2017, "base_margin": 0.0113239, "kl": 0.000827776, "top20_max_err": 0.255352, "max_logit_err": 0.467444}, {"pos": 36, "base_tok": 16902, "cand_tok": 55774, "base_margin": 0.00996304, "kl": 0.00107706, "top20_max_err": 0.107145, "max_logit_err": 0.279882}, {"pos": 78, "base_tok": 82418, "cand_tok": 133865, "base_margin": 0.0229168, "kl": 0.000583388, "top20_max_err": 0.179985, "max_logit_err": 0.849752}, {"pos": 345, "base_tok": 119572, "cand_tok": 117465, "base_margin": 0.142792, "kl": 0.0161995, "top20_max_err": 0.330767, "max_logit_err": 2.1919}, {"pos": 356, "base_tok": 30328, "cand_tok": 119572, "base_margin": 0.00236893, "kl": 0.0189578, "top20_max_err": 0.331757, "max_logit_err": 1.34789}, {"pos": 842, "base_tok": 383, "cand_tok": 493, "base_margin": 0.0924072, "kl": 0.0072677, "top20_max_err": 0.170864, "max_logit_err": 0.354097}, {"pos": 1411, "base_tok": 319, "cand_tok": 195029, "base_margin": 0.0092907, "kl": 0.000264078, "top20_max_err": 0.438468, "max_logit_err": 0.609413}]
+      }
+    },
+    {
+      "ub": 16, "n_eval": 2032, "elapsed_s": 12.903, "logits_sha256": "9ea212ad4e7bb5668f985a9ac492a1f8b3ba9e57ae45b4795cbe7126acf3cc70",
+      "vs_ref": {
+        "n_eval": 2032, "bitwise_equal": false,
+        "mean_kl": 0.000191850314, "p99_kl": 0.00346027919, "worst_kl": 0.0162037661, "worst_kl_pos": 1469,
+        "top20_p99_logit_err": 3.23830843, "top20_max_logit_err": 7.69368696, "top20_max_pos": 566,
+        "max_logit_err": 9.37253523, "max_logit_err_pos": 1698,
+        "nan_count": 0, "inf_count": 0,
+        "changed_greedy_count": 7, "max_changed_base_margin": 0.217061996,
+        "per_section": [
+          {"name": "c1_rust_wal_engine", "n_eval": 2032, "mean_kl": 0.000191850314, "p99_kl": 0.00346027919, "worst_kl": 0.0162037661, "top20_p99_logit_err": 3.23830843, "top20_max_logit_err": 7.69368696, "max_logit_err": 9.37253523, "changed_greedy_count": 7, "max_changed_base_margin": 0.217061996}
+        ],
+        "changed_greedy": [{"pos": 2, "base_tok": 38, "cand_tok": 2017, "base_margin": 0.0113239, "kl": 0.000827776, "top20_max_err": 0.255352, "max_logit_err": 0.467444}, {"pos": 36, "base_tok": 16902, "cand_tok": 55774, "base_margin": 0.00996304, "kl": 0.000758831, "top20_max_err": 0.0914097, "max_logit_err": 0.230234}, {"pos": 345, "base_tok": 119572, "cand_tok": 117465, "base_margin": 0.142792, "kl": 0.00883461, "top20_max_err": 0.283875, "max_logit_err": 0.832454}, {"pos": 356, "base_tok": 30328, "cand_tok": 119572, "base_margin": 0.00236893, "kl": 0.0102102, "top20_max_err": 0.242243, "max_logit_err": 1.32849}, {"pos": 1411, "base_tok": 319, "cand_tok": 195029, "base_margin": 0.0092907, "kl": 0.00088971, "top20_max_err": 0.149886, "max_logit_err": 0.310283}, {"pos": 1704, "base_tok": 319, "cand_tok": 92115, "base_margin": 0.169571, "kl": 0.00502652, "top20_max_err": 0.248957, "max_logit_err": 0.56592}, {"pos": 1889, "base_tok": 373, "cand_tok": 4114, "base_margin": 0.217062, "kl": 0.016092, "top20_max_err": 0.416037, "max_logit_err": 0.862035}]
+      }
+    }
+  ]
+}

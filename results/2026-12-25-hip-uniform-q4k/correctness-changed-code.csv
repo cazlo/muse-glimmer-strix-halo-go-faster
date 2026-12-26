@@ -1,0 +1,39 @@
+run,rows,position,reference_token,token,reference_margin,kl
+kernel and small patch (rc1 default),1,193,54452,15522,0.107422,0.00276925
+kernel and small patch (rc1 default),1,252,2386,4479,0.0245819,0.00141696
+kernel and small patch (rc1 default),1,329,30572,10667,0.280071,0.089388
+kernel and small patch (rc1 default),2,179,2423,6508,0.221384,0.025675
+kernel and small patch (rc1 default),2,193,54452,15522,0.107422,0.0056742
+kernel and small patch (rc1 default),2,252,2386,4479,0.0245819,0.0022669
+kernel and small patch (rc1 default),2,329,30572,10667,0.280071,0.0919524
+kernel and small patch (rc1 default),3,76,6195,2751,0.0160713,0.00713224
+kernel and small patch (rc1 default),3,179,2423,6508,0.221384,0.024969
+kernel and small patch (rc1 default),3,193,54452,15522,0.107422,0.002933
+kernel and small patch (rc1 default),3,252,2386,4479,0.0245819,0.00701744
+kernel and small patch (rc1 default),3,278,4479,3387,0.290222,0.0133195
+kernel and small patch (rc1 default),3,329,30572,10667,0.280071,0.0705468
+kernel and small patch (rc1 default),8,179,2423,6508,0.221384,0.010384
+kernel and small patch (rc1 default),8,252,2386,4479,0.0245819,0.00311326
+kernel and small patch (rc1 default),8,329,30572,10667,0.280071,0.054374
+kernel and small patch (rc1 default),9,252,2386,4479,0.0245819,0.00176512
+kernel and small patch (rc1 default),9,329,30572,10667,0.280071,0.0403022
+kernel and small patch (rc1 default),12,179,2423,6508,0.221384,0.010384
+kernel and small patch (rc1 default),12,252,2386,4479,0.0245819,0.00311326
+kernel and small patch (rc1 default),12,329,30572,10667,0.280071,0.054374
+kernel and small patch (rc1 default),16,179,2423,6508,0.221384,0.010384
+kernel and small patch (rc1 default),16,252,2386,4479,0.0245819,0.00311326
+kernel and small patch (rc1 default),16,329,30572,10667,0.280071,0.054374
+"kernel alone, diagnostic",3,76,6195,2751,0.0160713,0.00713224
+"kernel alone, diagnostic",3,179,2423,6508,0.221384,0.024969
+"kernel alone, diagnostic",3,193,54452,15522,0.107422,0.002933
+"kernel alone, diagnostic",3,252,2386,4479,0.0245819,0.00701744
+"kernel alone, diagnostic",3,278,4479,3387,0.290222,0.0133195
+"kernel alone, diagnostic",3,329,30572,10667,0.280071,0.0705468
+"small patch alone, diagnostic",3,252,2386,4479,0.0245819,0.00246614
+"kernel from 1 column, experimental",1,179,2423,6508,0.221384,0.0231728
+"kernel from 1 column, experimental",1,193,54452,15522,0.107422,0.00598173
+"kernel from 1 column, experimental",2,64,11054,312,0.558823,0.0357853
+"kernel from 1 column, experimental",2,179,2423,6508,0.221384,0.0279255
+"kernel from 1 column, experimental",2,193,54452,15522,0.107422,0.00844151
+"kernel from 1 column, experimental",2,252,2386,1263,0.0245819,0.0083996
+"kernel from 1 column, experimental",2,329,30572,10667,0.280071,0.0290011

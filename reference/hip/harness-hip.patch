@@ -73,7 +73,17 @@
             << "\", \"model_gguf_sha256\": \"" << model_sha256
 --- a/vk_mulmat_check.cpp
 +++ b/vk_mulmat_check.cpp
-@@ -162,6 +162,43 @@
+@@ -23,6 +23,9 @@
+ #include "ggml-backend.h"
+ #include "gguf.h"
+ #include "provenance.h"
++#ifdef CHECK_HIP
++#include <dlfcn.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -162,6 +165,74 @@
      }
  }
  
@@ -106,10 +116,41 @@
 +static constexpr int N_QUANT = 1;
 +#endif
 +
-+// Where the Q4_K reference for a product of N columns starts. mm.cu:440-521: matrix-vector kernel at 1 and 2 columns,
-+// and up to 8 where the few-column kernel is refused (K < 2048 or activations not aligned to 16 bytes).
-+static size_t quant_ref_offset(size_t ref_size, int64_t M, int64_t K, int64_t N, int64_t N_max, bool aligned) {
++#ifdef CHECK_HIP
++using glimmer_dispatched_count_fn = uint64_t (*)(void);
++static glimmer_dispatched_count_fn g_glimmer_dispatched_fn = nullptr;
++
++static void init_glimmer_dispatched_probe(const std::string & backend_dir) {
++    void * h = nullptr;
++    if (!backend_dir.empty()) {
++        h = dlopen((backend_dir + "/" CHECK_LIB).c_str(), RTLD_NOLOAD | RTLD_LAZY);
++    }
++    if (h == nullptr) {
++        h = dlopen(CHECK_LIB, RTLD_NOLOAD | RTLD_LAZY);
++    }
++    g_glimmer_dispatched_fn = reinterpret_cast<glimmer_dispatched_count_fn>(
++        dlsym(h != nullptr ? h : RTLD_DEFAULT, "ggml_cuda_glimmer_q4k_dispatched_count"));
++}
++#endif
++
++static uint64_t glimmer_dispatched_count() {
++#ifdef CHECK_HIP
++    return g_glimmer_dispatched_fn ? g_glimmer_dispatched_fn() : 0;
++#else
++    return 0;
++#endif
++}
++
++// Where the Q4_K reference for a product of N columns starts.
++// If the glimmer uniform Q4_K path actually dispatched for this case (observed via the backend counter,
++// independent of MIN_ROWS / MIN_COLS / MAX_COLS / OOM), it always quantizes src1 with DS4 (variant 1).
++// Otherwise stock mm.cu:440-521 uses matrix-vector (variant 0) at N<=2 and at N<=8 when K<2048 or misaligned.
++static size_t quant_ref_offset(size_t ref_size, int64_t M, int64_t K, int64_t N, int64_t N_max,
++                               bool aligned, bool glimmer_ran) {
 +    if (ref_size != (size_t)(2 * M * N_max)) return 0;
++    if (glimmer_ran) {
++        return (size_t)(M * N_max);
++    }
 +    const bool vec = N <= 2 || (N <= 8 && (K < 2048 || !aligned));
 +    return vec ? 0 : (size_t)(M * N_max);
 +}
@@ -117,7 +158,7 @@
  void compute_q4k_references(
      const block_q4_K_local * W,
      const float * B,
-@@ -171,11 +208,16 @@
+@@ -171,11 +242,16 @@
  {
      const int64_t nb_k = K / QK_K;
      ref_f64.assign((size_t)(M * N_max), 0.0);
@@ -137,7 +178,7 @@
      }
  
      unsigned n_threads = std::thread::hardware_concurrency();
-@@ -187,7 +229,7 @@
+@@ -187,7 +263,7 @@
          int64_t m0 = (M * tid) / n_threads;
          int64_t m1 = (M * (tid + 1)) / n_threads;
          std::vector<double> acc_f64((size_t)N_max);
@@ -146,7 +187,7 @@
  
          for (int64_t m = m0; m < m1; ++m) {
              std::fill(acc_f64.begin(), acc_f64.end(), 0.0);
-@@ -233,6 +275,8 @@
+@@ -233,6 +309,8 @@
                          s_f64 += wv[l] * (double)bx[l];
                      }
                      acc_f64[(size_t)n] += s_f64;
@@ -155,7 +196,7 @@
  
                      const Q8Subblock * sb_ptr = B_q8[(size_t)n].data() + sb_base;
                      double s_q8 = 0.0;
-@@ -251,7 +295,9 @@
+@@ -251,7 +329,9 @@
              }
  
              for (int64_t n = 0; n < N_max; ++n) {
@@ -166,11 +207,75 @@
                  ref_q8_f64[(size_t)(n * M + m)] = acc_q8[(size_t)n];
              }
          }
-@@ -854,12 +900,13 @@
+@@ -608,6 +688,7 @@
+     uint32_t vs_w17_max_ulp        = 0;
+     double   vs_w17_max_abs_err    = 0.0;
+     bool     has_vs_w17            = false;
++    bool     glimmer_dispatched    = false;
+     uint64_t output_hash           = 0;
+ };
+ 
+@@ -760,14 +841,20 @@
+     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+     ggml_init_params ip = { ggml_tensor_overhead() * 16, nullptr, true };
+     ggml_context * wctx = ggml_init(ip);
++    ggml_context * bctx = ggml_init(ip);
+     ggml_tensor * W_parent = ggml_new_tensor_2d(wctx, w_type, K, M + w_pad_before + w_pad_after);
+-    ggml_tensor * B_parent = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, (int64_t)(b_pad_floats + (size_t)(K * N_max) + b_pad_after_floats));
++    ggml_tensor * B_parent = ggml_new_tensor_1d(bctx, GGML_TYPE_F32, (int64_t)(b_pad_floats + (size_t)(K * N_max) + b_pad_after_floats));
+     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+-    if (!buf) {
++    ggml_backend_buffer_t bbuf = buf ? ggml_backend_alloc_ctx_tensors(bctx, backend) : nullptr;
++    if (!buf || !bbuf) {
+         std::fprintf(stderr, "ERROR: failed to allocate W/B tensors for %s\n", out.name.c_str());
++        if (bbuf) ggml_backend_buffer_free(bbuf);
++        if (buf) ggml_backend_buffer_free(buf);
++        ggml_free(bctx);
+         ggml_free(wctx);
+         return false;
+     }
++    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+ 
+     // Prepare host copies for upload & later readback integrity check
+     std::vector<uint8_t> w_host((size_t)(M + w_pad_before + w_pad_after) * w_row_bytes, 0x3C);
+@@ -796,7 +883,7 @@
+             if (!dispatch_guarded_mulmat(backend, buft, W_parent, B_parent, M, K, hi_cnt,
+                                          w_row_bytes, w_off, b_row_bytes, b_off + 8 * b_row_bytes,
+                                          c_offset_floats, false, false, tmp, unw, gc)) {
+-                ggml_backend_buffer_free(buf); ggml_free(wctx); return false;
++                ggml_backend_buffer_free(bbuf); ggml_backend_buffer_free(buf); ggml_free(bctx); ggml_free(wctx); return false;
+             }
+             std::memcpy(narrow_all.data() + 8 * M, tmp.data(), (size_t)(M * hi_cnt) * sizeof(float));
+         }
+@@ -805,7 +892,7 @@
+             if (!dispatch_guarded_mulmat(backend, buft, W_parent, B_parent, M, K, 2,
+                                          w_row_bytes, w_off, b_row_bytes, b_off + 15 * b_row_bytes,
+                                          c_offset_floats, false, false, tmp, unw, gc)) {
+-                ggml_backend_buffer_free(buf); ggml_free(wctx); return false;
++                ggml_backend_buffer_free(bbuf); ggml_backend_buffer_free(buf); ggml_free(bctx); ggml_free(wctx); return false;
+             }
+             std::memcpy(narrow_all.data() + 16 * M, tmp.data() + M, (size_t)M * sizeof(float));
+         }
+@@ -832,10 +919,11 @@
+         uint64_t unw = 0, gc = 0;
+         bool inj_unw = is_fault_target && (fault_mode == "unwritten_col") && (N == 9);
+         bool inj_oob = is_fault_target && (fault_mode == "oob_write") && (N == 9);
++        const uint64_t gl_before = glimmer_dispatched_count();
+         if (!dispatch_guarded_mulmat(backend, buft, W_parent, B_parent, M, K, N,
+                                      w_row_bytes, w_off, b_row_bytes, b_off,
+                                      c_offset_floats, inj_unw, inj_oob, gpu_out, unw, gc)) {
+-            ggml_backend_buffer_free(buf); ggml_free(wctx); return false;
++            ggml_backend_buffer_free(bbuf); ggml_backend_buffer_free(buf); ggml_free(bctx); ggml_free(wctx); return false;
+         }
+ 
+         if (N == 8 && have_narrow) {
+@@ -854,12 +942,15 @@
  
          double sum_sq_q8 = 0.0, sum_sq_f64 = 0.0, sum_sq_ref = 0.0;
          const size_t total = (size_t)(M * N);
-+        const size_t q8_off = quant_ref_offset(ref_q8_f64.size(), M, K, N, N_max, b_off % 16 == 0);
++        const bool glimmer_ran = (glimmer_dispatched_count() > gl_before);
++        rr.glimmer_dispatched = glimmer_ran;
++        const size_t q8_off = quant_ref_offset(ref_q8_f64.size(), M, K, N, N_max, b_off % 16 == 0, glimmer_ran);
          for (size_t idx = 0; idx < total; ++idx) {
              float gv = gpu_out[idx];
              if (std::isnan(gv)) { rr.nan_count++; continue; }
@@ -181,25 +286,91 @@
              double e_f64 = std::fabs((double)gv - r_f64);
              double e_q8  = std::fabs((double)gv - r_q8);
              if (e_f64 > rr.max_abs_err_f64) rr.max_abs_err_f64 = e_f64;
-@@ -1034,7 +1081,7 @@
+@@ -934,7 +1025,9 @@
+     for (size_t i = 0; i < b_host.size() * sizeof(float); ++i) if (bh1[i] != bh2[i]) bad_in++;
+     out.input_corrupted_bytes = bad_in;
+ 
++    ggml_backend_buffer_free(bbuf);
+     ggml_backend_buffer_free(buf);
++    ggml_free(bctx);
+     ggml_free(wctx);
+     return true;
+ }
+@@ -967,6 +1060,7 @@
+     ggml_tensor * tB2 = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, K, N_max);
+     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+     if (!wbuf) { ggml_free(wctx); return false; }
++    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+ 
+     ggml_backend_tensor_set(tW1, W1.data(), 0, W1.size() * sizeof(block_q4_K_local));
+     ggml_backend_tensor_set(tW2, W2.data(), 0, W2.size() * sizeof(block_q4_K_local));
+@@ -1004,16 +1098,19 @@
+         ggml_build_forward_expand(gf, C1);
+         ggml_build_forward_expand(gf, C2);
+         ggml_build_forward_expand(gf, C3);
++        const uint64_t gl_before = glimmer_dispatched_count();
+         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+             ggml_free(gctx); ggml_backend_buffer_free(cbuf); ggml_backend_buffer_free(wbuf); ggml_free(wctx);
+             return false;
+         }
++        const bool glimmer_ran = (glimmer_dispatched_count() > gl_before);
+ 
+         std::vector<uint32_t> rb(total);
+         ggml_backend_tensor_get(C_full, rb.data(), 0, total * sizeof(uint32_t));
+ 
+         RowResult rr;
+         rr.rows = (int)N;
++        rr.glimmer_dispatched = glimmer_ran;
+         std::vector<float> all_out(3 * c_floats);
+         const std::vector<double> * rf[3] = { &r1_f64, &r2_f64, &r3_f64 };
+         const std::vector<double> * rq[3] = { &r1_q8,  &r2_q8,  &r3_q8  };
+@@ -1034,7 +1131,7 @@
                  if (std::isnan(gv)) { rr.nan_count++; continue; }
                  if (std::isinf(gv)) { rr.inf_count++; continue; }
                  double ef = std::fabs((double)gv - (*rf[k])[i]);
 -                double eq = std::fabs((double)gv - (*rq[k])[i]);
-+                double eq = std::fabs((double)gv - (*rq[k])[quant_ref_offset(rq[k]->size(), (int64_t)(rq[k]->size() / (size_t)(N_QUANT * N_max)), K, N, N_max, true) + i]);
++                double eq = std::fabs((double)gv - (*rq[k])[quant_ref_offset(rq[k]->size(), (int64_t)(rq[k]->size() / (size_t)(N_QUANT * N_max)), K, N, N_max, true, glimmer_ran) + i]);
                  if (ef > rr.max_abs_err_f64) rr.max_abs_err_f64 = ef;
                  if (eq > rr.max_abs_err_q8)  rr.max_abs_err_q8  = eq;
                  sum_sq_f64 += ef * ef;
-@@ -1184,7 +1231,7 @@
+@@ -1105,6 +1202,7 @@
+     ggml_tensor * tB2  = ggml_new_tensor_2d(wctx, GGML_TYPE_F32,  K, N_max);
+     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+     if (!wbuf) { ggml_free(wctx); return false; }
++    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+ 
+     ggml_backend_tensor_set(tWw1, Ww1.data(), 0, Ww1.size() * sizeof(block_q4_K_local));
+     ggml_backend_tensor_set(tWn,  Wn.data(),  0, Wn.size()  * sizeof(block_q4_K_local));
+@@ -1153,16 +1251,19 @@
+         ggml_build_forward_expand(gf, C2);
+         ggml_build_forward_expand(gf, C3);
+         ggml_build_forward_expand(gf, C4);
++        const uint64_t gl_before = glimmer_dispatched_count();
+         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+             ggml_free(gctx); ggml_backend_buffer_free(cbuf); ggml_backend_buffer_free(wbuf); ggml_free(wctx);
+             return false;
+         }
++        const bool glimmer_ran = (glimmer_dispatched_count() > gl_before);
+ 
+         std::vector<uint32_t> rb(total);
+         ggml_backend_tensor_get(C_full, rb.data(), 0, total * sizeof(uint32_t));
+ 
+         RowResult rr;
+         rr.rows = (int)N;
++        rr.glimmer_dispatched = glimmer_ran;
+         const size_t total_elems = sz[0] + sz[1] + sz[2] + sz[3];
+         std::vector<float> all_out;
+         all_out.reserve(total_elems);
+@@ -1184,7 +1285,7 @@
                  if (std::isnan(gv)) { rr.nan_count++; continue; }
                  if (std::isinf(gv)) { rr.inf_count++; continue; }
                  double ef = std::fabs((double)gv - (*rf[k])[i]);
 -                double eq = std::fabs((double)gv - (*rq[k])[i]);
-+                double eq = std::fabs((double)gv - (*rq[k])[quant_ref_offset(rq[k]->size(), (int64_t)(rq[k]->size() / (size_t)(N_QUANT * N_max)), K, N, N_max, true) + i]);
++                double eq = std::fabs((double)gv - (*rq[k])[quant_ref_offset(rq[k]->size(), (int64_t)(rq[k]->size() / (size_t)(N_QUANT * N_max)), K, N, N_max, true, glimmer_ran) + i]);
                  if (ef > rr.max_abs_err_f64) rr.max_abs_err_f64 = ef;
                  if (eq > rr.max_abs_err_q8)  rr.max_abs_err_q8  = eq;
                  sum_sq_f64 += ef * ef;
-@@ -1266,7 +1313,7 @@
+@@ -1266,7 +1367,7 @@
      os << "  \"run_id\": \"" << prov::json_escape(run_id) << "\",\n";
      os << "  \"device\": \"" << prov::json_escape(device_name) << "\",\n";
      os << "  \"provenance\": {\n";
@@ -208,7 +379,25 @@
      os << "    \"libllama_sha256\": \"" << llama_so_sha << "\",\n";
      os << "    \"model_gguf_fingerprint\": \"" << model_fp << "\",\n";
      os << "    \"model_gguf_sha256\": \"" << model_sha << "\",\n";
-@@ -1373,7 +1420,7 @@
+@@ -1302,7 +1403,7 @@
+                 "\"vs_narrow_diff_count\": %llu, \"vs_narrow_max_ulp\": %u, "
+                 "\"vs_narrow_max_abs_err\": %.9g, \"has_vs_w17\": %s, "
+                 "\"vs_w17_diff_count\": %llu, \"vs_w17_max_ulp\": %u, "
+-                "\"vs_w17_max_abs_err\": %.9g, \"output_hash\": \"%016llx\"}%s\n",
++                "\"vs_w17_max_abs_err\": %.9g, \"glimmer_dispatched\": %s, \"output_hash\": \"%016llx\"}%s\n",
+                 r.rows, r.max_abs_err_q8, r.rms_err_q8,
+                 r.rel_max_err_q8, r.rel_rms_err_q8,
+                 r.max_abs_err_f64, r.rms_err_f64,
+@@ -1314,7 +1415,7 @@
+                 r.vs_narrow_max_abs_err,
+                 r.has_vs_w17 ? "true" : "false",
+                 (unsigned long long)r.vs_w17_diff_count, r.vs_w17_max_ulp,
+-                r.vs_w17_max_abs_err, (unsigned long long)r.output_hash,
++                r.vs_w17_max_abs_err, r.glimmer_dispatched ? "true" : "false", (unsigned long long)r.output_hash,
+                 (j + 1 < c.rows.size() ? "," : ""));
+             os << buf;
+         }
+@@ -1373,7 +1474,7 @@
      }
      if (fault_mode == "drop_tj") fault_mode = "drop_row_dmin";
  
@@ -217,9 +406,13 @@
      std::string llama_so_sha = backend_dir.empty() ? "" : prov::sha256_file(backend_dir + "/libllama.so");
      std::string model_fp     = model_gguf.empty() ? "" : prov::gguf_fingerprint_sha256(model_gguf);
      std::string draft_fp     = drafter_gguf.empty() ? "" : prov::gguf_fingerprint_sha256(drafter_gguf);
-@@ -1382,16 +1429,16 @@
+@@ -1381,17 +1482,20 @@
+ 
      if (!backend_dir.empty()) ggml_backend_load_all_from_path(backend_dir.c_str());
      else ggml_backend_load_all();
++#ifdef CHECK_HIP
++    init_glimmer_dispatched_probe(backend_dir);
++#endif
  
 -    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
 +    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name(CHECK_REG);

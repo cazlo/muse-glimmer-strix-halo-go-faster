@@ -1,0 +1,34 @@
+{
+  "tool": "vk_logits_check",
+  "schema_version": 2,
+  "run_id": "011889a4bb36479795d9c20cffc5354c",
+  "device": "AMD Radeon Graphics",
+  "provenance": {"device": "AMD Radeon Graphics", "libggml_hip_sha256": "f0ed42b95aa25d659f0c64c8ef69d69ebd908846d71d81c7e7e747f1d82f7608", "libllama_sha256": "8d872423260cd60a7bf572a1737154fb612b467d5cacf93d463bc7e75e8804e0", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {}},
+  "ref_logits_sha256": "faf358c02c1cd1227b8ff77b8aa3f7f9933ae4f3f5f9db66c99e083d47985e57",
+  "ref_meta": {"device": "AMD Radeon 8065S (RADV STRIX_HALO)", "libggml_vulkan_sha256": "4a2c947704db6e38fbf0d53bd32879b10f29338648c19db24178712334f01585", "libllama_sha256": "a2c7470e7401c27c5ce8353b5c33f6451b17ad791207d5981913c1e2d4051aa3", "model_gguf_fingerprint": "f35532a120189738acb5819d443baa69301a3923a6929933972e51e50a8fb61a", "model_gguf_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "vk_env": {"GGML_VK_DISABLE_COOPMAT": "1", "GGML_VK_DISABLE_COOPMAT2": "1", "GGML_VK_DISABLE_F16": "1", "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT": "1"}, "texts_sha256": {"c5_typescript_expr_compiler": "8dde628426ad27fb1db5214ee19a68bba7817bc733bbf5821a7854199d374b79"}},
+  "n_tokens_ref": 2040,
+  "n_vocab": 202048,
+  "ub_ref": 8,
+  "fault_mode": "none",
+  "corrupt_injected": false,
+  "sections": [
+    {"name": "c5_typescript_expr_compiler", "start": 0, "end": 2040}
+  ],
+  "results": [
+    {
+      "ub": 3, "n_eval": 2040, "elapsed_s": 62.875, "logits_sha256": "d6c43987fec86f55c0fa9c3902b894513920434e405edaa6dd96c1c8d102f76e",
+      "vs_ref": {
+        "n_eval": 2040, "bitwise_equal": false,
+        "mean_kl": 0.000125661021, "p99_kl": 0.0022027874, "worst_kl": 0.0241678477, "worst_kl_pos": 1163,
+        "top20_p99_logit_err": 2.98828483, "top20_max_logit_err": 7.190413, "top20_max_pos": 1254,
+        "max_logit_err": 7.77173805, "max_logit_err_pos": 1254,
+        "nan_count": 0, "inf_count": 0,
+        "changed_greedy_count": 4, "max_changed_base_margin": 0.162238121,
+        "per_section": [
+          {"name": "c5_typescript_expr_compiler", "n_eval": 2040, "mean_kl": 0.000125661021, "p99_kl": 0.0022027874, "worst_kl": 0.0241678477, "top20_p99_logit_err": 2.98828483, "top20_max_logit_err": 7.190413, "max_logit_err": 7.77173805, "changed_greedy_count": 4, "max_changed_base_margin": 0.162238121}
+        ],
+        "changed_greedy": [{"pos": 2, "base_tok": 38, "cand_tok": 2017, "base_margin": 0.0113239, "kl": 0.000900054, "top20_max_err": 0.101306, "max_logit_err": 0.29474}, {"pos": 13, "base_tok": 262, "cand_tok": 290, "base_margin": 0.00312996, "kl": 0.000320382, "top20_max_err": 0.0590773, "max_logit_err": 0.229992}, {"pos": 102, "base_tok": 58280, "cand_tok": 3245, "base_margin": 0.00927925, "kl": 0.00088719, "top20_max_err": 0.211217, "max_logit_err": 0.290517}, {"pos": 1163, "base_tok": 133202, "cand_tok": 410, "base_margin": 0.162238, "kl": 0.0241678, "top20_max_err": 0.710048, "max_logit_err": 1.86132}]
+      }
+    }
+  ]
+}

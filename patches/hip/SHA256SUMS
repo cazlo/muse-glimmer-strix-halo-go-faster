@@ -1,1 +1,5 @@
 e064a974de58dcffcc6067ebc6d901c5ebd3c14f2cd77c244f16ddb3e4521865  0001-hip-few-row-q4k-load-ahead.patch
+6d59cd73c94d51a153d55875e21ed1902a50ace3014510be32ff9a7494479a6a  0002-hip-uniform-q4k-weight-buffers.patch
+4322c34bcf72d9b25f2494b3a4174d7fc3f9596243771a06d0243b1926da1e04  0003-hip-uniform-q4k-kernel.patch
+a8b2fd07f4fe473a5c0806a0ae0a7ffa381708920f31bc27ae42f7f8ae1a8080  0004-tests-uniform-q4k-weight-buffers.patch
+20e441f2fd1a7fc91d3c2a805c437c11dffe643284ea89671400f5880200c8d3  0005-tests-uniform-q4k-kernel-driver.patch

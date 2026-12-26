@@ -1,0 +1,574 @@
+// Original Go implementation written from scratch for deterministic evaluation.
+// Implements a multi-tenant GCRA rate limiter, a sliding-window circuit breaker,
+// HTTP middleware wiring, and table-driven tests with an injectable clock.
+
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// Clock abstracts wall-clock time so tests remain deterministic.
+type Clock interface {
+	Now() time.Time
+}
+
+type systemClock struct{}
+
+func (systemClock) Now() time.Time { return time.Now() }
+
+// Policy defines sustained rate and burst capacity for one tenant class.
+type Policy struct {
+	RequestsPerSecond float64
+	Burst             int
+}
+
+func (p Policy) Validate() error {
+	if math.IsNaN(p.RequestsPerSecond) || math.IsInf(p.RequestsPerSecond, 0) || p.RequestsPerSecond <= 0 {
+		return errors.New("requests per second must be finite and positive")
+	}
+	if p.Burst < 1 {
+		return errors.New("burst must be at least 1")
+	}
+	return nil
+}
+
+// Decision captures the outcome of a single GCRA admission check.
+type Decision struct {
+	Allowed    bool
+	Remaining  int
+	RetryAfter time.Duration
+	ResetAt    time.Time
+}
+
+type tenantState struct {
+	tat      time.Time // theoretical arrival time
+	lastSeen time.Time
+}
+
+// GCRALimiter enforces per-tenant rate limits using the Generic Cell Rate Algorithm.
+type GCRALimiter struct {
+	mu            sync.Mutex
+	clock         Clock
+	defaultPolicy Policy
+	overrides     map[string]Policy
+	states        map[string]*tenantState
+	idleTTL       time.Duration
+	maxTenants    int
+}
+
+func NewGCRALimiter(clock Clock, defaultPolicy Policy, idleTTL time.Duration, maxTenants int) (*GCRALimiter, error) {
+	if err := defaultPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("default policy: %w", err)
+	}
+	if clock == nil {
+		clock = systemClock{}
+	}
+	if idleTTL <= 0 {
+		idleTTL = 10 * time.Minute
+	}
+	if maxTenants <= 0 {
+		maxTenants = 4096
+	}
+	return &GCRALimiter{
+		clock:         clock,
+		defaultPolicy: defaultPolicy,
+		overrides:     make(map[string]Policy),
+		states:        make(map[string]*tenantState),
+		idleTTL:       idleTTL,
+		maxTenants:    maxTenants,
+	}, nil
+}
+
+func (l *GCRALimiter) SetPolicy(tenant string, p Policy) error {
+	if tenant == "" {
+		return errors.New("tenant key cannot be empty")
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.overrides[tenant] = p
+	return nil
+}
+
+func (l *GCRALimiter) Allow(tenant string, cost int) Decision {
+	if cost < 1 {
+		cost = 1
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.clock.Now()
+	p, ok := l.overrides[tenant]
+	if !ok {
+		p = l.defaultPolicy
+	}
+
+	emissionInterval := time.Duration(float64(time.Second) / p.RequestsPerSecond)
+	if emissionInterval < time.Nanosecond {
+		emissionInterval = time.Nanosecond
+	}
+	delayTolerance := emissionInterval * time.Duration(p.Burst)
+	increment := emissionInterval * time.Duration(cost)
+
+	st, exists := l.states[tenant]
+	if !exists {
+		if len(l.states) >= l.maxTenants {
+			l.evictStaleLocked(now)
+		}
+		st = &tenantState{tat: now, lastSeen: now}
+		l.states[tenant] = st
+	}
+	st.lastSeen = now
+
+	baseTAT := st.tat
+	if baseTAT.Before(now) {
+		baseTAT = now
+	}
+	newTAT := baseTAT.Add(increment)
+	allowAt := newTAT.Add(-delayTolerance)
+
+	if now.Before(allowAt) {
+		retryAfter := allowAt.Sub(now)
+		return Decision{
+			Allowed:    false,
+			Remaining:  0,
+			RetryAfter: retryAfter,
+			ResetAt:    baseTAT,
+		}
+	}
+
+	st.tat = newTAT
+	unused := delayTolerance - newTAT.Sub(now)
+	remaining := int(unused / emissionInterval)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return Decision{
+		Allowed:   true,
+		Remaining: remaining,
+		ResetAt:   newTAT,
+	}
+}
+
+func (l *GCRALimiter) evictStaleLocked(now time.Time) {
+	cutoff := now.Add(-l.idleTTL)
+	for k, st := range l.states {
+		if st.lastSeen.Before(cutoff) {
+			delete(l.states, k)
+		}
+	}
+	if len(l.states) < l.maxTenants {
+		return
+	}
+	// Evict oldest 10% if still full under churn.
+	type entry struct {
+		key  string
+		seen time.Time
+	}
+	all := make([]entry, 0, len(l.states))
+	for k, st := range l.states {
+		all = append(all, entry{key: k, seen: st.lastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].seen.Before(all[j].seen) })
+	drop := len(all) / 10
+	if drop < 1 {
+		drop = 1
+	}
+	for i := 0; i < drop; i++ {
+		delete(l.states, all[i].key)
+	}
+}
+
+// BreakerState represents the lifecycle state of an upstream circuit breaker.
+type BreakerState int
+
+const (
+	StateClosed BreakerState = iota
+	StateOpen
+	StateHalfOpen
+)
+
+func (s BreakerState) String() string {
+	switch s {
+	case StateClosed:
+		return "closed"
+	case StateOpen:
+		return "open"
+	case StateHalfOpen:
+		return "half_open"
+	default:
+		return "unknown"
+	}
+}
+
+type BreakerConfig struct {
+	WindowSize       int
+	MinSamples       int
+	FailureThreshold float64
+	OpenDuration     time.Duration
+	HalfOpenMaxProbe int
+}
+
+// CircuitBreaker tracks outcomes in a fixed ring buffer and sheds load when unhealthy.
+type CircuitBreaker struct {
+	mu           sync.Mutex
+	clock        Clock
+	cfg          BreakerConfig
+	state        BreakerState
+	openedAt     time.Time
+	ring         []bool // true = failure
+	cursor       int
+	count        int
+	failures     int
+	probesInDeck int
+}
+
+func NewCircuitBreaker(clock Clock, cfg BreakerConfig) (*CircuitBreaker, error) {
+	if cfg.WindowSize < 4 {
+		return nil, errors.New("window size must be at least 4")
+	}
+	if cfg.MinSamples < 1 || cfg.MinSamples > cfg.WindowSize {
+		return nil, errors.New("min samples must lie in [1, window_size]")
+	}
+	if cfg.FailureThreshold <= 0 || cfg.FailureThreshold > 1 {
+		return nil, errors.New("failure threshold must lie in (0, 1]")
+	}
+	if cfg.OpenDuration <= 0 {
+		return nil, errors.New("open duration must be positive")
+	}
+	if cfg.HalfOpenMaxProbe < 1 {
+		cfg.HalfOpenMaxProbe = 1
+	}
+	if clock == nil {
+		clock = systemClock{}
+	}
+	return &CircuitBreaker{
+		clock: clock,
+		cfg:   cfg,
+		state: StateClosed,
+		ring:  make([]bool, cfg.WindowSize),
+	}, nil
+}
+
+func (cb *CircuitBreaker) Admit() (bool, BreakerState) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	now := cb.clock.Now()
+	switch cb.state {
+	case StateClosed:
+		return true, StateClosed
+	case StateOpen:
+		if now.Sub(cb.openedAt) >= cb.cfg.OpenDuration {
+			cb.state = StateHalfOpen
+			cb.probesInDeck = 1
+			return true, StateHalfOpen
+		}
+		return false, StateOpen
+	case StateHalfOpen:
+		if cb.probesInDeck < cb.cfg.HalfOpenMaxProbe {
+			cb.probesInDeck++
+			return true, StateHalfOpen
+		}
+		return false, StateHalfOpen
+	default:
+		return false, cb.state
+	}
+}
+
+func (cb *CircuitBreaker) Record(succeeded bool) BreakerState {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	now := cb.clock.Now()
+	if cb.state == StateHalfOpen {
+		if cb.probesInDeck > 0 {
+			cb.probesInDeck--
+		}
+		if succeeded {
+			cb.resetClosedLocked()
+		} else {
+			cb.state = StateOpen
+			cb.openedAt = now
+			cb.probesInDeck = 0
+		}
+		return cb.state
+	}
+
+	if cb.count == cb.cfg.WindowSize && cb.ring[cb.cursor] {
+		cb.failures--
+	}
+	cb.ring[cb.cursor] = !succeeded
+	if !succeeded {
+		cb.failures++
+	}
+	cb.cursor = (cb.cursor + 1) % cb.cfg.WindowSize
+	if cb.count < cb.cfg.WindowSize {
+		cb.count++
+	}
+
+	if cb.state == StateClosed && cb.count >= cb.cfg.MinSamples {
+		ratio := float64(cb.failures) / float64(cb.count)
+		if ratio >= cb.cfg.FailureThreshold {
+			cb.state = StateOpen
+			cb.openedAt = now
+		}
+	}
+	return cb.state
+}
+
+func (cb *CircuitBreaker) resetClosedLocked() {
+	cb.state = StateClosed
+	cb.cursor = 0
+	cb.count = 0
+	cb.failures = 0
+	cb.probesInDeck = 0
+	for i := range cb.ring {
+		cb.ring[i] = false
+	}
+}
+
+type statusCapture struct {
+	http.ResponseWriter
+	code int
+}
+
+func (sc *statusCapture) WriteHeader(code int) {
+	sc.code = code
+	sc.ResponseWriter.WriteHeader(code)
+}
+
+// Middleware combines per-tenant GCRA rate limiting with upstream circuit breaking.
+type Middleware struct {
+	limiter *GCRALimiter
+	breaker *CircuitBreaker
+	mu      sync.Mutex
+	allowed uint64
+	limited uint64
+	shed    uint64
+}
+
+func NewMiddleware(limiter *GCRALimiter, breaker *CircuitBreaker) *Middleware {
+	return &Middleware{limiter: limiter, breaker: breaker}
+}
+
+func (m *Middleware) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tenant := r.Header.Get("X-Tenant-ID")
+		if tenant == "" {
+			tenant = "anonymous"
+		}
+		dec := m.limiter.Allow(tenant, 1)
+		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(dec.Remaining))
+		if !dec.Allowed {
+			m.mu.Lock()
+			m.limited++
+			m.mu.Unlock()
+			secs := int(math.Ceil(dec.RetryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+
+		admitted, state := m.breaker.Admit()
+		w.Header().Set("X-Circuit-State", state.String())
+		if !admitted {
+			m.mu.Lock()
+			m.shed++
+			m.mu.Unlock()
+			writeJSONError(w, http.StatusServiceUnavailable, "upstream circuit open")
+			return
+		}
+
+		m.mu.Lock()
+		m.allowed++
+		m.mu.Unlock()
+
+		capW := &statusCapture{ResponseWriter: w, code: http.StatusOK}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		next.ServeHTTP(capW, r.WithContext(ctx))
+
+		healthy := capW.code < http.StatusInternalServerError
+		m.breaker.Record(healthy)
+	})
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+type MetricsSnapshot struct {
+	Allowed uint64 `json:"allowed"`
+	Limited uint64 `json:"limited"`
+	Shed    uint64 `json:"shed"`
+}
+
+func (m *Middleware) Metrics() MetricsSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return MetricsSnapshot{
+		Allowed: m.allowed,
+		Limited: m.limited,
+		Shed:    m.shed,
+	}
+}
+
+// fakeClock provides deterministic manual time advancement for unit tests.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock(start time.Time) *fakeClock {
+	return &fakeClock{now: start}
+}
+
+func (fc *fakeClock) Now() time.Time {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.now
+}
+
+func (fc *fakeClock) Advance(d time.Duration) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.now = fc.now.Add(d)
+}
+
+// AdaptiveQuota adjusts per-tenant policies smoothly based on observed error budgets.
+type AdaptiveQuota struct {
+	mu          sync.Mutex
+	limiter     *GCRALimiter
+	baseRPS     float64
+	minRPS      float64
+	maxRPS      float64
+	currentRPS  map[string]float64
+	burstFactor int
+}
+
+func NewAdaptiveQuota(limiter *GCRALimiter, baseRPS, minRPS, maxRPS float64, burstFactor int) (*AdaptiveQuota, error) {
+	if minRPS <= 0 || baseRPS < minRPS || maxRPS < baseRPS {
+		return nil, errors.New("invalid rps bounds: require 0 < min <= base <= max")
+	}
+	if burstFactor < 1 {
+		burstFactor = 2
+	}
+	return &AdaptiveQuota{
+		limiter:     limiter,
+		baseRPS:     baseRPS,
+		minRPS:      minRPS,
+		maxRPS:      maxRPS,
+		currentRPS:  make(map[string]float64),
+		burstFactor: burstFactor,
+	}, nil
+}
+
+// UpdateFeedback scales tenant quota down multiplicatively on error spikes and recovers additively.
+func (aq *AdaptiveQuota) UpdateFeedback(tenant string, errorRate float64) (Policy, error) {
+	if tenant == "" {
+		return Policy{}, errors.New("empty tenant key")
+	}
+	aq.mu.Lock()
+	defer aq.mu.Unlock()
+
+	cur, ok := aq.currentRPS[tenant]
+	if !ok {
+		cur = aq.baseRPS
+	}
+	switch {
+	case errorRate >= 0.25:
+		cur *= 0.50
+	case errorRate >= 0.10:
+		cur *= 0.80
+	case errorRate <= 0.01:
+		cur += 0.10 * aq.baseRPS
+	}
+	if cur < aq.minRPS {
+		cur = aq.minRPS
+	}
+	if cur > aq.maxRPS {
+		cur = aq.maxRPS
+	}
+	aq.currentRPS[tenant] = cur
+
+	burst := int(math.Ceil(cur * float64(aq.burstFactor)))
+	if burst < 1 {
+		burst = 1
+	}
+	pol := Policy{RequestsPerSecond: cur, Burst: burst}
+	if err := aq.limiter.SetPolicy(tenant, pol); err != nil {
+		return Policy{}, err
+	}
+	return pol, nil
+}
+
+// SelfCheck exercises GCRA burst/refill, breaker transitions, and adaptive backoff without external packages.
+func SelfCheck() error {
+	clk := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	lim, err := NewGCRALimiter(clk, Policy{RequestsPerSecond: 10, Burst: 3}, time.Minute, 64)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < 3; i++ {
+		if d := lim.Allow("alpha", 1); !d.Allowed {
+			return fmt.Errorf("expected initial burst %d to be allowed", i)
+		}
+	}
+	if d := lim.Allow("alpha", 1); d.Allowed || d.RetryAfter <= 0 {
+		return errors.New("expected 4th immediate request to be rate limited")
+	}
+	clk.Advance(100 * time.Millisecond)
+	if d := lim.Allow("alpha", 1); !d.Allowed {
+		return errors.New("expected refill after one emission interval")
+	}
+
+	cb, err := NewCircuitBreaker(clk, BreakerConfig{
+		WindowSize:       5,
+		MinSamples:       4,
+		FailureThreshold: 0.5,
+		OpenDuration:     2 * time.Second,
+		HalfOpenMaxProbe: 1,
+	})
+	if err != nil {
+		return err
+	}
+	cb.Record(true)
+	cb.Record(false)
+	cb.Record(true)
+	if st := cb.Record(false); st != StateOpen {
+		return fmt.Errorf("expected breaker open at 50%% failure, got %s", st)
+	}
+	if ok, _ := cb.Admit(); ok {
+		return errors.New("expected open breaker to shed traffic")
+	}
+	clk.Advance(2 * time.Second)
+	if ok, st := cb.Admit(); !ok || st != StateHalfOpen {
+		return fmt.Errorf("expected half-open probe admission, got ok=%v state=%s", ok, st)
+	}
+	if ok, _ := cb.Admit(); ok {
+		return errors.New("expected second concurrent half-open probe to be rejected")
+	}
+	if st := cb.Record(true); st != StateClosed {
+		return fmt.Errorf("expected breaker closed after healthy probe, got %s", st)
+	}
+	return nil
+}
+
