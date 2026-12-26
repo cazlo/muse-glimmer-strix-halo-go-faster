@@ -1,0 +1,397 @@
+From 4f3059ee35d9d1b560ffbc753303b3fb567d7540 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:28:30 -0800
+Subject: [PATCH] tests: drivers for the attention kernels and for whole
+ target steps of Muse Glimmer
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/CMakeLists.txt         |   9 ++
+ tests/test-glimmer-fattn.cpp | 228 +++++++++++++++++++++++++++++++++++
+ tests/test-glimmer-steps.cpp | 113 +++++++++++++++++
+ 3 files changed, 350 insertions(+)
+ create mode 100644 tests/test-glimmer-fattn.cpp
+ create mode 100644 tests/test-glimmer-steps.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1c1bbda4b..5f9bcbfef 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1,5 +1,10 @@
+ find_package(Threads REQUIRED)
+ 
++# test-only: whole target steps of Muse Glimmer at a given depth, times and logits
++add_executable(test-glimmer-steps test-glimmer-steps.cpp)
++target_compile_features(test-glimmer-steps PRIVATE cxx_std_17)
++target_link_libraries(test-glimmer-steps PRIVATE llama ggml Threads::Threads)
++
+ # test-only: sequences with non-consecutive streams in one ubatch against the same sequences alone (LLAMA_KV_STREAM_GAPS)
+ add_executable(test-kv-stream-gaps test-kv-stream-gaps.cpp)
+ target_compile_features(test-kv-stream-gaps PRIVATE cxx_std_17)
+@@ -490,6 +495,10 @@ if (GGML_HIP)
+     target_compile_features(test-glimmer-q4k-kernel PRIVATE cxx_std_17)
+     target_link_libraries(test-glimmer-q4k-kernel PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
+ 
++    add_executable(test-glimmer-fattn test-glimmer-fattn.cpp)
++    target_compile_features(test-glimmer-fattn PRIVATE cxx_std_17)
++    target_link_libraries(test-glimmer-fattn PRIVATE ggml Threads::Threads)
++
+     add_executable(test-glimmer-q4k-wide test-glimmer-q4k-wide.cpp)
+     target_compile_features(test-glimmer-q4k-wide PRIVATE cxx_std_17)
+     target_link_libraries(test-glimmer-q4k-wide PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
+diff --git a/tests/test-glimmer-fattn.cpp b/tests/test-glimmer-fattn.cpp
+new file mode 100644
+index 000000000..f53011d51
+--- /dev/null
++++ b/tests/test-glimmer-fattn.cpp
+@@ -0,0 +1,228 @@
++// Stand-alone driver for the attention kernels of ggml-hip with the shapes of Muse Glimmer 1.5: 32 Q heads, 2 K/V heads of size 128,
++// F16 K/V in the memory layout of the llama.cpp KV cache, separate streams, F16 mask.
++//
++//   test-glimmer-fattn time  [--rows LIST] [--streams LIST] [--kv LIST] [--layers L] [--repeats R] [--ms T] [--first-stream S]
++//       ms per graph of L attention nodes, each with its own K/V (default 13, the number of global layers). Median of R repeats.
++//   test-glimmer-fattn check [--rows LIST] [--streams LIST] [--kv LIST] [--out FILE] [--window W]
++//       errors against an FP64 sum over the same F16 K/V, and three bit tests per case: other values in masked cells, other values in
++//       the other streams, and the same input again. --window W: only the last W positions of a ring of kv cells are visible.
++//       --out FILE: the raw results, to compare two settings.
++// The kernel is chosen by the backend and its environment variables; a setting is one process.
++// Exit code: 0 passed, 1 error or failed bit test.
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <thread>
++#include <vector>
++
++static const int D = 128, NQ = 32, NKV = 2, GQA = NQ/NKV;
++
++[[noreturn]] static void die(const std::string & s) { fprintf(stderr, "ERROR: %s\n", s.c_str()); exit(1); }
++
++struct rng_t {
++    uint64_t s;
++    explicit rng_t(uint64_t seed) : s(seed*0x9E3779B97F4A7C15ull + 1) {}
++    uint64_t next() { uint64_t z = (s += 0x9E3779B97F4A7C15ull); z = (z ^ (z >> 30))*0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27))*0x94D049BB133111EBull; return z ^ (z >> 31); }
++    float unit() { return (next() >> 40)*(1.0f/16777216.0f); }
++    float normal() { float v = 0; for (int i = 0; i < 6; i++) { v += unit(); } return (v - 3.0f)*1.4142f; }
++};
++static std::vector<int> ints(const std::string & s) {
++    std::vector<int> v;
++    for (size_t p = 0; p < s.size();) { size_t q = s.find(',', p); if (q == std::string::npos) { q = s.size(); } v.push_back(atoi(s.substr(p, q - p).c_str())); p = q + 1; }
++    return v;
++}
++static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); const size_t n = v.size(); return n % 2 ? v[n/2] : 0.5*(v[n/2 - 1] + v[n/2]); }
++template <typename F> static void parallel(int n, F f) {
++    std::vector<std::thread> th; const int nt = std::min(16, n);
++    for (int t = 0; t < nt; t++) { th.emplace_back([=]() { for (int i = t; i < n; i += nt) { f(i); } }); }
++    for (auto & t : th) { t.join(); }
++}
++
++struct layer_t { ggml_tensor * q, * k, * v, * out; };
++struct net_t {
++    int rows, kv, streams, first, layers; // the K/V tensors have first + streams streams, the first ones are not used
++    ggml_context * ctx = nullptr; ggml_backend_buffer_t buf = nullptr; ggml_gallocr_t galloc = nullptr; ggml_cgraph * gf = nullptr;
++    ggml_tensor * mask = nullptr; std::vector<layer_t> l; ggml_context * cg = nullptr;
++
++    net_t(ggml_backend_t be, int rows, int kv, int streams, int first, int layers) : rows(rows), kv(kv), streams(streams), first(first), layers(layers) {
++        ggml_init_params p = { ggml_tensor_overhead()*(size_t) (16*layers + 16) + ggml_graph_overhead(), nullptr, true };
++        ctx = ggml_init(p);
++        mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, rows, 1, streams);
++        for (int i = 0; i < layers; i++) {
++            layer_t x;
++            x.q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, NQ, (int64_t) rows*streams);
++            x.k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D*NKV, kv, first + streams);
++            x.v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D*NKV, kv, first + streams);
++            l.push_back(x);
++        }
++        buf = ggml_backend_alloc_ctx_tensors(ctx, be);
++        if (!buf) { die("no memory for the tensors"); }
++        // the nodes, as in llm_graph_context::build_attn_mha
++        ggml_init_params pg = { ggml_tensor_overhead()*(size_t) (16*layers + 16) + ggml_graph_overhead(), nullptr, true };
++        cg = ggml_init(pg); gf = ggml_new_graph(cg);
++        for (auto & x : l) {
++            const size_t e = sizeof(ggml_fp16_t);
++            auto kvview = [&](ggml_tensor * t) {
++                return ggml_permute(cg, ggml_view_4d(cg, t, D, NKV, kv, streams, D*e, D*NKV*e, (size_t) D*NKV*e*kv, (size_t) D*NKV*e*kv*first), 0, 2, 1, 3);
++            };
++            ggml_tensor * q = ggml_view_4d(cg, x.q, D, NQ, rows, streams, x.q->nb[1], x.q->nb[2], x.q->nb[2]*rows, 0);
++            x.out = ggml_flash_attn_ext(cg, ggml_permute(cg, q, 0, 2, 1, 3), kvview(x.k), kvview(x.v), mask, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
++            ggml_prec_set_acc(x.out, GGML_PREC_F32);
++            ggml_build_forward_expand(gf, x.out);
++        }
++        galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
++        // all results are kept: nothing may reuse their memory
++        for (auto & x : l) { ggml_set_output(x.out); }
++        if (!ggml_gallocr_alloc_graph(galloc, gf)) { die("no memory for the graph"); }
++    }
++    ~net_t() { ggml_gallocr_free(galloc); ggml_free(cg); ggml_backend_buffer_free(buf); ggml_free(ctx); }
++};
++
++static void compute(ggml_backend_t be, net_t & n) { if (ggml_backend_graph_compute(be, n.gf) != GGML_STATUS_SUCCESS) { die("compute failed"); } }
++
++static std::vector<ggml_fp16_t> noise16(size_t n, uint64_t seed, float s) {
++    std::vector<ggml_fp16_t> v(n);
++    const size_t part = 1 << 20;
++    parallel((int) ((n + part - 1)/part), [&, s, n, seed](int i) { rng_t r(seed + 7919*(uint64_t) i); for (size_t j = i*part; j < std::min(n, (i + 1)*part); j++) { v[j] = ggml_fp32_to_fp16(s*r.normal()); } });
++    return v;
++}
++static std::vector<float> noise32(size_t n, uint64_t seed, float s) { std::vector<float> v(n); rng_t r(seed); for (auto & x : v) { x = s*r.normal(); } return v; }
++
++// visible cells of every row. The rows of stream s are at positions len-rows .. len-1, with len = fill of the stream.
++struct seen_t { int kv, rows, window; std::vector<int> len;
++    bool operator()(int s, int row, int c) const {
++        const int pos = len[s] - rows + row;
++        if (window == 0) { return c <= pos; }
++        // ring: cell c holds the largest position p < len[s] with p % kv == c
++        const int last = len[s] - 1; int p = last - ((last - c) % kv + kv) % kv;
++        return p >= 0 && p <= pos && p > pos - window;
++    }
++};
++static std::vector<ggml_fp16_t> make_mask(const seen_t & seen, int streams) {
++    std::vector<ggml_fp16_t> m((size_t) seen.kv*seen.rows*streams); const ggml_fp16_t no = ggml_fp32_to_fp16(-INFINITY), yes = ggml_fp32_to_fp16(0.0f);
++    parallel(streams*seen.rows, [&](int i) { for (int c = 0; c < seen.kv; c++) { m[(size_t) i*seen.kv + c] = seen(i/seen.rows, i%seen.rows, c) ? yes : no; } });
++    return m;
++}
++
++static int run_time(ggml_backend_t be, const std::vector<int> & rows, const std::vector<int> & streams, const std::vector<int> & kvs, int layers, int repeats, double ms, int first) {
++    printf("%6s %8s %8s %7s %10s %10s %10s\n", "rows", "streams", "kv", "layers", "ms", "min", "max");
++    for (int kv : kvs) { for (int s : streams) { for (int r : rows) {
++        net_t n(be, r, kv, s, first, layers);
++        seen_t seen{kv, r, 0, std::vector<int>(s, kv)};
++        auto m = make_mask(seen, s); ggml_backend_tensor_set(n.mask, m.data(), 0, ggml_nbytes(n.mask));
++        const auto base = noise16((size_t) 16 << 20, 1, 1.0f); // repeated, the timing does not depend on the values
++        int id = 0;
++        for (auto & x : n.l) {
++            auto q = noise32(ggml_nelements(x.q), 100 + id++, 1.0f); ggml_backend_tensor_set(x.q, q.data(), 0, ggml_nbytes(x.q));
++            for (ggml_tensor * t : {x.k, x.v}) { for (size_t o = 0; o < ggml_nbytes(t); o += base.size()*2) { ggml_backend_tensor_set(t, base.data(), o, std::min(base.size()*2, ggml_nbytes(t) - o)); } }
++        }
++        compute(be, n); compute(be, n);
++        std::vector<double> t;
++        for (int i = 0; i < repeats; i++) {
++            int c = 0; const auto t0 = std::chrono::steady_clock::now(); double el = 0;
++            do { compute(be, n); c++; el = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } while (el < ms);
++            t.push_back(el/c);
++        }
++        printf("%6d %8d %8d %7d %10.3f %10.3f %10.3f\n", r, s, kv, layers, median(t), *std::min_element(t.begin(), t.end()), *std::max_element(t.begin(), t.end())); fflush(stdout);
++    } } }
++    return 0;
++}
++
++static std::vector<float> get(net_t & n) { std::vector<float> o(ggml_nelements(n.l[0].out)); ggml_backend_tensor_get(n.l[0].out, o.data(), 0, o.size()*4); return o; }
++
++static int run_check(ggml_backend_t be, const std::vector<int> & rows, const std::vector<int> & streams, const std::vector<int> & kvs, int window, const std::string & out) {
++    FILE * f = out.empty() ? nullptr : fopen(out.c_str(), "wb"); if (!out.empty() && !f) { die("cannot write " + out); }
++    int bad = 0;
++    printf("%6s %8s %8s %7s %12s %12s %12s  %s\n", "rows", "streams", "kv", "window", "max err", "rms err", "sign effect", "bits: again, masked cells, other streams");
++    for (int kv : kvs) { for (int ns : streams) { for (int r : rows) {
++        const int first = ns < 4 ? 1 : 0; // the view does not start at stream 0
++        net_t n(be, r, kv, ns, first, 1); layer_t & x = n.l[0];
++        seen_t seen{kv, r, window, {}};
++        for (int s = 0; s < ns; s++) { seen.len.push_back(window ? kv + 777*(s + 1) : s == 0 ? kv : std::max(r, kv - 300*s - 13)); }
++        auto m = make_mask(seen, ns); ggml_backend_tensor_set(n.mask, m.data(), 0, ggml_nbytes(n.mask));
++        // K has unit RMS. Q is the sum of a few keys and noise, so that some rows attend sharply and others broadly.
++        auto k = noise16(ggml_nelements(x.k), 11, 1.0f), v = noise16(ggml_nelements(x.v), 12, 1.0f); auto q = noise32(ggml_nelements(x.q), 13, 1.0f);
++        const size_t cs = D*NKV, ss = cs*kv; rng_t pick(17);
++        // with more rows than keys the first rows see nothing: they get no key to look for, and their result must be zero
++        auto sees_any = [&](int s, int row) { for (int c = 0; c < kv; c++) { if (seen(s, row, c)) { return true; } } return false; };
++        for (int s = 0; s < ns; s++) { for (int i = 0; i < r; i++) { for (int h = 0; h < NQ; h++) {
++            if (h % 3 == 0 || !sees_any(s, i)) { continue; }
++            int c; do { c = (int) (pick.next() % (uint64_t) kv); } while (!seen(s, i, c));
++            const ggml_fp16_t * kr = &k[(first + s)*ss + c*cs + (h/GQA)*D]; float * qr = &q[(((size_t) s*r + i)*NQ + h)*D];
++            for (int d = 0; d < D; d++) { qr[d] += (h % 3)*0.5f*ggml_fp16_to_fp32(kr[d]); }
++        } } }
++        auto setkv = [&](const std::vector<ggml_fp16_t> & k, const std::vector<ggml_fp16_t> & v) { ggml_backend_tensor_set(x.k, k.data(), 0, ggml_nbytes(x.k)); ggml_backend_tensor_set(x.v, v.data(), 0, ggml_nbytes(x.v)); };
++        setkv(k, v); ggml_backend_tensor_set(x.q, q.data(), 0, ggml_nbytes(x.q));
++        compute(be, n); const auto o = get(n);
++        compute(be, n); const bool again = o == get(n);
++        // values that no row may see: large ones, with the sign of V kept, in cells that are masked for all rows of their stream, and in the streams outside the view
++        auto k2 = k, v2 = v, v2s = v;
++        for (int s = 0; s < first + ns; s++) { for (int c = 0; c < kv; c++) {
++            bool any = false; if (s >= first) { for (int i = 0; i < r; i++) { any = any || seen(s - first, i, c); } }
++            if (!any) { for (size_t d = 0; d < cs; d++) { k2[s*ss + c*cs + d] = ggml_fp32_to_fp16(d % 2 ? 9.0f : -7.0f); const float w = ggml_fp16_to_fp32(v[s*ss + c*cs + d]); v2[s*ss + c*cs + d] = ggml_fp32_to_fp16(std::copysign(500.0f, w)); v2s[s*ss + c*cs + d] = ggml_fp32_to_fp16(-w); } }
++        } }
++        setkv(k2, v2); compute(be, n); const bool masked = o == get(n);
++        // the sign of a masked value changes the rounding of the FP16 matrix instruction on gfx11, also in stock: reported, not judged
++        setkv(k, v2s); compute(be, n); const auto os2 = get(n); double sign = 0; for (size_t i = 0; i < o.size(); i++) { sign = std::max(sign, std::fabs((double) o[i] - os2[i])); }
++        // stream t keeps its input, all others get another
++        bool alone = true; const size_t os = (size_t) r*NQ*D;
++        for (int t = 0; t < ns && ns > 1; t++) {
++            auto k3 = noise16(k.size(), 21, 1.5f), v3 = noise16(v.size(), 22, 3.0f); auto q3 = noise32(q.size(), 23, 2.0f);
++            std::copy_n(&k[(first + t)*ss], ss, &k3[(first + t)*ss]); std::copy_n(&v[(first + t)*ss], ss, &v3[(first + t)*ss]); std::copy_n(&q[t*os], os, &q3[t*os]);
++            setkv(k3, v3); ggml_backend_tensor_set(x.q, q3.data(), 0, ggml_nbytes(x.q)); compute(be, n); const auto o3 = get(n);
++            alone = alone && memcmp(&o[t*os], &o3[t*os], os*4) == 0 && (o3 != o);
++        }
++        // FP64 reference
++        std::vector<float> kf(k.size()), vf(v.size()); for (size_t i = 0; i < k.size(); i++) { kf[i] = ggml_fp16_to_fp32(k[i]); vf[i] = ggml_fp16_to_fp32(v[i]); }
++        std::vector<double> emax(ns*r, 0), esum(ns*r, 0); std::vector<int> empty(ns*r, 0), notzero(ns*r, 0); const double scale = 1.0/std::sqrt((double) D);
++        parallel(ns*r, [&](int i) {
++            const int s = i/r; std::vector<int> cells; for (int c = 0; c < kv; c++) { if (seen(s, i%r, c)) { cells.push_back(c); } }
++            if (cells.empty()) { empty[i] = 1; for (int d = 0; d < NQ*D; d++) { notzero[i] += !(o[(size_t) i*NQ*D + d] == 0.0f); } return; }
++            std::vector<double> w(cells.size());
++            for (int h = 0; h < NQ; h++) {
++                const float * qr = &q[((size_t) i*NQ + h)*D]; double mx = -INFINITY, sum = 0; double acc[D] = {0};
++                for (size_t j = 0; j < cells.size(); j++) { const float * kr = &kf[(first + s)*ss + cells[j]*cs + (h/GQA)*D]; double a = 0; for (int d = 0; d < D; d++) { a += (double) qr[d]*kr[d]; } w[j] = a*scale; mx = std::max(mx, w[j]); }
++                for (size_t j = 0; j < cells.size(); j++) { w[j] = std::exp(w[j] - mx); sum += w[j]; const float * vr = &vf[(first + s)*ss + cells[j]*cs + (h/GQA)*D]; for (int d = 0; d < D; d++) { acc[d] += w[j]*vr[d]; } }
++                for (int d = 0; d < D; d++) { const double ref = acc[d]/sum, e = std::fabs(ref - o[((size_t) i*NQ + h)*D + d]); emax[i] = e <= emax[i] ? emax[i] : e; esum[i] += e*e; }
++            }
++        });
++        double mx = 0, es = 0; int n_empty = 0, n_notzero = 0; for (int i = 0; i < ns*r; i++) { n_empty += empty[i]; n_notzero += notzero[i]; mx = emax[i] <= mx ? mx : emax[i]; es += esum[i]; }
++        const double nn = (double) std::max(1, ns*r - n_empty)*NQ*D; const bool ok = again && masked && alone && std::isfinite(es) && n_notzero == 0; bad += !ok;
++        printf("%6d %8d %8d %7d %12.4e %12.4e %12.4e  %s %s %s%s\n", r, ns, kv, window, mx, std::sqrt(es/nn), sign, again ? "ok" : "DIFFER", masked ? "ok" : "DIFFER", ns == 1 ? "-" : alone ? "ok" : "DIFFER", ok ? "" : "  FAILED"); if (n_empty) { printf("       %d rows see no key: %s\n", n_empty, n_notzero ? "NOT ZERO" : "zero"); } fflush(stdout);
++        if (f) { fwrite(o.data(), 4, o.size(), f); }
++    } } }
++    if (f) { fclose(f); }
++    printf("%s\n", bad ? "FAILED" : "PASSED"); return bad != 0;
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 2) { die("usage: see the head of the source"); }
++    const std::string mode = argv[1]; std::string rows = "4", streams = "4", kv = "40960", out; int layers = 13, repeats = 5, first = 0, window = 0; double ms = 300;
++    for (int i = 2; i + 1 < argc; i += 2) {
++        const std::string a = argv[i], b = argv[i + 1];
++        if      (a == "--rows") { rows = b; } else if (a == "--streams") { streams = b; } else if (a == "--kv") { kv = b; } else if (a == "--out") { out = b; }
++        else if (a == "--layers") { layers = atoi(b.c_str()); } else if (a == "--repeats") { repeats = atoi(b.c_str()); } else if (a == "--ms") { ms = atof(b.c_str()); }
++        else if (a == "--first-stream") { first = atoi(b.c_str()); } else if (a == "--window") { window = atoi(b.c_str()); } else { die("unknown argument " + a); }
++    }
++    for (int k : ints(kv)) { if (k <= 0 || k % 256) { die("kv must be a multiple of 256"); } }
++    ggml_backend_load_all();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU); if (!dev) { dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU); }
++    if (!dev) { die("no GPU"); }
++    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr); if (!be) { die("no backend"); }
++    printf("# %s", ggml_backend_dev_description(dev)); for (const char * e : {"GGML_HIP_FATTN_GQA16", "GGML_HIP_FATTN_TILE"}) { const char * v = getenv(e); printf(", %s=%s", e, v ? v : ""); } printf("\n");
++    int rc = 1;
++    if      (mode == "time")  { rc = run_time(be, ints(rows), ints(streams), ints(kv), layers, repeats, ms, first); }
++    else if (mode == "check") { rc = run_check(be, ints(rows), ints(streams), ints(kv), window, out); }
++    else { die("unknown mode " + mode); }
++    ggml_backend_free(be); return rc;
++}
+diff --git a/tests/test-glimmer-steps.cpp b/tests/test-glimmer-steps.cpp
+new file mode 100644
+index 000000000..0163050d3
+--- /dev/null
++++ b/tests/test-glimmer-steps.cpp
+@@ -0,0 +1,113 @@
++// Whole target steps of Muse Glimmer at a given depth, without a server: time of a step and its logits, for settings that differ only in the environment.
++//   test-glimmer-steps MODEL TEXT STATE save TOKENS                            reads TOKENS tokens of TEXT in pieces of 512 into sequence 0 and saves its state
++//   test-glimmer-steps MODEL TEXT STATE run  SHAPES STEPS OUT.jsonl [DUMP [REF]]   every sequence starts from the saved state
++// SHAPES: SLOTS:ROWS,... e.g. 0123:4,0:16,013:4,0:512 - the sequences of a step and the rows of each. Above 32 rows no logits are asked for.
++// STEPS decodes of the same tokens per shape, removed again after each, so the depth stays. The first two are not counted.
++// DUMP: the logits of the last step of every shape are written; REF: a dump of another run, compared position by position.
++// DEADLINE: seconds after which it gives up between two decodes.
++#include "ggml-backend.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++[[noreturn]] static void die(const std::string & msg) { fprintf(stderr, "ERROR: %s\n", msg.c_str()); exit(2); }
++static const int N_SEQ = 4;
++static int64_t t_start = 0;
++
++struct shape { std::vector<int> seqs; int rows; std::string name; };
++
++int main(int argc, char ** argv) {
++    const std::string mode = argc > 4 ? argv[4] : "";
++    if (!(mode == "save" && argc == 6) && !(mode == "run" && argc >= 8 && argc <= 10)) { die("usage: see the head of the source"); }
++    ggml_time_init(); t_start = ggml_time_us();
++    ggml_backend_load_all(); llama_backend_init();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
++    if (!dev) { dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU); }
++    if (!dev) { die("no GPU device"); }
++    ggml_backend_dev_t devs[2] = { dev, nullptr };
++    llama_model_params mp = llama_model_default_params(); mp.devices = devs; mp.n_gpu_layers = 999;
++    llama_model * model = llama_model_load_from_file(argv[1], mp); if (!model) { die("cannot load the model"); }
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx = N_SEQ*65536; cp.n_batch = 512; cp.n_ubatch = 512; cp.n_seq_max = N_SEQ; cp.kv_unified = false; cp.swa_full = false;
++    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    llama_context * ctx = llama_init_from_model(model, cp); if (!ctx) { die("cannot create the context"); }
++    llama_batch_ext * batch = llama_batch_ext_init(ctx);
++    const llama_vocab * vocab = llama_model_get_vocab(model); const int n_vocab = llama_vocab_n_tokens(vocab);
++    std::stringstream ss; { std::ifstream f(argv[2]); if (!f) { die("cannot read the text"); } ss << f.rdbuf(); }
++    const std::string text = ss.str(); std::vector<llama_token> toks(text.size() + 8);
++    const int32_t n_tok = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), toks.data(), (int32_t) toks.size(), true, false); if (n_tok <= 0) { die("cannot tokenize"); }
++    toks.resize(n_tok);
++
++    auto decode = [&](const std::vector<int> & seqs, int pos, int rows, bool output) {
++        const char * dl = getenv("DEADLINE"); if (dl && ggml_time_us() > atoll(dl)*1000000LL + t_start) { die("out of time"); }
++        llama_batch_ext_clear(batch);
++        for (int s : seqs) { for (int i = 0; i < rows; ++i) {
++            const llama_pos p = pos + i; if (p >= n_tok) { die("the text is too short"); }
++            const int32_t idx = llama_batch_ext_add_token(batch, s, toks[p]); if (idx < 0) { die("cannot add a token"); }
++            llama_batch_ext_set_pos(batch, idx, &p); llama_batch_ext_set_output_logits(batch, idx, output);
++        } }
++        const int64_t t0 = ggml_time_us();
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) { die("decode failed"); }
++        llama_synchronize(ctx);
++        return (ggml_time_us() - t0)*1e-3;
++    };
++
++    if (mode == "save") {
++        const int n = atoi(argv[5]); if (n > n_tok) { die("the text has only " + std::to_string(n_tok) + " tokens"); }
++        const int64_t t0 = ggml_time_us();
++        for (int p = 0; p < n; p += 512) { decode({ 0 }, p, std::min(512, n - p), false); if (p % 8192 == 0) { printf("%d\n", p); fflush(stdout); } }
++        printf("read %d tokens in %.1f s\n", n, (ggml_time_us() - t0)*1e-6);
++        const size_t b = llama_state_seq_save_file(ctx, argv[3], 0, toks.data(), n); if (b == 0) { die("cannot save the state"); }
++        printf("saved %zu bytes\n", b);
++    } else {
++        std::vector<llama_token> got(n_tok); size_t n0 = 0;
++        for (int s = 0; s < N_SEQ; ++s) { if (llama_state_seq_load_file(ctx, argv[3], s, got.data(), got.size(), &n0) == 0) { die("cannot load the state"); } }
++        for (size_t i = 0; i < n0; ++i) { if (got[i] != toks[i]) { die("the state is of another text"); } }
++        printf("depth %zu\n", n0); fflush(stdout);
++        std::vector<shape> shapes; std::string list = argv[5];
++        for (size_t p = 0; p < list.size();) {
++            size_t q = list.find(',', p); if (q == std::string::npos) { q = list.size(); } shape sh; sh.name = list.substr(p, q - p); p = q + 1;
++            const size_t c = sh.name.find(':'); if (c == std::string::npos) { die("bad shape " + sh.name); }
++            for (size_t i = 0; i < c; ++i) { sh.seqs.push_back(sh.name[i] - '0'); } sh.rows = atoi(sh.name.c_str() + c + 1); shapes.push_back(sh);
++        }
++        const int steps = atoi(argv[6]); FILE * out = fopen(argv[7], "a"); FILE * dump = argc > 8 && strcmp(argv[8], "-") ? fopen(argv[8], "wb") : nullptr; FILE * ref = argc > 9 ? fopen(argv[9], "rb") : nullptr;
++        if (!out || (argc > 9 && !ref)) { die("cannot open the files"); }
++        for (const auto & sh : shapes) {
++            const bool output = sh.rows <= 32; std::vector<double> t; std::vector<float> lg;
++            for (int k = 0; k < steps + 2; ++k) {
++                const double ms = decode(sh.seqs, (int) n0, sh.rows, output); if (k >= 2) { t.push_back(ms); }
++                if (output && k == steps + 1) { for (int i = 0; i < sh.rows*(int) sh.seqs.size(); ++i) { const float * l = llama_get_logits_ith(ctx, i); if (!l) { die("no logits"); } lg.insert(lg.end(), l, l + n_vocab); } }
++                for (int s : sh.seqs) { if (!llama_memory_seq_rm(llama_get_memory(ctx), s, (llama_pos) n0, -1)) { die("cannot remove tokens"); } }
++            }
++            std::sort(t.begin(), t.end()); const double med = t.size() % 2 ? t[t.size()/2] : 0.5*(t[t.size()/2 - 1] + t[t.size()/2]);
++            if (dump && !lg.empty()) { fwrite(lg.data(), 4, lg.size(), dump); }
++            double mx = 0, kl = 0, klmax = 0; int flips = 0, bad = 0; const size_t n = lg.size()/n_vocab;
++            // the same tokens in every sequence: how far are the sequences of one step apart?
++            double spread = 0; for (size_t i = sh.rows*(size_t) n_vocab; i < lg.size(); ++i) { spread = std::max(spread, std::fabs((double) lg[i] - lg[i % (sh.rows*(size_t) n_vocab)])); }
++            for (float x : lg) { bad += !std::isfinite(x); }
++            if (ref && !lg.empty() && !bad) {
++                std::vector<float> a(lg.size()); if (fread(a.data(), 4, a.size(), ref) != a.size()) { die("the reference has other shapes"); }
++                for (size_t i = 0; i < n; ++i) {
++                    const float * x = &a[i*n_vocab], * y = &lg[i*n_vocab]; const int ia = (int) (std::max_element(x, x + n_vocab) - x), ib = (int) (std::max_element(y, y + n_vocab) - y); double za = 0, zb = 0, d = 0;
++                    for (int j = 0; j < n_vocab; ++j) { za += std::exp((double) x[j] - x[ia]); zb += std::exp((double) y[j] - y[ib]); mx = std::max(mx, std::fabs((double) x[j] - y[j])); }
++                    for (int j = 0; j < n_vocab; ++j) { const double la = (double) x[j] - x[ia] - std::log(za), lb = (double) y[j] - y[ib] - std::log(zb); d += std::exp(la)*(la - lb); }
++                    kl += d/n; klmax = std::max(klmax, d); flips += ia != ib;
++                }
++            }
++            char line[512]; snprintf(line, sizeof(line), "{\"shape\":\"%s\",\"depth\":%zu,\"steps\":%d,\"ms\":%.3f,\"min\":%.3f,\"max\":%.3f,\"rows\":%zu,\"nonfinite\":%d,\"seq_spread\":%.4g,\"ref_max\":%.4g,\"ref_kl\":%.4g,\"ref_kl_max\":%.4g,\"ref_flips\":%d}",
++                sh.name.c_str(), n0, steps, med, t.front(), t.back(), n, bad, spread, mx, kl, klmax, flips);
++            fprintf(out, "%s\n", line); fflush(out); printf("%s\n", line); fflush(stdout);
++        }
++        fclose(out); if (dump) { fclose(dump); } if (ref) { fclose(ref); }
++    }
++    llama_batch_ext_free(batch); llama_free(ctx); llama_model_free(model); llama_backend_free();
++    return 0;
++}
+-- 
+2.56.1
+
