@@ -1,0 +1,211 @@
+From b3f43fc3cf50789ba440162c488ec8bc0b3dbfa6 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 06:25:23 -0800
+Subject: [PATCH] sampling : stop after an accepted EOG when drafts are
+ verified by rejection
+
+common_sampler_sample_and_accept_n stops there, the rejection path went on:
+tokens after the end stayed in the context and in the sampler's history.
+
+Sampled drafts are now only used where the check is exact: with temperature,
+top-k, top-p and min-p, and a grammar or logit biases. Mirostat, adaptive-p,
+XTC and the other samplers, a draft p_min and targets that restore a checkpoint
+get greedy drafts, with a line in the log.
+
+Assisted-by: Claude Opus 5.6
+---
+ common/sampling.cpp                 |  7 ++++++
+ common/speculative.cpp              | 18 +++++++++++++++
+ common/speculative.h                |  4 ++++
+ docs/speculative.md                 |  4 +++-
+ tests/test-spec-draft-rejection.cpp | 34 +++++++++++++++++++++++++++++
+ tools/server/server-context.cpp     | 14 +++++++++++-
+ 6 files changed, 79 insertions(+), 2 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..c20efc70d 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -748,6 +748,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+     std::vector<llama_token> result;
+     result.reserve(idxs.size());
+ 
++    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
++
+     // draws come from the sampler's own stream, so they stay independent of what was drafted
+     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+ 
+@@ -803,6 +805,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+             common_sampler_accept(gsmpl, draft[i], true);
+             result.push_back(draft[i]);
++
++            // nothing follows an EOG, neither draft tokens nor the token after a fully accepted draft
++            if (llama_vocab_is_eog(vocab, draft[i])) {
++                break;
++            }
+             continue;
+         }
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index ff2be85a4..07e7168aa 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -73,6 +73,24 @@ static void spec_retune(
+     smpls[seq_id].reset(common_sampler_init(model, sparams));
+ }
+ 
++const char * common_speculative_no_sampled_drafts(const common_params_sampling & sampling, float p_min, bool tgt_ckpt) {
++    const auto & s = sampling;
++
++    const bool special = std::any_of(s.samplers.begin(), s.samplers.end(), [](common_sampler_type type) {
++        return type == COMMON_SAMPLER_TYPE_ADAPTIVE_P || type == COMMON_SAMPLER_TYPE_INFILL;
++    });
++    const bool penalties = s.penalty_last_n != 0 && (s.penalty_repeat != 1.0f || s.penalty_freq != 0.0f || s.penalty_present != 0.0f);
++    const bool filters   = s.dry_multiplier != 0.0f || s.top_n_sigma > 0.0f || s.typ_p < 1.0f || s.dynatemp_range > 0.0f;
++
++    return tgt_ckpt                             ? "the target needs a checkpoint to take back a draft" // it would repeat the random numbers of the check
++        : p_min > 0.0f                          ? "--spec-draft-p-min is set"                          // the end of a draft would depend on what was drawn
++        : s.mirostat != 0                       ? "Mirostat is active"                                 // has a state that depends on its own draw, as adaptive-p
++        : s.xtc_probability > 0.0f              ? "XTC is active"
++        : special || s.backend_sampling         ? "adaptive-p, infill or backend sampling is active"
++        : penalties || filters                  ? "the request uses more than temperature, top-k, top-p and min-p"
++        : nullptr;
++}
++
+ const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
+     {"none",           COMMON_SPECULATIVE_TYPE_NONE},
+     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
+diff --git a/common/speculative.h b/common/speculative.h
+index b55147d0d..6be3983da 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -56,6 +56,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+ 
+ void common_speculative_free(common_speculative * spec);
+ 
++// why the drafts of a request cannot be sampled and verified by rejection, nullptr if they can: only with temperature, top-k, top-p and min-p,
++// a grammar and logit biases; tgt_ckpt: the target restores a checkpoint after a refused draft
++const char * common_speculative_no_sampled_drafts(const common_params_sampling & sampling, float p_min, bool tgt_ckpt);
++
+ struct common_speculative_draft_params {
+     // this flag is used to chain the drafts through all the available implementations
+     // after the first successful draft from an implementation, we set it
+diff --git a/docs/speculative.md b/docs/speculative.md
+index 3cd77046d..10dda86e8 100644
+--- a/docs/speculative.md
++++ b/docs/speculative.md
+@@ -100,7 +100,9 @@ llama-server -m target.gguf -md DFlash2.gguf \
+ `--spec-draft-p-min P` truncates the draft at the first step whose selector probability falls below `P`.
+ 
+ With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
+-and the target verifies it by rejection sampling.
++and the target verifies it by rejection sampling. The server does this only with temperature, top-k, top-p and min-p (a grammar and
++logit biases are fine), without `--spec-draft-p-min`, and with a target that can take back a draft without a checkpoint. Other
++requests get greedy drafts, and the log says why.
+ 
+ See:
+ 
+diff --git a/tests/test-spec-draft-rejection.cpp b/tests/test-spec-draft-rejection.cpp
+index 0183391fb..55f8fe175 100644
+--- a/tests/test-spec-draft-rejection.cpp
++++ b/tests/test-spec-draft-rejection.cpp
+@@ -11,6 +11,7 @@
+ #include "ggml-backend.h"
+ #include "ggml-cpp.h"
+ #include "sampling.h"
++#include "speculative.h"
+ 
+ #undef NDEBUG
+ #include <cassert>
+@@ -18,6 +19,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <numeric>
+@@ -324,6 +326,36 @@ static test_case random_case(const fixture & f, int i, std::mt19937 & rng) {
+     return c;
+ }
+ 
++// which requests can have sampled drafts
++static void test_supported() {
++    auto reason = [](const std::function<void(common_params_sampling &)> & set, float p_min = 0.0f, bool tgt_ckpt = false) {
++        common_params_sampling s;
++        set(s);
++        const char * r = common_speculative_no_sampled_drafts(s, p_min, tgt_ckpt);
++        return std::string(r ? r : "");
++    };
++    auto has = [](const std::string & text, const char * part) { return text.find(part) != std::string::npos; };
++    auto none = [](common_params_sampling &) {};
++
++    assert(reason(none).empty()); // the default chain has every sampler, most of them do nothing
++    assert(reason([](auto & s) { s.temp = 1.0f; s.top_k = 64; s.top_p = 0.95f; s.min_p = 0.05f; s.ignore_eos = true; s.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= [a-z]"); }).empty());
++    assert(reason([](auto & s) { s.xtc_probability = 0.5f; s.xtc_threshold = 0.6f; }) == "XTC is active");
++    assert(reason([](auto & s) { s.mirostat = 2; s.samplers.clear(); }) == "Mirostat is active");
++    assert(reason([](auto & s) { s.mirostat = 1; }) == "Mirostat is active");
++    assert(has(reason([](auto & s) { s.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P); }), "adaptive-p"));
++    assert(has(reason([](auto & s) { s.samplers = { COMMON_SAMPLER_TYPE_INFILL }; }), "infill"));
++    assert(has(reason([](auto & s) { s.xtc_probability = 0.5f; }), "XTC"));
++    assert(has(reason([](auto & s) { s.dry_multiplier = 0.5f; }), "more than"));
++    assert(has(reason([](auto & s) { s.typ_p = 0.9f; }), "more than"));
++    assert(has(reason([](auto & s) { s.top_n_sigma = 2.0f; }), "more than"));
++    assert(has(reason([](auto & s) { s.dynatemp_range = 0.5f; }), "more than"));
++    assert(has(reason([](auto & s) { s.penalty_present = 0.5f; }), "more than"));
++    assert(has(reason([](auto & s) { s.backend_sampling = true; }), "backend"));
++    assert(has(reason(none, 0.4f), "p-min"));
++    assert(has(reason(none, 0.0f, true), "checkpoint"));
++    printf("requests with sampled drafts: ok\n");
++}
++
+ int main(int argc, char ** argv) {
+     const int n_cases  = argc > 1 ? std::atoi(argv[1]) : 126;
+     const int n_trials = argc > 2 ? std::atoi(argv[2]) : 10000;
+@@ -356,6 +388,8 @@ int main(int argc, char ** argv) {
+     const fixture f = { model.get(), ctx.get() };
+     std::mt19937 rng(18);
+ 
++    test_supported();
++
+     int    n_failed  = 0;
+     int    n_eog     = 0;
+     double score_max = -INFINITY;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c300cf49f..d5d993471 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -632,9 +632,11 @@ struct server_slot {
+         return !!spec;
+     }
+ 
++    bool spec_sampled = false; // the request can have sampled drafts, set when it starts
++
+     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+     bool use_spec_rejection() const {
+-        return task && task->params.sampling.temp > 0.0f;
++        return task && spec_sampled && task->params.sampling.temp > 0.0f;
+     }
+ 
+     void add_token(const completion_token_output & token) {
+@@ -2462,6 +2464,16 @@ private:
+                 return false;
+             }
+ 
++            if (slot.can_speculate() && params_base.speculative.draft.probabilistic) {
++                const bool tgt_ckpt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && common_speculative_n_max(spec.get()) > (int32_t) llama_n_rs_seq(ctx_tgt));
++                const char * reason = common_speculative_no_sampled_drafts(task.params.sampling, params_base.speculative.draft.p_min, tgt_ckpt);
++                slot.spec_sampled = reason == nullptr;
++                if (reason) {
++                    SLT_WRN(slot, "greedy drafts instead of sampled ones: %s\n", reason);
++                }
++            }
++
+             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+ 
+             bool use_backend_sampling = task.params.sampling.backend_sampling;
+-- 
+2.56.1
+

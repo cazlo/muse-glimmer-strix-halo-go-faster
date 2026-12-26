@@ -1,0 +1,439 @@
+From c0567bb720b5a11d776011acc16b781e7a9f4de2 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:54:13 -0800
+Subject: [PATCH] tests: distribution of drafts that are verified by
+ rejection, without a model file
+
+Sequences made with sampled drafts are compared with sequences that the sampler
+draws one by one: random targets and drafts, filters, penalties, grammar,
+disjoint support and end tokens.
+
+Assisted-by: Claude Opus 5.6
+---
+ tests/CMakeLists.txt                |   1 +
+ tests/test-spec-draft-rejection.cpp | 401 ++++++++++++++++++++++++++++
+ 2 files changed, 402 insertions(+)
+ create mode 100644 tests/test-spec-draft-rejection.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index a93308824..b81259697 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -287,6 +287,7 @@ set_tests_properties(
+ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
+     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+ set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
++llama_build_and_test(test-spec-draft-rejection.cpp LABEL behavior)
+ 
+ # Test context state handling across all architectures, using the generated dummy models
+ llama_test(
+diff --git a/tests/test-spec-draft-rejection.cpp b/tests/test-spec-draft-rejection.cpp
+new file mode 100644
+index 000000000..0183391fb
+--- /dev/null
++++ b/tests/test-spec-draft-rejection.cpp
+@@ -0,0 +1,401 @@
++// Tests without a GPU and without a model file for drafts that are sampled and verified by rejection:
++// whatever the draft was drawn from, the tokens that come out have to be distributed as those of the target alone.
++//
++// A tiny random model with a vocabulary of its own gives the logits of a few positions. Every case draws a random target (logit biases,
++// temperature, filters, penalties, grammar) and random draft distributions. Sequences made with drafts are compared with sequences
++// that the sampler draws one by one, with a chi-square test of two samples. All seeds are fixed, so the result is always the same.
++
++#include "common.h"
++#include "llama.h"
++#include "gguf.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "sampling.h"
++
++#undef NDEBUG
++#include <cassert>
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <numeric>
++#include <random>
++#include <string>
++#include <vector>
++
++static const llama_token TOK_EOG = 2; // </s>
++static const llama_token TOK_A   = 4; // a, b, c, ...
++
++static const int N_LETTERS = 26;
++static const int N_POS     = 4;       // at most 3 drafts and the token after them
++
++using dist_t = std::vector<llama_token_data>;
++using seq_t  = std::vector<llama_token>;
++
++static void set_tensor(ggml_tensor * tensor, void * userdata) {
++    auto & rng = *(std::mt19937 *) userdata;
++    std::normal_distribution<float> dis(0.0f, strcmp(tensor->name, "output.weight") == 0 ? 0.25f : 0.1f);
++    std::vector<float> data(ggml_nelements(tensor));
++    for (auto & x : data) {
++        x = strstr(tensor->name, "norm") != nullptr ? 1.0f : dis(rng);
++    }
++    GGML_ASSERT(tensor->type == GGML_TYPE_F32);
++    ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
++}
++
++static llama_model_ptr make_model() {
++    gguf_context_ptr meta(gguf_init_empty());
++    auto * g = meta.get();
++
++    std::vector<std::string> text = { "<unk>", "<s>", "</s>", "<0x0A>" };
++    std::vector<int32_t>     type = { LLAMA_TOKEN_TYPE_UNKNOWN, LLAMA_TOKEN_TYPE_CONTROL, LLAMA_TOKEN_TYPE_CONTROL, LLAMA_TOKEN_TYPE_BYTE };
++    for (int i = 0; i < N_LETTERS; ++i) {
++        text.push_back(std::string(1, (char) ('a' + i)));
++        type.push_back(LLAMA_TOKEN_TYPE_NORMAL);
++    }
++    std::vector<const char *> ptrs;
++    for (const auto & t : text) {
++        ptrs.push_back(t.c_str());
++    }
++    const std::vector<float> scores(text.size(), 0.0f);
++
++    gguf_set_val_str(g, "general.architecture", "llama");
++    gguf_set_val_u32(g, "llama.vocab_size", (uint32_t) text.size());
++    gguf_set_val_u32(g, "llama.context_length", 64);
++    gguf_set_val_u32(g, "llama.embedding_length", 32);
++    gguf_set_val_u32(g, "llama.block_count", 1);
++    gguf_set_val_u32(g, "llama.feed_forward_length", 32);
++    gguf_set_val_u32(g, "llama.attention.head_count", 2);
++    gguf_set_val_u32(g, "llama.rope.dimension_count", 16);
++    gguf_set_val_f32(g, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
++    gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
++    gguf_set_arr_str(g, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
++    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, type.data(), type.size());
++    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
++    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
++    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", TOK_EOG);
++    gguf_set_val_bool(g, "tokenizer.ggml.add_space_prefix", false);
++
++    ggml_backend_dev_t devs[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
++    auto params = llama_model_default_params();
++    params.devices      = devs;
++    params.n_gpu_layers = 0;
++
++    std::mt19937 rng(7);
++    return llama_model_ptr(llama_model_init_from_user(g, set_tensor, &rng, params));
++}
++
++static float uniform(std::mt19937 & rng, float a = 0.0f, float b = 1.0f) {
++    return std::uniform_real_distribution<float>(a, b)(rng);
++}
++
++static llama_token draw(const dist_t & q, std::mt19937 & rng) {
++    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
++    for (const auto & e : q) {
++        u -= e.p;
++        if (u < 0.0 && e.p > 0.0f) {
++            return e.id;
++        }
++    }
++    return std::max_element(q.begin(), q.end(), [](const auto & a, const auto & b) { return a.p < b.p; })->id;
++}
++
++// two samples of the same size: standard normal score of the chi-square statistic, large if they come from different distributions
++static double compare(const std::map<seq_t, std::pair<int, int>> & counts) {
++    double chi2 = 0.0;
++    int    df   = -1;
++    double rest_a = 0.0;
++    double rest_b = 0.0;
++    auto add = [&](double a, double b) {
++        chi2 += (a - b)*(a - b)/(a + b);
++        df++;
++    };
++    for (const auto & [seq, n] : counts) {
++        if (n.first + n.second >= 20) {
++            add(n.first, n.second);
++        } else {
++            rest_a += n.first;
++            rest_b += n.second;
++        }
++    }
++    if (rest_a + rest_b >= 20) {
++        add(rest_a, rest_b);
++    }
++    if (df < 1) {
++        return 0.0;
++    }
++    // Wilson and Hilferty
++    const double v = 2.0/(9.0*df);
++    return (std::cbrt(chi2/df) - (1.0 - v))/std::sqrt(v);
++}
++
++struct test_case {
++    std::string            name;
++    common_params_sampling sampling;
++    std::vector<dist_t>    q;          // what the drafts are drawn from
++    std::vector<dist_t>    q_reported; // what the check is told, empty = the same
++};
++
++struct fixture {
++    llama_model   * model;
++    llama_context * ctx;
++
++    // tokens of the target alone, from position result.size() on, ends after an EOG
++    void sample_rest(common_sampler * smpl, seq_t & result, size_t n) const {
++        while (result.size() < n && (result.empty() || result.back() != TOK_EOG)) {
++            const llama_token id = common_sampler_sample(smpl, ctx, (int) result.size());
++            common_sampler_accept(smpl, id, true);
++            result.push_back(id);
++        }
++    }
++
++    double run(const test_case & c, int n_trials, double & n_accepted, int & n_after_eog) const {
++        const size_t n_draft = c.q.size();
++        const auto & q_told  = c.q_reported.empty() ? c.q : c.q_reported;
++
++        std::vector<int> idxs(n_draft + 1);
++        std::iota(idxs.begin(), idxs.end(), 0);
++
++        std::map<seq_t, std::pair<int, int>> counts;
++        std::mt19937 rng_draft(4711);
++
++        common_params_sampling sampling = c.sampling;
++
++        n_accepted  = 0.0;
++        n_after_eog = 0;
++
++        for (int t = 0; t < n_trials; ++t) {
++            sampling.seed = 1000 + 2*t;
++            {
++                common_sampler_ptr smpl(common_sampler_init(model, sampling));
++                seq_t result;
++                sample_rest(smpl.get(), result, n_draft + 1);
++                counts[result].first++;
++            }
++            sampling.seed++;
++            {
++                common_sampler_ptr smpl(common_sampler_init(model, sampling));
++                llama_tokens draft;
++                for (const auto & q : c.q) {
++                    draft.push_back(draw(q, rng_draft));
++                }
++                seq_t result = common_sampler_sample_and_accept_n_rejection(smpl.get(), ctx, idxs, draft, q_told);
++                n_accepted += (double) (result.size() - 1)/n_trials;
++
++                // nothing may follow an EOG, also not if it was the last draft token
++                const auto eog = std::find(result.begin(), result.end(), TOK_EOG);
++                if (eog != result.end()) {
++                    const size_t i = eog - result.begin();
++                    n_after_eog += i + 1 < result.size() || sampling.ignore_eos;
++                    result.erase(eog + 1, result.end());
++                }
++                sample_rest(smpl.get(), result, n_draft + 1);
++                counts[result].second++;
++            }
++        }
++        return compare(counts);
++    }
++
++    // what is left of position i after the filters, without history
++    dist_t target(common_params_sampling sampling, int i) const {
++        common_sampler_ptr smpl(common_sampler_init(model, sampling));
++        common_sampler_sample(smpl.get(), ctx, i);
++        const auto * cur = common_sampler_get_candidates(smpl.get(), true);
++        return dist_t(cur->data, cur->data + cur->size);
++    }
++};
++
++static void normalize(dist_t & q) {
++    float sum = 0.0f;
++    for (const auto & e : q) {
++        sum += e.p;
++    }
++    for (auto & e : q) {
++        e.p /= sum;
++    }
++}
++
++// random draft distribution: 16 candidates or fewer that need not contain the target's
++static dist_t random_q(int kind, const dist_t & p, std::mt19937 & rng) {
++    dist_t q;
++    std::vector<llama_token> ids = { TOK_EOG };
++    for (int i = 0; i < N_LETTERS; ++i) {
++        ids.push_back(TOK_A + i);
++    }
++    std::shuffle(ids.begin(), ids.end(), rng);
++
++    auto in_p = [&](llama_token id) {
++        return std::any_of(p.begin(), p.end(), [id](const auto & e) { return e.id == id && e.p > 0.0f; });
++    };
++    switch (kind) {
++        case 0: // unrelated scores
++            for (int i = 0; i < 16; ++i) {
++                q.push_back({ ids[i], 0.0f, std::exp(uniform(rng, -3.0f, 3.0f)) });
++            }
++            break;
++        case 1: // near the target, sharper or flatter
++            {
++                const float t = uniform(rng, 0.4f, 2.0f);
++                for (const auto & e : p) {
++                    q.push_back({ e.id, 0.0f, std::pow(e.p, 1.0f/t)*std::exp(uniform(rng, -0.5f, 0.5f)) });
++                }
++            }
++            break;
++        case 2: // a fixed token of the target
++            q.push_back({ p[rng() % p.size()].id, 0.0f, 1.0f });
++            break;
++        case 3: // nothing that the target could take
++            for (const auto id : ids) {
++                if (!in_p(id) && q.size() < 16) {
++                    q.push_back({ id, 0.0f, uniform(rng, 0.1f, 1.0f) });
++                }
++            }
++            break;
++        case 4: // the end token is likely
++            q.push_back({ TOK_EOG, 0.0f, 2.0f });
++            for (const auto & e : p) {
++                if (e.id != TOK_EOG) {
++                    q.push_back({ e.id, 0.0f, uniform(rng) });
++                }
++            }
++            break;
++        case 5: // a fixed end token
++            q.push_back({ TOK_EOG, 0.0f, 1.0f });
++            break;
++        default:
++            GGML_ABORT("unknown kind");
++    }
++    GGML_ASSERT(!q.empty());
++    normalize(q);
++    return q;
++}
++
++static test_case random_case(const fixture & f, int i, std::mt19937 & rng) {
++    test_case c;
++    auto & s = c.sampling;
++
++    // 5 letters and the end token stay possible, in most cases with very different probabilities
++    std::vector<llama_token> ids(N_LETTERS);
++    std::iota(ids.begin(), ids.end(), TOK_A);
++    std::shuffle(ids.begin(), ids.end(), rng);
++    std::string letters;
++    for (llama_token id = 0; id < TOK_A + N_LETTERS; ++id) {
++        const bool keep = id == TOK_EOG || std::find(ids.begin(), ids.begin() + 5, id) != ids.begin() + 5;
++        s.logit_bias.push_back({ id, keep ? uniform(rng, -2.0f, 2.0f) : -INFINITY });
++        if (keep && id != TOK_EOG) {
++            letters += (char) ('a' + (id - TOK_A));
++        }
++    }
++
++    s.temp  = uniform(rng, 0.5f, 1.5f);
++    s.top_k = 0;
++    s.top_p = 1.0f;
++    s.min_p = 0.0f;
++
++    const char * names[] = { "plain", "top-k", "top-p and min-p", "penalties", "grammar", "grammar and filters", "ignored end" };
++    const int kind = i % 7;
++    if (kind == 1) { s.top_k = 3; }
++    if (kind == 2) { s.top_p = 0.85f; s.min_p = 0.1f; }
++    if (kind == 3) { s.penalty_repeat = 1.7f; s.penalty_last_n = 8; s.penalty_present = 0.5f; }
++    if (kind == 6) {
++        s.ignore_eos = true;
++        s.logit_bias[TOK_EOG].bias = -INFINITY; // as common_init does it
++    }
++    if (kind == 5) { s.top_k = 4; s.top_p = 0.9f; }
++
++    const int n_draft = 1 + i/7 % 3;
++    for (int k = 0; k < n_draft; ++k) {
++        c.q.push_back(random_q((i + k*(1 + i/42)) % 6, f.target(s, k), rng));
++    }
++    if (kind == 4 || kind == 5) {
++        // the letters allowed depend on the one before: 0 1, then 1 2 3 after 0 and 0 4 after 1, then the end
++        const std::string & l = letters;
++        std::string g = "root ::= [" + l.substr(0, 2) + "] rest\nrest ::= " + "\"" + l[1] + "\" | [" + l.substr(2, 2) + "] rest | \"" + l[4] + "\" \"" + l[0] + "\"";
++        s.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, g);
++        for (auto & b : s.logit_bias) {
++            if (b.token == TOK_EOG) {
++                b.bias = std::max(b.bias, 0.0f);
++            }
++        }
++    }
++    c.name = string_format("case %3d, %-19s %d drafts", i, names[kind], n_draft);
++    return c;
++}
++
++int main(int argc, char ** argv) {
++    const int n_cases  = argc > 1 ? std::atoi(argv[1]) : 126;
++    const int n_trials = argc > 2 ? std::atoi(argv[2]) : 10000;
++
++    llama_log_set([](ggml_log_level level, const char * text, void *) {
++        if (level == GGML_LOG_LEVEL_ERROR) {
++            fputs(text, stderr);
++        }
++    }, nullptr);
++    llama_backend_init();
++    ggml_backend_load_all();
++
++    llama_model_ptr model = make_model();
++    assert(model);
++    assert(llama_vocab_is_eog(llama_model_get_vocab(model.get()), TOK_EOG));
++
++    auto cparams = llama_context_default_params();
++    cparams.n_ctx           = 64;
++    cparams.n_threads       = 1;
++    cparams.n_threads_batch = 1;
++    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
++    assert(ctx);
++
++    common_batch batch(ctx.get());
++    for (int i = 0; i < N_POS; ++i) {
++        batch.add(TOK_A + 3*i, i, 0, true);
++    }
++    assert(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++
++    const fixture f = { model.get(), ctx.get() };
++    std::mt19937 rng(18);
++
++    int    n_failed  = 0;
++    int    n_eog     = 0;
++    double score_max = -INFINITY;
++    for (int i = 0; i < n_cases; ++i) {
++        const test_case c = random_case(f, i, rng);
++        double n_accepted;
++        int    n_after_eog;
++        const double score = f.run(c, n_trials, n_accepted, n_after_eog);
++        const bool   ok    = score < 5.0 && n_after_eog == 0;
++        printf("%s: accepted %.2f, score %5.2f, tokens after the end %d%s\n", c.name.c_str(), n_accepted, score, n_after_eog, ok ? "" : "  FAILED");
++        n_failed += !ok;
++        n_eog    += n_after_eog;
++        score_max = std::max(score_max, score);
++    }
++
++    // the comparison has to see a check that is told a flatter distribution than the drafts were drawn from
++    {
++        test_case c;
++        for (llama_token id = 0; id < TOK_A + N_LETTERS; ++id) {
++            c.sampling.logit_bias.push_back({ id, id >= TOK_A && id < TOK_A + 6 ? 0.0f : -INFINITY });
++        }
++        const dist_t p = f.target(c.sampling, 0);
++        dist_t q = p;
++        dist_t r = p;
++        for (auto & e : q) { e.p = std::pow(e.p, 1.0f/0.7f); }
++        normalize(q);
++        c.q          = { q };
++        c.q_reported = { r };
++        double n_accepted;
++        int    n_after_eog;
++        const double score = f.run(c, n_trials, n_accepted, n_after_eog);
++        printf("wrong q on purpose (drawn at 0.7, told 1.0): score %.1f\n", score);
++        if (score < 8.0) {
++            printf("the comparison is too weak  FAILED\n");
++            n_failed++;
++        }
++    }
++
++    printf("%d cases, highest score %.2f, tokens after the end %d, failed %d\n", n_cases, score_max, n_eog, n_failed);
++
++    llama_backend_free();
++    return n_failed == 0 ? 0 : 1;
++}
+-- 
+2.56.1
+

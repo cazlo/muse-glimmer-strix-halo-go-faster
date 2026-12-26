@@ -11,6 +11,10 @@
 | `0005-unicode-cache-compiled-regex.patch` | [Compiled regex cache](#host-tokenization-0005-to-0007): caches compiled `std::regex` objects in `src/unicode.cpp` | **on by default** (`LLAMA_UNICODE_REGEX_CACHE=0` turns it off) |
 | `0006-server-chat-token-cache.patch` | [Chat part token cache](#host-tokenization-0005-to-0007): per-model LRU cache for tokenized chat prompt parts | `LLAMA_SERVER_TOK_CACHE=1` |
 | `0007-tests-chat-token-cache.patch` | Unit, `--mmproj` and reload tests for 0006 | test only |
+| `0008-tests-spec-draft-rejection.patch` | [Sampling](#sampling-0008-to-0011): CPU distribution and EOG test for rejection-verified drafts | test only (needed by 0009) |
+| `0009-sampling-stop-after-accepted-eog.patch` | [Sampling](#sampling-0008-to-0011): stops after an accepted EOG on the rejection path, and falls back to greedy drafts for non-plain samplers | **always on** |
+| `0010-sampling-fast-topk.patch` | [Sampling](#sampling-0008-to-0011): fast top-k candidate selection (`k <= 128`) and `common_sampler_clone` `cur_p` fix | `LLAMA_SAMPLER_FAST_TOPK=1` (clone fix always on) |
+| `0011-tests-sampler-fast-topk.patch` | Unit tests for 0010 (59 cases) | test only |
 
 For llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`). 0001 to 0004 apply in this order; 0002 and 0003 were made on top of 0001. The sections of the later patches say what those need. We ran 0002 and 0003 with HIP only. `SHA256SUMS` lists the files.
 
@@ -119,6 +123,17 @@ GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_FEW_WIDE=1 LLAMA_KV_STREAM_GAPS=1 out/hip/llama-
 - **`0007-tests-chat-token-cache.patch` (test only):** adds `test-chat-tokenize-cache` covering disabled/enabled/verify switches, edits, tool changes, special tokens, template kwargs, byte caps, 4-thread concurrency, `--mmproj`, identical-tokens changed-merges reload at a reused vocab address, and negative verify failure. Matches model file name only when checking whether the GGUF is Glimmer.
 - **Applies:** `0005` and `0006` apply cleanly alone on b13489 or after `0001` to `0004`. `0007` needs [`patches/hip/`](../hip/README.md) `0001` to `0008` for its `tests/CMakeLists.txt` context.
 - **Published and tested:** the code is that of our tested build, which also held other patches. The exact published set has not been built.
+
+# Sampling (0008 to 0011)
+
+**Measured on one machine (Gorgon Halo, Radeon 8065S).** `0008` and `0009` fix EOG handling and add safety guards for rejection-verified drafts; `0010` and `0011` add opt-in fast top-k candidate selection. [Results](../../results/2026-12-26-sampling/README.md).
+
+- **`0008-tests-spec-draft-rejection.patch` (test only; required by `0009`):** CPU chi-square test (`test-spec-draft-rejection`, no GPU or model file) verifying that rejection-sampled draft sequences match token-by-token sampling across filters, grammar, disjoint support and end tokens.
+- **`0009-sampling-stop-after-accepted-eog.patch` (always on):** stops `common_sampler_sample_and_accept_n_rejection` after an accepted EOG token (matching `common_sampler_sample_and_accept_n`; before this fix, 47 of 126 random cases emitted tokens after EOG). Also restricts sampled drafts to plain exact-verification chains (temperature, top-k, top-p, min-p, grammar, logit biases, ignored EOG); Mirostat, adaptive-p, XTC, penalties, DRY, typical-p, top-n-sigma, dynamic temperature, infill, backend sampling, positive `--spec-draft-p-min` and checkpoint-dependent targets fall back to greedy drafts with one log line.
+- **`0010-sampling-fast-topk.patch` (`LLAMA_SAMPLER_FAST_TOPK=1`, off by default):** selects the top `k` (`1 <= k <= 128`) candidates directly from logits when six exact-equivalence conditions hold (no backend sampling, no Mirostat, valid `k`, only `-INFINITY` logit biases, top-k first in chain, no non-finite kept values or boundary/internal ties, no grammar-first or reasoning-budget forcing); falls back to stock's full sort otherwise. Also fixes `common_sampler_clone` so `cur_p.data` points into the cloned buffer (always active). Saves **about 2.9 ms per full four-slot step** (117.4 to 114.5 ms, 2.5%; 2.3 to 3.4 ms depending on pairing) at 40,964 tokens/slot, with **about 1.0 ms of that saving unexplained**; one slot shows no measurable change, and **no throughput gain is claimed**.
+- **`0011-tests-sampler-fast-topk.patch` (test only):** adds `test-sampler-fast-topk` (59 unit cases, 0 failures).
+- **Applies:** `0008` to `0011` apply cleanly alone on b13489 or after `0001` to `0004` (`0009` needs `0008`, because it extends its test; `0010` and `0011` apply alone or after `0009`).
+- **Published and measured:** the step times of `0010` come from a build before the review, which still counted fast and slow choices and lacked the clone fix. The selection code is the same. The check of 4,030 tokens and the unit tests ran on the published code, the former with a test patch on top. The exact published set has not been built.
 
 # Origin and licence
 

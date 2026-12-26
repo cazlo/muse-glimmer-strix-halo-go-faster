@@ -1,0 +1,3 @@
+session,slots,checked,fast,fallback,tie_internal,resamples,diff_topk,diff_final
+four_card,4,3258,3255,3,3,0,0,0
+one_greedy,1,772,772,0,0,0,0,0

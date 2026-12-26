@@ -1,0 +1,7 @@
+case,tokens,fast,fallback,tok_mismatch,cand_size_mismatch,order_mismatch
+card_k64,2032,2030,2,0,0,0
+greedy_k64,2032,2030,2,0,0,0
+card_k40,2032,2032,0,0,0,0
+card_k1,2032,2032,0,0,0,0
+card_k128,2032,2028,4,0,0,0
+card_k64_bias4,2032,2030,2,0,0,0

@@ -1,0 +1,4 @@
+test,cases,passed,failed,max_score,tokens_after_eog,note
+test-spec-draft-rejection (before 0009),126,79,47,,47,47 of 126 cases emitted tokens after accepted EOG
+"test-spec-draft-rejection (with 0009, fast-topk off/on/verify)",252,252,0,2.51,0,"10,000 seqs/case; 13,691,520 tokens checked under verify with 0 diffs"
+test-sampler-fast-topk (0011),59,59,0,,0,"all 6 conditions, ties, NaN/Inf, grammar, rbudget, suppress_tokens, clone"
