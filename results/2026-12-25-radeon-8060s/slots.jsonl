@@ -1,0 +1,8 @@
+{"setting": "packed", "slots": 4, "drafts": 3, "text": "think", "context_per_slot": 62510, "full_steps_timed": 93, "ms_per_full_step": 133.7, "tokens_per_step_and_slot": 2.37}
+{"setting": "packed", "slots": 4, "drafts": 3, "text": "code", "context_per_slot": 62510, "full_steps_timed": 3, "ms_per_full_step": 134.6, "tokens_per_step_and_slot": 3.42}
+{"setting": "wide", "slots": 4, "drafts": 3, "text": "think", "context_per_slot": 62510, "full_steps_timed": 98, "ms_per_full_step": 133.6, "tokens_per_step_and_slot": 2.43}
+{"setting": "wide", "slots": 4, "drafts": 3, "text": "code", "context_per_slot": 62510, "full_steps_timed": 3, "ms_per_full_step": 133.6, "tokens_per_step_and_slot": 3.47}
+{"setting": "wide", "slots": 4, "drafts": 7, "text": "think", "context_per_slot": 62510, "full_steps_timed": 85, "ms_per_full_step": 156.3, "tokens_per_step_and_slot": 2.57}
+{"setting": "wide", "slots": 4, "drafts": 7, "text": "code", "context_per_slot": 62510, "full_steps_timed": 0, "ms_per_full_step": null, "tokens_per_step_and_slot": 5.3}
+{"setting": "packed", "slots": 4, "drafts": 7, "text": "think", "context_per_slot": 62510, "full_steps_timed": 80, "ms_per_full_step": 201.0, "tokens_per_step_and_slot": 2.76}
+{"setting": "packed", "slots": 4, "drafts": 7, "text": "code", "context_per_slot": 62510, "full_steps_timed": 0, "ms_per_full_step": null, "tokens_per_step_and_slot": 5.33}

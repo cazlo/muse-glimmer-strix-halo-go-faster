@@ -1,0 +1,12 @@
+{"setting": "wide", "prompt_tokens": 2052, "seconds": 3.554, "tok_s": 577.5}
+{"setting": "wide", "prompt_tokens": 2052, "seconds": 3.511, "tok_s": 584.4}
+{"setting": "wide", "prompt_tokens": 20484, "seconds": 36.483, "tok_s": 561.5}
+{"setting": "packed", "prompt_tokens": 2052, "seconds": 4.399, "tok_s": 466.5}
+{"setting": "packed", "prompt_tokens": 2052, "seconds": 4.402, "tok_s": 466.2}
+{"setting": "packed", "prompt_tokens": 20484, "seconds": 45.592, "tok_s": 449.3}
+{"setting": "stock", "prompt_tokens": 2052, "seconds": 4.43, "tok_s": 463.2}
+{"setting": "stock", "prompt_tokens": 2052, "seconds": 4.428, "tok_s": 463.4}
+{"setting": "stock", "prompt_tokens": 20484, "seconds": 45.511, "tok_s": 450.1}
+{"setting": "stock", "prompt_tokens": 60932, "seconds": 153.715, "tok_s": 396.4}
+{"setting": "packed", "prompt_tokens": 60932, "seconds": 154.213, "tok_s": 395.1}
+{"setting": "wide", "prompt_tokens": 60932, "seconds": 129.719, "tok_s": 469.7}

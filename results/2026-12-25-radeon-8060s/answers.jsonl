@@ -1,0 +1,15 @@
+{"setting": "stock", "prompt": "JSON", "tokens": 558, "steps": 62, "ms_per_step": 113.82, "tok_s": 79.1, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "stock", "prompt": "JSON", "tokens": 558, "steps": 63, "ms_per_step": 114.57, "tok_s": 77.3, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "stock", "prompt": "code-py", "tokens": 3316, "steps": 385, "ms_per_step": 117.6, "tok_s": 73.2, "finish": "stop", "reply": "8d15f7129955"}
+{"setting": "stock", "prompt": "new-code-sql", "tokens": 982, "steps": 143, "ms_per_step": 115.57, "tok_s": 59.4, "finish": "stop", "reply": "a1df4891add0"}
+{"setting": "stock", "prompt": "new-code-rust-fix", "tokens": 667, "steps": 108, "ms_per_step": 115.6, "tok_s": 53.4, "finish": "stop", "reply": "064318f3f07d"}
+{"setting": "packed", "prompt": "JSON", "tokens": 558, "steps": 63, "ms_per_step": 87.98, "tok_s": 100.7, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "packed", "prompt": "JSON", "tokens": 555, "steps": 61, "ms_per_step": 88.12, "tok_s": 103.2, "finish": "stop", "reply": "53eaf76eebb5"}
+{"setting": "packed", "prompt": "code-py", "tokens": 2858, "steps": 367, "ms_per_step": 91.37, "tok_s": 85.2, "finish": "stop", "reply": "258237af3069"}
+{"setting": "packed", "prompt": "new-code-sql", "tokens": 929, "steps": 130, "ms_per_step": 88.93, "tok_s": 80.4, "finish": "stop", "reply": "f56486ba8d73"}
+{"setting": "packed", "prompt": "new-code-rust-fix", "tokens": 636, "steps": 104, "ms_per_step": 88.35, "tok_s": 69.2, "finish": "stop", "reply": "c7bc679a5489"}
+{"setting": "wide", "prompt": "JSON", "tokens": 558, "steps": 62, "ms_per_step": 88.9, "tok_s": 101.2, "finish": "stop", "reply": "88170b48379a"}
+{"setting": "wide", "prompt": "JSON", "tokens": 599, "steps": 63, "ms_per_step": 88.4, "tok_s": 107.6, "finish": "stop", "reply": "f29b987184b0"}
+{"setting": "wide", "prompt": "code-py", "tokens": 2866, "steps": 332, "ms_per_step": 92.68, "tok_s": 93.1, "finish": "stop", "reply": "f4c06391f6f6"}
+{"setting": "wide", "prompt": "new-code-sql", "tokens": 859, "steps": 115, "ms_per_step": 88.87, "tok_s": 84.0, "finish": "stop", "reply": "9a291424e1d9"}
+{"setting": "wide", "prompt": "new-code-rust-fix", "tokens": 721, "steps": 109, "ms_per_step": 88.63, "tok_s": 74.6, "finish": "stop", "reply": "5a3466c257b2"}
