@@ -1,0 +1,20 @@
+run_id,agents,draft_table,setting,total_s,reading_s,reading_small_s,prompt_tokens_read,tokens_written,replay_valid,checkpoints,small_prompt_steps,ckpt_target_med_ms,ckpt_draft_med_ms,ckpt_draft_max_ms,ckpt_sum_s,note
+ref-d7-4a,4,"15,7,7,7",reference,181.24,69.52,11.43,33851,12460,yes,,,,,,,baseline build before patches 0016-0018
+ckpt-d7-4a,4,"15,7,7,7",LLAMA_SERVER_CKPT_SPACING=1024,175.10,68.94,4.37,33851,12460,yes,11,2,27.6,28.6,54.3,0.63,spacing alone (0016)
+full-d7-4a,4,"15,7,7,7",LLAMA_SERVER_FULL_PIECES=1,180.42,68.93,10.74,33851,12460,yes,61,28,27.5,29.6,59.7,3.63,full pieces alone (0016)
+join-d7-4a,4,"15,7,7,7",LLAMA_STATE_JOIN_READS=1,182.08,70.82,11.02,33851,12460,yes,65,28,26.9,17.4,23.5,3.05,joined reads alone (0017)
+all-d7-4a-1,4,"15,7,7,7",all_four_0016_0017,173.94,67.60,4.62,33851,12460,yes,11,2,27.0,17.1,19.8,0.48,run 1 with 0016+0017
+all-d7-4a-2,4,"15,7,7,7",all_four_0016_0017,176.22,69.03,4.62,33851,12460,yes,11,2,28.7,18.1,22.8,0.52,run 2 with 0016+0017 (1.3% spread)
+all-d7-4a-r3,4,"15,7,7,7",all_four_with_0018_v1,175.83,68.99,4.62,33851,12460,yes,11,,29.8,18.2,22.1,0.53,first version of 0018
+ref-d7-1a,1,"15,7,7,7",reference,190.20,45.77,4.59,24179,7948,yes,,,,,,,baseline build before patches 0016-0018
+all-d7-1a-1,1,"15,7,7,7",all_four_0016_0017,187.35,46.11,2.15,24265,7948,no_cutback_86,8,,27.6,11.6,11.8,0.32,one cut-back read 785 vs 699 (+86 tok > 64 limit)
+all-d7-1a-r3,1,"15,7,7,7",all_four_with_0018_v1,187.78,46.76,2.15,24265,7948,no_cutback_86,8,,30.7,12.9,13.3,0.35,first version of 0018; same +86 tok cut-back
+ref-d3-4a-1,4,"15,7,3,3",reference,193.91,68.99,9.23,33851,12460,yes,,,,,,,baseline run 1 (mean 193.91 s)
+ref-d3-4a-2,4,"15,7,3,3",reference,193.91,68.88,9.24,33851,12460,yes,,,,,,,baseline run 2
+ref-d3-4a-3,4,"15,7,3,3",reference,193.92,69.02,9.21,33851,12460,yes,,,,,,,baseline run 3
+off-d3-4a,4,"15,7,3,3",all_off,194.62,69.36,9.27,33851,12460,yes,65,30,26.6,37.3,68.0,4.22,0016+0017 compiled in with all switches off
+ckpt-d3-4a,4,"15,7,3,3",LLAMA_SERVER_CKPT_SPACING=1024,189.63,68.39,4.10,33851,12460,yes,11,3,26.6,28.9,69.1,0.66,spacing alone
+full-d3-4a,4,"15,7,3,3",LLAMA_SERVER_FULL_PIECES=1,193.60,68.43,8.91,33851,12460,yes,63,26,26.4,37.8,70.4,4.09,full pieces alone
+lazy-d3-4a,4,"15,7,3,3",LLAMA_SERVER_LAZY_SAMPLER_COPY=1,194.16,68.98,9.25,33851,12460,yes,65,30,26.2,37.4,70.3,4.18,lazy sampler copy alone
+join-d3-4a,4,"15,7,3,3",LLAMA_STATE_JOIN_READS=1,192.51,68.41,8.62,33851,12460,yes,65,30,26.0,17.2,22.3,2.78,joined reads alone
+all-d3-4a,4,"15,7,3,3",all_four_0016_0017,188.75,67.36,4.65,33851,12460,yes,11,2,28.9,15.7,20.7,0.50,all four switches on

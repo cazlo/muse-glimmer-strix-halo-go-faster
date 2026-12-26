@@ -1,0 +1,254 @@
+From cfe1d6369a5e71af71f4400c5d8c43c09e488fe8 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:20:05 -0800
+Subject: [PATCH] server : optional cheaper turns: checkpoint spacing, full
+ prompt pieces, lazy sampler copy
+
+---
+ tools/server/server-context.cpp | 126 ++++++++++++++++++++++++++++----
+ 1 file changed, 111 insertions(+), 15 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d466f47eb..1d8ae6f08 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -30,6 +30,7 @@
+ #include <cinttypes>
+ #include <deque>
+ #include <exception>
++#include <map>
+ #include <memory>
+ #include <filesystem>
+ #include <random>
+@@ -1204,6 +1205,20 @@ private:
+     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
+     int32_t n_swa_reuse;
+ 
++    // LLAMA_SERVER_CKPT_SPACING=N: at most one context checkpoint per request, and none if the last one is less than N tokens back.
++    // The end of the prompt is then not split off either. 0 = as before
++    int32_t ckpt_spacing = 0;
++
++    // LLAMA_SERVER_FULL_PIECES=1: while other slots generate, a prompt gets that many rows more that its large ubatch is full.
++    // n_batch_prompt is the limit without them, the contexts are created with a larger n_batch. 0 = as before
++    int32_t n_batch_prompt = 0;
++
++    // the first ubatch can hold every choice of slots, see LLAMA_KV_STREAM_GAPS in llama_kv_cache_iswa
++    bool kv_stream_gaps = false;
++
++    // LLAMA_SERVER_LAZY_SAMPLER_COPY=1: copy the sampler before a draft is verified only if the copy can be needed
++    bool lazy_sampler_copy = false;
++
+     // slots / clients
+     std::vector<server_slot> slots;
+ 
+@@ -1485,7 +1500,9 @@ private:
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
++        init_turn_switches();
++
+         chat_tok_cache.reset();
+         llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+@@ -3042,6 +3059,76 @@ private:
+         return true;
+     }
+ 
++    void init_turn_switches() {
++        const char * LLAMA_SERVER_CKPT_SPACING      = getenv("LLAMA_SERVER_CKPT_SPACING");
++        const char * LLAMA_SERVER_FULL_PIECES       = getenv("LLAMA_SERVER_FULL_PIECES");
++        const char * LLAMA_SERVER_LAZY_SAMPLER_COPY = getenv("LLAMA_SERVER_LAZY_SAMPLER_COPY");
++
++        ckpt_spacing      = LLAMA_SERVER_CKPT_SPACING ? std::max(0, atoi(LLAMA_SERVER_CKPT_SPACING)) : 0;
++        lazy_sampler_copy = LLAMA_SERVER_LAZY_SAMPLER_COPY && atoi(LLAMA_SERVER_LAZY_SAMPLER_COPY) != 0;
++
++        n_batch_prompt = 0;
++        if (LLAMA_SERVER_FULL_PIECES && atoi(LLAMA_SERVER_FULL_PIECES) != 0) {
++            // with a unified cache the batch is cut every n_ubatch rows, more rows would only make another ubatch
++            const bool ok = params_base.n_parallel > 1 && !params_base.kv_unified &&
++                !params_base.embedding && params_base.n_ubatch <= params_base.n_batch;
++            if (ok) {
++                n_batch_prompt = params_base.n_batch;
++
++                const char * LLAMA_KV_STREAM_GAPS = getenv("LLAMA_KV_STREAM_GAPS");
++                kv_stream_gaps = LLAMA_KV_STREAM_GAPS && std::string(LLAMA_KV_STREAM_GAPS) == "1" && params_base.n_parallel <= 4;
++
++                // the rows of all other slots, and as many of the prompt itself
++                params_base.n_batch += GGML_PAD(params_base.n_parallel*(common_speculative_n_max(&params_base.speculative) + 1), 64);
++            } else {
++                SRV_WRN("%s", "LLAMA_SERVER_FULL_PIECES has no effect with these settings\n");
++            }
++        }
++
++        if (ckpt_spacing > 0 || n_batch_prompt > 0 || lazy_sampler_copy) {
++            SRV_INF("checkpoint spacing = %d, prompt batch = %d of %d, lazy sampler copy = %d\n",
++                    ckpt_spacing, n_batch_prompt, params_base.n_batch, lazy_sampler_copy);
++        }
++    }
++
++    // a context checkpoint at n_tokens is far enough from the last one, see ckpt_spacing
++    bool is_ckpt_due(const server_slot & slot, int64_t n_tokens) const {
++        const auto & checkpoints = slot.prompt.checkpoints;
++        return ckpt_spacing == 0 || checkpoints.empty() || n_tokens >= checkpoints.back()->n_tokens + ckpt_spacing;
++    }
++
++    // how many rows the batch may have once the prompt of this slot is added, see n_batch_prompt
++    // called with the rows of the generating slots, and maybe other prompts, in the batch
++    int32_t n_batch_for_prompt(const server_slot & slot) const {
++        // rows per generating slot
++        std::map<int32_t, int32_t> n_rows;
++        int32_t n_gen = 0;
++        for (const auto & token : batch.tokens) {
++            if (!token.is_prompt) {
++                n_rows[token.id_slot]++;
++                n_gen++;
++            }
++        }
++
++        if (n_batch_prompt == 0 || n_gen == 0) {
++            return n_batch_prompt > 0 ? n_batch_prompt : llama_n_batch(ctx_tgt);
++        }
++
++        // The first ubatch takes the same number of rows from each slot, also from this one, and the next one is this prompt alone.
++        // This slot is only sure to be in the first ubatch if all generating slots have the same number of rows and the slots
++        // are neighbours. Otherwise it gets no rows for the first ubatch: too many would make another ubatch, too few cost nothing.
++        const int32_t n_first = n_rows.begin()->second;
++
++        n_rows[slot.id] = n_first;
++
++        bool joined = n_rows.rbegin()->first - n_rows.begin()->first + 1 == (int32_t) n_rows.size() || kv_stream_gaps;
++        for (const auto & [id_slot, n] : n_rows) {
++            joined = joined && n == n_first;
++        }
++
++        return std::min<int32_t>(n_batch_prompt + n_gen + (joined ? n_first : 0), llama_n_batch(ctx_tgt));
++    }
++
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+@@ -3097,6 +3184,8 @@ private:
+             }
+         }
+ 
++        const int64_t t_start = ggml_time_us();
++
+         auto ckpt = std::make_shared<common_prompt_checkpoint>();
+         auto & cur = *ckpt;
+ 
+@@ -3108,16 +3197,18 @@ private:
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+ 
+         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        const int64_t t_tgt = ggml_time_us();
+         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        const int64_t t_dft = ggml_time_us();
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+ 
+         slot.prompt.checkpoints.push_back(std::move(ckpt));
+ 
+         SLT_TRC(slot,
+-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, target %.1f ms, draft %.1f ms)\n",
+                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, (t_tgt - t_start) / 1000.0, (t_dft - t_tgt) / 1000.0);
+     }
+ 
+     // checkpoints are appended to the slot save file, after the llama state payload
+@@ -4374,8 +4465,6 @@ private:
+             slot.handle_last_sampled_token(batch);
+         });
+ 
+-        // process in chunks of params.n_batch
+-        int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+ 
+         auto & alora_scale       = batch.alora_scale;
+@@ -4386,6 +4475,9 @@ private:
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+             iterate(slots, [&](server_slot & slot) {
++                // process in chunks of params.n_batch
++                const int32_t n_batch = n_batch_for_prompt(slot);
++
+                 if (!add_ok || batch.size() >= n_batch) {
+                     return; // batch is full, skip remaining slots
+                 }
+@@ -4925,7 +5017,7 @@ private:
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
++                            if ((pos == last_user_pos && is_ckpt_due(slot, pos)) || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                                 break;
+                             }
+                         }
+@@ -4935,12 +5027,13 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        // with ckpt_spacing the one checkpoint is made at the start of the last batch instead
++                        if (do_checkpoint && ckpt_spacing == 0) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
+-                                const int n_last = std::min(n_batch, offset);
++                                const int n_last = std::min(n_batch_prompt > 0 ? n_batch_prompt : n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                     should_break = true;
+                                     break;
+@@ -4957,7 +5050,9 @@ private:
+ 
+                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+ 
+-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
++                    const bool near_prompt_end = ckpt_spacing > 0 ?
++                        slot.task->n_tokens() == slot.prompt.n_tokens() :
++                        slot.task->n_tokens() <  slot.prompt.n_tokens() + n_ubatch;
+ 
+                     const bool is_user_start = spans.is_user_start(n_tokens_start);
+                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+@@ -5003,7 +5098,7 @@ private:
+                     // no need to create checkpoints that are too close together, unless it's the last user message
+                     do_checkpoint = do_checkpoint && (
+                             slot.prompt.checkpoints.empty() ||
+-                            is_last_user_message || near_prompt_end ||
++                            ((is_last_user_message || near_prompt_end) && is_ckpt_due(slot, n_tokens_start)) ||
+                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+ 
+@@ -5443,7 +5538,13 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
++                const bool use_ckpt_tgt =
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++
++                // only used to go back to the checkpoint
++                common_sampler_ptr smpl_save(use_ckpt_tgt || !lazy_sampler_copy ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -5470,11 +5571,6 @@ private:
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+-
+                 // check for partial draft acceptance
+                 if (n_rollback > 0) {
+                     if (use_ckpt_tgt) {
+-- 
+2.56.1
+

@@ -1,0 +1,23 @@
+category,check,environment,runs,result,metric,detail
+cpu_unit,test-server-component,CPU whole public series (0001-0018) GGML_HIP=OFF,1,PASS,84 tests / 538 assertions,0 failures; tree 87a75422da05 without 0007
+cpu_unit,test-spec-draft-rejection,CPU whole public series (0001-0018) GGML_HIP=OFF,1,PASS,252 cases / max score 3.38,0 tokens after the end; 0 failures; wrong q on purpose 16.6 to 25.7
+cpu_unit,test-server-spec-draft,CPU whole public series (0001-0018) GGML_HIP=OFF,1,PASS,all passed,resume and warning tests of 0015
+cpu_unit,test-sampler-fast-topk,CPU whole public series (0001-0018) GGML_HIP=OFF,1,PASS,all passed,0 compiler warnings in the full CPU build
+cpu_unit,test-chat-tokenize-cache,CPU whole public series (0001-0018) GGML_HIP=OFF,1,PASS,40 checks,0 failures; CMake part of 0007 added by hand
+cpu_unit,test-server-component,CPU public series (0001-0006 0008-0011 0016-0018) GGML_HIP=OFF,1,PASS,84 tests / 538 assertions,0 failures; adds 21 assertions over stock 83 tests / 517 assertions
+cpu_unit,test-spec-draft-rejection,CPU public series (0001-0006 0008-0011 0016-0018) GGML_HIP=OFF,1,PASS,126 cases / max score 2.51,0 post-EOG tokens; 0 failures; bad-q control 17.4
+cpu_unit,test-sampler-fast-topk,CPU public series (0001-0006 0008-0011 0016-0018) GGML_HIP=OFF,1,PASS,all passed,0 compiler warnings in full CPU build (tree 27b7bb50a510)
+restore_exact,untouched_5535_ckpt2048,HIP combined build + 0016-0018 (all on),1,PASS,0 / 202048 logprob diffs,kept 2047 read 3488; 0/143910 global and 0/159744 window KV block diffs
+restore_exact,untouched_5500_ckpt2048,HIP combined build + 0016-0018 (all on),1,PASS,0 / 202048 logprob diffs,kept 2047 read 3453; 0/143000 global and 0/159744 window KV block diffs
+restore_exact,untouched_2440_ckpt2048,HIP combined build + 0016-0018 (all on),1,PASS,0 / 202048 logprob diffs,kept 2047 read 393; 0/63440 global and 0/159744 window KV block diffs
+restore_exact,kv_bytes_ckpt3584_and_5536,HIP combined build + 0016-0018 (spacing 1024),1,PASS,0 KV block diffs,ckpt 3584: 93158 global + 159666 window; ckpt 5536: 143910 global + 159666 window
+restore_guard,incomplete_ckpt_spacing_on,HIP combined build + 0016-0018 (spacing 1024),1,PASS,5120 read cold / max diff 0.0,ckpt [3072..5118] missing first cell rejected; matches cold slot 1
+restore_guard,incomplete_ckpt_spacing_off,HIP combined build + 0016-0018 (all off),1,PASS,5120 read cold / max diff 0.0,unconditional restore rule rejects [3072..5118] even with switches off
+cutback_busy,cut_300_and_508_and_900,HIP combined build + 0016-0018 (all on),1,PASS,read 249 / 41 / 1525 tok,same best token in all three; max top-score diff 0.135 / 0.0708 / 0.4377; ordinary turn read 30 tok
+restore_exact,untouched_vs_restored_5500_ckpt3584,HIP combined build + 0016-0018 first version (spacing 1024),1,BEST_TOKEN_CHANGED,42 vs 38 / max diff 2.918 in top 20,not taken apart; without a restore but with the same history before it the best token was 42 too (max diff 1.089)
+cutback_busy,draft_short_no_near_ckpt,HIP combined build + 0016-0018 (all on),1,PASS,221/1170 acc (idle) and 214/718 (busy),went on without error for 2400 and 900 tokens; whole-history control 200/1465
+state_reads,LLAMA_STATE_JOIN_READS=2,HIP combined build + 0016-0017,1,PASS,0 byte diffs,checked against single ggml_backend_tensor_get reads
+sampler_copy,LLAMA_SERVER_LAZY_SAMPLER_COPY=1,HIP combined build + 0016,1,PASS,300/300 tokens match,T=0 hash 5eee1352907e and T=1.0 hash dc0760156a7c identical to off
+single_test,cancels_4_slots,HIP combined build + 0016-0018 (all on),1,FAIL_BY_ITS_OWN_RULE,62 cancels (32 prefill / 30 draft),0 errors; 4/4 parallel and 1/1 cached match; 1/4 single-slot flipped tok 45 (reproduced in 0-cancel control over saved 200 chars)
+single_test,images_mmproj,HIP combined build + 0016-0018 (all on),1,PASS,7 image cases clean,small (203 tok) large (1191 tok) follow-up (29/1192) within-window cut (15/1202) SWA-wrapped cut (15/1197) + 2 beside 3 writers; 0 errors (tested once after output-limit retry)
+single_test,idle_sleep_5_cycles,HIP combined build + 0016-0018 (FULL_PIECES=1),1,PASS,5/5 sleep-wake cycles,prompt batch = 512 of 576 kept on every wake; GTT flat 38.12 GiB awake / 0.40 GiB asleep; wake 4.5-4.6 s; exit delta +0.00 MiB (tested once)

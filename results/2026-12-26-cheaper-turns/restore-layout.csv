@@ -1,0 +1,10 @@
+run,label,data_source,cell_layout,leftovers,kept_tokens,read_tokens,best_token,best_logprob,second_token,second_logprob,compared_against,scores_compared,scores_differ,max_diff_all,max_diff_top20,same_cell_map,kv_blocks_global,kv_blocks_window,kv_diff_global,kv_diff_window
+A,restored,checkpoint_restore,wrapped_0-1022_1024-2047,long_history,3583,1952,328,-1.009,200008,-1.766,B,202048,0,0.0,0.0,true,143910,159744,0,0
+B,same_place,untouched_via_slot_file,wrapped_0-1022_1024-2047,long_history,3583,1952,328,-1.009,200008,-1.766,B_repeat,202048,0,0.0,0.0,true,143910,159744,0,0
+B_repeat,repeat,untouched_via_slot_file_server2,wrapped_0-1022_1024-2047,long_history,3583,1952,328,-1.009,200008,-1.766,B,202048,0,0.0,0.0,true,143910,159744,0,0
+C,untouched,cold_read,wrapped_0-1022_1024-2559,none,3583,1952,38,-1.064,328,-1.926,D,202048,0,0.0,0.0,true,143910,159744,0,0
+D,back_in_place,checkpoint_via_slot_file,wrapped_0-1022_1024-2559,none,3583,1952,38,-1.064,328,-1.926,C,202048,0,0.0,0.0,true,143910,159744,0,0
+E,other_order,untouched_via_slot_file,ascending_0-2046,long_history,3583,1952,38,-1.168,328,-1.851,B,202048,202048,5.458355,2.4,false,143910,159744,50752,148352
+F,other_leftovers,untouched_via_slot_file,wrapped_0-1022_1024-2047,none,3583,1952,38,-1.509,328,-1.721,B,202048,202048,5.403982,2.59,true,143910,159744,34586,103430
+A_vs_C,restored_vs_untouched,comparison,diff_layout_and_leftovers,diff,3583,1952,328,-1.009,38,-1.064,C,202048,202048,5.247393,2.748,false,143910,159744,50726,148276
+C_vs_E,untouched_vs_other_order,comparison,diff_layout,diff,3583,1952,38,-1.064,38,-1.168,E,202048,202047,0.676372,0.348,false,143910,159744,50752,148352
