@@ -1,0 +1,5 @@
+workload,setting,samples_5s,load_median,load_max,samples_load_ge_4,burst_load_median,temp_median_c,temp_max_c,power_median_w,clock_median_mhz
+four_agents,stock_hip_3,284,1.16,15.89,49,13.43,56.0,70.0,108.1,2888
+four_agents,stock_hip_6,244,1.25,3.87,0,,58.0,71.0,111.3,2888
+one_agent,stock_hip_15,296,1.22,2.44,0,,57.0,69.0,113.0,2891
+one_agent,stock_hip_6,361,1.29,14.31,65,12.00,55.0,68.0,104.0,2893
