@@ -1,0 +1,11 @@
+suite,environment,cases,passed,failed,key_metric,note
+test-kv-branch,CPU (GGML_HIP=OFF + combined build),10 groups,10,0,"max NMSE 1.037e-11 (<1e-9); 0 argmax flips","Includes split ubatches (8,8,8,5 / 8,8,8,1), wrapped 2560-cell SWA, eviction cap, unpruned recovery, 3 negative controls"
+test-branch-dist (exact-sum),CPU (GGML_HIP=OFF + combined build),240 cases (2354 trees),240,0,"max |P_branch - P_serial| = 1.949e-07 (<1e-5); 0 post-EOG","Real builder + single-node check; neg ctrls: wrong q 0.1032, dropped draw 0.0221, ignored backup abort"
+test-branch-dist (Monte Carlo),CPU (GGML_HIP=OFF + combined build),12 cases (100k trials each),12,0,"max z = 2.15 (<4.0); 0 post-EOG","16 fallback guards verified; neg ctrls: wrong q z=116.9, dropped draw z=48.9"
+test-server-branch,CPU (GGML_HIP=OFF + combined build),7 suites,7,0,"48 tree drafts accepted; 0 audit asserts","Startup refusals, 1- and 4-slot turns, top-3 prob token parity, EOG, save/restore, grammar exception trim, reader"
+test-spec-draft-rejection,CPU (combined build),252 cases (1..8 drafts),252,0,"max score 3.38 (<5.0); 0 post-EOG","Neg ctrls from pos 4 (25.7) and pos 7 (16.6)"
+test-server-component,CPU (combined build),84 tests (538 assertions),84,0,"0 failures, 0 skipped","Existing server component regression suite"
+test-sampler-fast-topk,CPU (combined build),59 cases,59,0,"0 failures","Existing fast top-k regression suite"
+test-kv-stream-gaps (3x8 and 4x8),"GPU (Gorgon Halo, combined build)",56 wrapped + 46 neighbour,102,0,"56/56 bit-equal gaps vs split; 46/46 neighbour","24-row and 32-row wrapped SWA slot isolation"
+Frozen whole-model logits,"GPU (Gorgon Halo, combined build)",3 row counts (16/32/512),3,0,"flips 67/77/60 (<=90); mean KL 3.94e-4/4.52e-4/4.21e-4 (<=5.08e-4)","p99 KL 0.00420/0.00469/0.00503 (<=0.00641)"
+4-slot drawn-tree audit,"GPU (Gorgon Halo, combined build)",4 staggered slots + --kv-unified refusal,5,0,"732 accepted drawn-tree drafts; 0 audit asserts; rc=0","T=1.0, top_p=0.95, top_k=64, LLAMA_KV_BRANCH_AUDIT=1"

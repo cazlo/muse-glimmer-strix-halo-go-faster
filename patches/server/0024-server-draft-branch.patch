@@ -1,0 +1,730 @@
+From cbb25845b46bcf79c03a0d3d427c24055f0940d3 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:56:54 -0800
+Subject: [PATCH] server: wire DFlash2 draft branch trees behind
+ --spec-draft-branch
+
+Designed after reading glimmer-turbo's patch (MIT, by NevermindNilas,
+https://github.com/NevermindNilas/glimmer-turbo/tree/d5837e4df34aa265ec292a3c0cb5f7c82d5e4c98).
+Credited to it: the draft tree itself; see the patches before this one. No code was copied.
+---
+ common/arg.cpp                  |   9 ++
+ common/common.cpp               |  52 +++++++++++
+ common/common.h                 |   7 ++
+ common/draft-branch.cpp         |  29 +++---
+ common/draft-branch.h           |   3 +
+ common/speculative.cpp          |  67 ++++++++------
+ common/speculative.h            |   4 +
+ src/llama-kv-cache.cpp          |   8 +-
+ src/llama-kv-cache.h            |   3 +
+ tools/server/server-context.cpp | 153 ++++++++++++++++++++++++++++----
+ 10 files changed, 278 insertions(+), 57 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index a2f669ae2..19d9af5e1 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4453,6 +4453,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.temp_table = common_speculative_parse_temp_table(value);
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_TEMP_TABLE"));
++    add_opt(common_arg(
++        {"--spec-draft-branch"},
++        {"--no-spec-draft-branch"},
++        string_format("draft-dflash2: draft a tree of tokens and verify/prune on the target (default: %s)",
++                      params.speculative.draft.branch ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.speculative.draft.branch = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BRANCH"));
+     add_opt(common_arg(
+         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
+         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 1a7de3307..dce4e2898 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2097,6 +2097,58 @@ done:
+     return res;
+ }
+ 
++bool common_context_can_prune_branch(llama_context * ctx) {
++    auto * mem = llama_get_memory(ctx);
++    if (mem == nullptr) {
++        return false;
++    }
++
++    llama_memory_clear(mem, true);
++
++    bool res = false;
++    int  ret = -1;
++    const llama_model * model = llama_get_model(ctx);
++
++    {
++        common_batch batch(ctx);
++        std::vector<float> zeros;
++        if (llama_model_dflash_variant(model) != LLAMA_DFLASH_VARIANT_NONE) {
++            // DFlash drafters receive branch rows through embedding injection (which has no attention mask,
++            // so unified draft caches with row lists are valid here)
++            const uint32_t n_extract  = llama_model_target_layer_ids_n(model);
++            const int32_t  n_embd_enc = (int32_t) n_extract * llama_model_n_embd(model);
++            if (n_embd_enc <= 0) {
++                goto done;
++            }
++            zeros.assign((size_t) n_embd_enc, 0.0f);
++            const llama_pos pos_arr[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
++            const int32_t idx = batch.add_embd({ zeros.data(), 1, (size_t) n_embd_enc }, pos_arr, 0, false);
++            if (!batch.set_branch(idx, 0, 1ull)) {
++                goto done;
++            }
++        } else {
++            const int32_t idx = batch.add(0, 0, 0, false);
++            if (!batch.set_branch(idx, 0, 1ull)) {
++                goto done;
++            }
++            common_batch_set_zero_state(batch, model, zeros);
++        }
++        ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++    }
++    if (ret != 0) {
++        COM_ERR("llama_process() failed: %d\n", ret);
++        goto done;
++    }
++
++    res = llama_memory_seq_prune_branch(mem, 0, 1ull);
++
++done:
++    llama_memory_clear(mem, true);
++    llama_synchronize(ctx);
++
++    return res;
++}
++
+ static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+     auto * mem = llama_get_memory(ctx);
+     if (!llama_memory_seq_rm(mem, seq_id, p0, p1)) {
+diff --git a/common/common.h b/common/common.h
+index 5dc5e5b3f..02337d359 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -368,6 +368,9 @@ struct common_params_speculative_draft {
+     // probabilistic, draft-dflash2: draft temperature by position and by the lead of the best candidate, relative to the request's (empty = the request's)
+     std::vector<common_spec_draft_temp> temp_table;
+ 
++    // draft-dflash2: draft a tree of tokens and verify/prune on the target
++    bool branch = false;
++
+     common_params_model mparams;
+ 
+     llama_context * ctx_tgt = nullptr;
+@@ -1147,6 +1150,10 @@ enum common_context_seq_rm_type {
+ // note: clears the memory of the context
+ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
+ 
++// check if the llama_context can decode a branch row and prune it via llama_memory_seq_prune_branch
++// note: clears the memory of the context
++bool common_context_can_prune_branch(llama_context * ctx);
++
+ struct common_memory {
+     llama_context * ctx_tgt = nullptr;
+     llama_context * ctx_dft = nullptr;
+diff --git a/common/draft-branch.cpp b/common/draft-branch.cpp
+index d41b0da69..520490c7c 100644
+--- a/common/draft-branch.cpp
++++ b/common/draft-branch.cpp
+@@ -33,20 +33,6 @@ static double rho_model(int32_t d) {
+     return sigmoid(1.135 - 0.451 * std::log((double) d));
+ }
+ 
+-// Draft temperature multiplier at 1-based depth pos, 0 = greedy
+-static float spec_draft_temp(const std::vector<common_spec_draft_temp> & table, int32_t pos, float gap) {
+-    size_t i = table.size() - 1;
+-    while (i > 0 && table[i].pos > pos) {
+-        --i;
+-    }
+-    for (const auto & [below, temp] : table[i].steps) {
+-        if (gap < below) {
+-            return temp;
+-        }
+-    }
+-    return 0.0f;
+-}
+-
+ struct raw_cand {
+     llama_token token  = LLAMA_TOKEN_NULL;
+     float       score  = 0.0f;
+@@ -98,6 +84,19 @@ struct heap_entry {
+ 
+ } // namespace
+ 
++float common_spec_draft_temp_lookup(const std::vector<common_spec_draft_temp> & table, int32_t pos, float gap) {
++    size_t i = table.size() - 1;
++    while (i > 0 && table[i].pos > pos) {
++        --i;
++    }
++    for (const auto & [below, temp] : table[i].steps) {
++        if (gap < below) {
++            return temp;
++        }
++    }
++    return 0.0f;
++}
++
+ bool common_draft_branch_build_with_draw(
+         const float * lattice, size_t stride, int32_t n_depths, int32_t top_k,
+         llama_token id_root, int32_t target_nodes, float req_temp,
+@@ -201,7 +200,7 @@ bool common_draft_branch_build_with_draw(
+                         second = std::max(second, cands[j].score);
+                     }
+                 }
+-                t_q = spec_draft_temp(temp_table, d, (s_max - second) / req_temp) * req_temp;
++                t_q = common_spec_draft_temp_lookup(temp_table, d, (s_max - second) / req_temp) * req_temp;
+             }
+ 
+             q_probs.resize(m);
+diff --git a/common/draft-branch.h b/common/draft-branch.h
+index 4af475f62..68bc60272 100644
+--- a/common/draft-branch.h
++++ b/common/draft-branch.h
+@@ -25,6 +25,9 @@ struct common_draft_branch {
+ 
+ using common_draft_branch_draw_fn = std::function<int32_t(const std::vector<llama_token_data> & q)>;
+ 
++// Draft temperature multiplier at 1-based depth pos, 0 = greedy
++float common_spec_draft_temp_lookup(const std::vector<common_spec_draft_temp> & table, int32_t pos, float gap);
++
+ bool common_draft_branch_build(
+         const float * lattice, size_t stride, int32_t n_depths, int32_t top_k,
+         llama_token id_root, int32_t target_nodes, float req_temp,
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1eb1a6d0f..3c0bc75f5 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1222,11 +1222,15 @@ protected:
+             const auto &    token      = batch_in.tokens[rows[i]];
+             const llama_pos p          = token.pos[0];
+             const llama_pos pos_arr[4] = { p, p, p, 0 };
++            int32_t idx;
+             if (use_dev_features) {
+                 // the features are the target batch rows in the target's device buffer
+-                batch_inject.add_embd_row(rows[i], pos_arr, token.seq_id, false);
++                idx = batch_inject.add_embd_row(rows[i], pos_arr, token.seq_id, false);
+             } else {
+-                batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, token.seq_id, false);
++                idx = batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, token.seq_id, false);
++            }
++            if (token.branch_id >= 0) {
++                GGML_ASSERT(batch_inject.set_branch(idx, token.branch_id, token.branch_mask));
+             }
+         }
+ 
+@@ -1325,7 +1329,7 @@ public:
+             }
+ 
+             int32_t start_offset = 0;
+-            if (swa_bound > 0) {
++            if (swa_bound > 0 && batch_in.tokens[i_batch_beg[seq_id]].branch_id < 0) {
+                 const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                 start_offset = n_rows;
+                 while (start_offset > 0 &&
+@@ -1771,20 +1775,6 @@ std::vector<common_spec_draft_temp> common_speculative_parse_temp_table(const st
+     return table;
+ }
+ 
+-// draft temperature at a position (1 is the first drafted token), 0 = greedy
+-static float spec_draft_temp(const std::vector<common_spec_draft_temp> & table, int32_t pos, float gap) {
+-    size_t i = table.size() - 1;
+-    while (i > 0 && table[i].pos > pos) {
+-        --i;
+-    }
+-    for (const auto & [below, temp] : table[i].steps) {
+-        if (gap < below) {
+-            return temp;
+-        }
+-    }
+-    return 0.0f;
+-}
+-
+ void common_speculative_walk_lattice(
+         const float * lattice,
+         size_t        stride,
+@@ -1838,7 +1828,7 @@ void common_speculative_walk_lattice(
+                 }
+ 
+                 // relative to the request's temperature: another temperature is the same as other scores
+-                const float t = spec_draft_temp(temp_table, i + 1, (scores[best] - second) / temp) * temp;
++                const float t = common_spec_draft_temp_lookup(temp_table, i + 1, (scores[best] - second) / temp) * temp;
+                 if (t > 0.0f) { // also 0 if the product is too small for a float
+                     softmax(t);
+                 } else {
+@@ -1959,6 +1949,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+ 
++            if (dp.result_branch) {
++                dp.result_branch->clear();
++            }
++
+             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
+             const bool sample = params.probabilistic && dp.result_q;
+ 
+@@ -1971,13 +1965,33 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+             }
+ 
+-            common_speculative_walk_lattice(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_block_tokens - 1, selector_top_k,
+-                    params.p_min, temp, params.temp_table, sample ? &dflash2_rng[seq_id] : nullptr, result, dp.result_q);
++            const int32_t cap_draft = dp.n_max > 0 ? std::min(n_block_tokens - 1, dp.n_max) : (n_block_tokens - 1);
++            bool built_branch = false;
++            if (params.branch && dp.result_branch != nullptr && cap_draft >= 2) {
++                built_branch = common_draft_branch_build(
++                        lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec,
++                        n_block_tokens - 1, selector_top_k,
++                        dp.id_last, cap_draft + 1, dp.temp, params.temp_table,
++                        sample ? &dflash2_rng[seq_id] : nullptr,
++                        *dp.result_branch);
++                if (built_branch) {
++                    result.assign(dp.result_branch->tokens.begin() + 1, dp.result_branch->tokens.end());
++                    if (result.size() < (size_t) params.n_min) {
++                        result.clear();
++                        dp.result_branch->clear();
++                    }
++                }
++            }
+ 
+-            if (result.size() < (size_t) params.n_min) {
+-                result.clear();
+-                if (sample) {
+-                    dp.result_q->clear();
++            if (!built_branch) {
++                common_speculative_walk_lattice(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_block_tokens - 1, selector_top_k,
++                        params.p_min, temp, params.temp_table, sample ? &dflash2_rng[seq_id] : nullptr, result, dp.result_q);
++
++                if (result.size() < (size_t) params.n_min) {
++                    result.clear();
++                    if (sample) {
++                        dp.result_q->clear();
++                    }
+                 }
+             }
+         }
+@@ -3834,7 +3848,10 @@ void common_speculative_draft(common_speculative * spec) {
+             if (dp.drafting && !result.empty()) {
+                 dp.drafting = false;
+ 
+-                if (dp.n_max > 0) {
++                const bool has_branch = dp.result_branch && !dp.result_branch->empty();
++                GGML_ASSERT(!has_branch || dp.n_max <= 0 || (int) result.size() <= dp.n_max);
++
++                if (!has_branch && dp.n_max > 0) {
+                     if (!result.empty() && (int) result.size() > dp.n_max) {
+                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
+                         result.resize(dp.n_max);
+diff --git a/common/speculative.h b/common/speculative.h
+index ca07e56c7..c404ef7fc 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -2,6 +2,7 @@
+ 
+ #include "llama.h"
+ #include "common.h"
++#include "draft-branch.h"
+ 
+ #include <random>
+ #include <string>
+@@ -112,6 +113,9 @@ struct common_speculative_draft_params {
+     // > 0: length of the draft block of this pass, set the same for all sequences; only draft-dflash and draft-dflash2 follow it
+     // unlike n_max, which cuts the finished draft, it makes the pass itself shorter
+     int32_t n_block = 0;
++
++    // draft-dflash2: when set and draft.branch is enabled, build a draft tree here; result also gets tokens[1..N-1]
++    common_draft_branch * result_branch = nullptr;
+ };
+ 
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 50e1c7d01..96c46f926 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -144,6 +144,11 @@ llama_kv_cache::llama_kv_cache(
+         v_cells[s].resize(kv_size);
+     }
+ 
++    {
++        const char * env_audit = getenv("LLAMA_KV_BRANCH_AUDIT");
++        branch_audit = env_audit && strcmp(env_audit, "1") == 0;
++    }
++
+     // by default, all sequence ids are mapped to the 0th stream
+     seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
+ 
+@@ -554,8 +559,7 @@ bool llama_kv_cache::seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) {
+ 
+     bc.clear();
+ 
+-    const char * env_audit = getenv("LLAMA_KV_BRANCH_AUDIT");
+-    if (env_audit && strcmp(env_audit, "1") == 0) {
++    if (branch_audit) {
+         const auto & sp = cells.seq_pos_get(seq_id);
+         if (!sp.empty()) {
+             const llama_pos p_min = sp.begin()->first;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index c90dfcee1..02320de8e 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -354,6 +354,9 @@ private:
+     // cell indices of the last branch decode per sequence (indexed by branch_id)
+     std::vector<uint32_t> branch_cells[LLAMA_MAX_SEQ];
+ 
++    // cached LLAMA_KV_BRANCH_AUDIT=1 check (read once in constructor)
++    bool branch_audit = false;
++
+     template<typename T>
+     void apply_branch_attn_mask(T * data, const llama_ubatch * ubatch, int64_t n_kv, int64_t n_stream_ub, int64_t n_tps) const;
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index ad80b0e02..7cfd9a235 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -164,6 +164,8 @@ struct server_batch {
+         int32_t span = 0;
+         int32_t span_type = 0;
+         int32_t attn_scope = 0;
++        int32_t branch_id = -1;
++        uint64_t branch_mask = 0;
+         int32_t i_embd = -1; // row in embd, -1 if this is a token
+     };
+     std::vector<token> tokens;
+@@ -258,6 +260,12 @@ struct server_batch {
+         tokens[idx].attn_scope = scope;
+     }
+ 
++    void set_branch(int32_t idx, int32_t branch_id, uint64_t branch_mask) {
++        GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
++        tokens[idx].branch_id   = branch_id;
++        tokens[idx].branch_mask = branch_mask;
++    }
++
+     // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
+     void render(int32_t off, int32_t n_tokens) {
+         GGML_ASSERT(off >= 0 && off < size());
+@@ -274,6 +282,9 @@ struct server_batch {
+             view.tokens.back().span       = t.span;
+             view.tokens.back().span_type  = t.span_type;
+             view.tokens.back().attn_scope = t.attn_scope;
++            if (t.branch_id >= 0) {
++                GGML_ASSERT(view.set_branch(view.size() - 1, t.branch_id, t.branch_mask));
++            }
+         }
+     }
+ };
+@@ -315,6 +326,7 @@ struct server_slot {
+     common_speculative * spec;
+ 
+     llama_tokens spec_draft;
++    common_draft_branch draft_branch;
+ 
+     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
+     std::vector<std::vector<llama_token_data>> spec_draft_q;
+@@ -488,9 +500,12 @@ struct server_slot {
+ 
+         if (can_speculate()) {
+             spec_draft.clear();
++            spec_draft_q.clear();
++            draft_branch.clear();
+             spec_i_batch.clear();
+             spec_ckpt.clear();
+         }
++        spec_sampled = false;
+         generated_tokens.clear();
+         generated_token_probs.clear();
+         json_schema = json();
+@@ -673,6 +688,7 @@ struct server_slot {
+         // the audio stream has no token before the first step, track the position with a dummy token
+         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
+         if (spec_draft.empty()) {
++            GGML_ASSERT(draft_branch.empty());
+             // no speculative decoding
+             i_batch = batch.size();
+ 
+@@ -698,6 +714,24 @@ struct server_slot {
+ 
+             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
+                     sampled, n_ctx, prompt.n_tokens(), truncated);
++        } else if (!draft_branch.empty()) {
++            const size_t n_nodes = draft_branch.tokens.size();
++            GGML_ASSERT(n_nodes == spec_draft.size() + 1);
++            GGML_ASSERT(draft_branch.tokens[0] == sampled);
++            GGML_ASSERT(spec_i_batch.empty());
++
++            SLT_DBG(*this, "generate_draft_branch: id=%d, #tokens=%zu, #nodes=%zu, pos_next=%d\n",
++                    sampled, prompt.tokens.size(), n_nodes, prompt.tokens.pos_next());
++
++            const llama_pos pos0 = prompt.tokens.pos_next();
++            for (size_t i = 0; i < n_nodes; ++i) {
++                const int32_t idx = batch.size();
++                spec_i_batch.push_back(idx);
++                add_ok &= batch.add(id, draft_branch.tokens[i], pos0 + draft_branch.depth[i], true, false);
++                if (add_ok) {
++                    batch.set_branch(idx, (int32_t) i, draft_branch.anc_mask[i]);
++                }
++            }
+         } else {
+             SLT_DBG(*this, "generate_draft: id=%d, #tokens=%zu, #draft=%zu, pos_next=%d\n",
+                     sampled, prompt.tokens.size(), spec_draft.size(), prompt.tokens.pos_next());
+@@ -720,7 +754,9 @@ struct server_slot {
+         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
+ 
+         prompt.tokens.push_back(tok_track);
+-        prompt.tokens.insert(spec_draft);
++        if (draft_branch.empty()) {
++            prompt.tokens.insert(spec_draft);
++        }
+     }
+ 
+     void release() {
+@@ -1189,6 +1225,8 @@ private:
+ 
+     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+ 
++    bool ctx_can_prune_branch = false;
++
+     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
+     bool can_share_prompt = false;
+ 
+@@ -1494,6 +1532,24 @@ private:
+             SRV_INF("draft length with 1 to %d slots in a step: %s (at most %d rows)\n", params_base.n_parallel, table.c_str(), draft.n_rows_max);
+         }
+ 
++        if (params_base.speculative.draft.branch) {
++            const auto & draft = params_base.speculative.draft;
++            const char * reason = nullptr;
++            if (params_base.kv_unified) {
++                reason = "it does not work with --kv-unified";
++            } else if (!common_speculative_is_dflash_only(params_base.speculative)) {
++                reason = "it needs draft-dflash or draft-dflash2 as the only type of speculative decoding";
++            } else if (draft.n_max >= common_draft_branch::MAX_NODES) {
++                reason = "--spec-draft-n-max must be less than 64";
++            } else if (draft.p_min > 0.0f) {
++                reason = "it does not work with --spec-draft-p-min";
++            }
++            if (reason) {
++                SRV_ERR("--spec-draft-branch: %s\n", reason);
++                return false;
++            }
++        }
++
+         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+         // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
+         params_base.speculative.draft.ctx_paired = true;
+@@ -1723,6 +1779,26 @@ private:
+             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+         }
+ 
++        ctx_can_prune_branch = false;
++        if (params_base.speculative.draft.branch) {
++            const char * reason = nullptr;
++            if (!spec) {
++                reason = "speculative decoding context failed to initialize";
++            } else if (!model_dft || llama_model_dflash_variant(model_dft) != LLAMA_DFLASH_VARIANT_DFLASH2) {
++                reason = "it requires a DFlash2 draft model";
++            } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || !common_context_can_prune_branch(ctx_tgt)) {
++                reason = "target KV cache does not support branch pruning";
++            } else if (ctx_dft && (ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || !common_context_can_prune_branch(ctx_dft))) {
++                reason = "draft KV cache does not support branch pruning";
++            }
++            if (reason) {
++                SRV_ERR("--spec-draft-branch: %s\n", reason);
++                return false;
++            }
++            ctx_can_prune_branch = true;
++            SRV_INF("%s", "speculative draft branch trees enabled\n");
++        }
++
+         if (spec) {
+             SRV_TRC("%s", "speculative decoding context initialized\n");
+         } else {
+@@ -2412,6 +2488,7 @@ private:
+                 return false;
+             }
+ 
++            slot.spec_sampled = false;
+             if (slot.can_speculate() && params_base.speculative.draft.probabilistic) {
+                 const bool tgt_ckpt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && common_speculative_n_max(spec.get()) > (int32_t) llama_n_rs_seq(ctx_tgt));
+@@ -3554,6 +3631,9 @@ private:
+                     // release slot linked with the task id
+                     for (auto & slot : slots) {
+                         if (slot.task && slot.task->id == task.id_target) {
++                            if (!slot.draft_branch.empty()) {
++                                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++                            }
+                             slot.release();
+                             break;
+                         }
+@@ -3891,6 +3971,9 @@ private:
+                 } catch (const std::exception & e) {
+                     SLT_ERR(slot, "got exception: %s\n", e.what());
+                     send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                    if (!slot.draft_branch.empty()) {
++                        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++                    }
+                     slot.release();
+                 }
+             }
+@@ -3904,6 +3987,9 @@ private:
+             } catch (const std::exception & e) {
+                 SLT_ERR(*slot, "got exception: %s\n", e.what());
+                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                if (!slot->draft_branch.empty()) {
++                    slot->mem.seq_rm(slot->id, slot->prompt.tokens.pos_next(), -1);
++                }
+                 slot->release();
+             }
+         }
+@@ -4357,6 +4443,8 @@ private:
+ 
+                 const int n_draft_max = slot.get_n_draft_max();
+ 
++                slot.draft_branch.clear();
++
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+ 
+@@ -4383,17 +4471,24 @@ private:
+                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+ 
+                         const bool spec_reject = slot.use_spec_rejection();
++                        const bool use_branch = params_base.speculative.draft.branch
++                            && ctx_can_prune_branch
++                            && !slot.spec_is_replay
++                            && common_speculative_get_synth_probs(spec.get()).empty()
++                            && n_draft_max >= 2;
+ 
+                         common_speculative_get_draft_params(spec.get(), slot.id) = {
+-                            /* .drafting = */ true,
+-                            /* .n_max    = */ n_draft_max,
+-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
+-                            /* .id_last  = */ slot.sampled,
+-                            /* .prompt   = */ &slot.spec_prompt,
+-                            /* .result   = */ &slot.spec_draft,
+-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+-                            /* .temp     = */ slot.task->params.sampling.temp,
+-                            /* .seed     = */ slot.task->params.sampling.seed,
++                            /* .drafting      = */ true,
++                            /* .n_max         = */ n_draft_max,
++                            /* .pos0          = */ slot.prompt.tokens.pos_next(),
++                            /* .id_last       = */ slot.sampled,
++                            /* .prompt        = */ &slot.spec_prompt,
++                            /* .result        = */ &slot.spec_draft,
++                            /* .result_q      = */ spec_reject ? &slot.spec_draft_q : nullptr,
++                            /* .temp          = */ slot.task->params.sampling.temp,
++                            /* .seed          = */ slot.task->params.sampling.seed,
++                            /* .n_block       = */ 0,
++                            /* .result_branch = */ use_branch ? &slot.draft_branch : nullptr,
+                         };
+ 
+                         drafting.push_back(&slot);
+@@ -4426,6 +4521,9 @@ private:
+ 
+                 dp.n_block  = n_block;
+                 dp.drafting = n_block > 0; // only the sampled token if there is no room for drafts
++                if (n_block < 2) {
++                    dp.result_branch = nullptr;
++                }
+             }
+         }
+ 
+@@ -4441,6 +4539,10 @@ private:
+             auto & draft = slot.spec_draft;
+             auto & ckpt  = slot.spec_ckpt;
+ 
++            if (draft.empty()) {
++                slot.draft_branch.clear();
++            }
++
+             slot.stats.n_draft_tokens += draft.size();
+ 
+             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+@@ -5260,12 +5362,14 @@ private:
+         const int32_t n_removed = n_removed_before(batch.size());
+         batch.remove_slot(victim->id, off);
+ 
+-        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
++        const int32_t n_prompt_removed = !victim->draft_branch.empty() ? (n_removed > 0 ? 1 : 0) : n_removed;
++        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_prompt_removed);
+ 
+         // the drafts were in the entries removed above, they are made again after resuming
+         if (victim->can_speculate()) {
+             victim->spec_draft.clear();
+             victim->spec_draft_q.clear();
++            victim->draft_branch.clear();
+             victim->spec_i_batch.clear();
+             victim->spec_ckpt.clear();
+             victim->spec_is_replay = false;
+@@ -5571,12 +5675,16 @@ private:
+ 
+             // save the original draft size
+             const size_t n_draft = slot.spec_draft.size();
++            const bool is_branch = !slot.draft_branch.empty();
+ 
+             GGML_ASSERT(n_draft > 0);
+ 
+             // batch indices of the draft tokens, used to get the token probabilities below
+             auto spec_i_batch = std::move(slot.spec_i_batch);
+ 
++            uint64_t keep_mask = 0;
++            std::vector<int32_t> path_nodes;
++
+             // verify and try to accept the draft
+             {
+                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+@@ -5595,7 +5703,14 @@ private:
+                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+ 
+                 std::vector<llama_token> accepted;
+-                if (!synth_probs.empty()) {
++                if (is_branch) {
++                    GGML_ASSERT(!use_ckpt_tgt && !slot.spec_is_replay && synth_probs.empty());
++                    accepted = common_sampler_verify_branch(
++                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.draft_branch,
++                            keep_mask, path_nodes);
++                    GGML_ASSERT(__builtin_popcountll(keep_mask) == (int) accepted.size());
++                    GGML_ASSERT(path_nodes.size() == accepted.size());
++                } else if (!synth_probs.empty()) {
+                     // synthetic acceptance replaces verification entirely, so it comes first
+                     accepted = server_sample_and_accept_synth(
+                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+@@ -5674,13 +5789,20 @@ private:
+             }
+ 
+             // add accepted tokens to the prompt
+-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
++            if (!is_branch) {
++                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
++            }
+             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+ 
+             slot.sampled = ids.back(); // last accepted token
+             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+ 
+-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++            if (is_branch) {
++                slot.mem.seq_prune_branch(slot.id, keep_mask);
++                slot.draft_branch.clear();
++            } else {
++                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++            }
+ 
+             for (size_t i = 0; i < ids.size(); ++i) {
+                 completion_token_output result;
+@@ -5691,7 +5813,8 @@ private:
+ 
+                 // post_sampling_probs is not supported with speculative decoding
+                 if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+-                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
++                    const int32_t i_batch = is_branch ? spec_i_batch[path_nodes[i]] : spec_i_batch[i];
++                    populate_token_probs(slot, result, false, params_base.special, i_batch);
+                 }
+ 
+                 slot.stats.n_gen += 1;

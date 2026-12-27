@@ -1,0 +1,1608 @@
+From ea526b81ef12946f77abd842f537fa48aeb310e1 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:24:08 -0800
+Subject: [PATCH] tests: add CPU correctness tests for KV branch mask,
+ splits, SWA wrap, and pruning
+
+---
+ tests/CMakeLists.txt     |    2 +
+ tests/test-kv-branch.cpp | 1574 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 1576 insertions(+)
+ create mode 100644 tests/test-kv-branch.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4ce1919a4..8bb630213 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -202,6 +202,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    llama_build_and_test(test-kv-branch.cpp LABEL behavior)
++    target_include_directories(test-kv-branch PRIVATE ${PROJECT_SOURCE_DIR}/src)
+     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+     target_link_libraries(test-chat PRIVATE server-context)
+diff --git a/tests/test-kv-branch.cpp b/tests/test-kv-branch.cpp
+new file mode 100644
+index 000000000..6bca3cbe3
+--- /dev/null
++++ b/tests/test-kv-branch.cpp
+@@ -0,0 +1,1574 @@
++// CPU correctness tests for tree-structured speculative draft batches:
++// batch branch metadata, split-ubatch attention mask intersection, metadata-only branch pruning,
++// stream gaps, wrapped SWA, concurrent reader ubatches, checkpoint save/restore, unified drafter cache,
++// and negative controls (missing mask; cells of the wrong node freed).
++
++#include "common.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "ggml.h"
++#include "gguf.h"
++#include "llama-cpp.h"
++#include "llama-ext.h"
++#include "llama-kv-cache.h"
++#include "llama-model.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <numeric>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t TEST_N_VOCAB   = 64;
++constexpr uint32_t TEST_N_EMBD    = 64;
++constexpr uint32_t TEST_N_HEAD    = 4;
++constexpr uint32_t TEST_N_HEAD_KV = 2;
++constexpr uint32_t TEST_N_FF      = 96;
++constexpr uint32_t TEST_N_LAYER   = 2; // layer 0: full attention, layer 1: SWA
++
++constexpr double GATE_B_NMSE_MAX = 1e-9;
++
++[[noreturn]] void fail(const std::string & msg) {
++    fprintf(stderr, "FAIL: %s\n", msg.c_str());
++    std::exit(1);
++}
++
++#define CHECK(cond, ...) \
++    do { \
++        if (!(cond)) { \
++            char _buf[512]; \
++            snprintf(_buf, sizeof(_buf), __VA_ARGS__); \
++            fail(std::string(#cond) + " : " + _buf); \
++        } \
++    } while (0)
++
++//
++// Synthetic LLM_ARCH_MUSE_GLIMMER model (required because LLAMA_KV_STREAM_GAPS activates only for Glimmer)
++//
++
++struct kv_writer {
++    struct gguf_context * gguf_ctx;
++    llm_arch arch;
++
++    void add_u32(llm_kv key, uint32_t v)     { gguf_set_val_u32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), v); }
++    void add_f32(llm_kv key, float v)        { gguf_set_val_f32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), v); }
++    void add_str(llm_kv key, const char * v) { gguf_set_val_str (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), v); }
++
++    void add_u32_arr(llm_kv key, const std::vector<uint32_t> & v) {
++        gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT32, v.data(), v.size());
++    }
++
++    void add_f32_arr(llm_kv key, const std::vector<float> & v) {
++        gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_FLOAT32, v.data(), v.size());
++    }
++
++    void add_str_arr(llm_kv key, const std::vector<std::string> & v) {
++        std::vector<const char *> ptrs(v.size());
++        for (size_t i = 0; i < v.size(); ++i) {
++            ptrs[i] = v[i].c_str();
++        }
++        gguf_set_arr_str(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), ptrs.data(), ptrs.size());
++    }
++};
++
++struct synth_pool {
++    std::vector<float> values;
++};
++
++static void fill_tensor_data(struct ggml_tensor * tensor, void * userdata) {
++    const auto & pool = *static_cast<const synth_pool *>(userdata);
++    const size_t n = ggml_nelements(tensor);
++    const size_t start = std::hash<std::string>{}(tensor->name) % pool.values.size();
++
++    std::vector<float> tmp(n);
++    size_t i = 0;
++    size_t pos = start;
++    while (i < n) {
++        const size_t chunk = std::min(pool.values.size() - pos, n - i);
++        memcpy(tmp.data() + i, pool.values.data() + pos, chunk * sizeof(float));
++        i += chunk;
++        pos = 0;
++    }
++
++    if (tensor->type == GGML_TYPE_F32) {
++        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
++    } else if (tensor->type == GGML_TYPE_F16) {
++        std::vector<ggml_fp16_t> tmp16(n);
++        for (size_t k = 0; k < n; ++k) {
++            tmp16[k] = ggml_fp32_to_fp16(tmp[k]);
++        }
++        ggml_backend_tensor_set(tensor, tmp16.data(), 0, ggml_nbytes(tensor));
++    } else {
++        fail(std::string("unexpected tensor type ") + ggml_type_name(tensor->type));
++    }
++}
++
++static bool silent_progress(float, void *) { return true; }
++
++static llama_model_ptr make_tiny_glimmer_model(uint32_t n_ctx_train, uint32_t n_swa, uint32_t seed = 42) {
++    gguf_context_ptr gctx(gguf_init_empty());
++    kv_writer kw{ gctx.get(), LLM_ARCH_MUSE_GLIMMER };
++
++    kw.add_str(LLM_KV_GENERAL_ARCHITECTURE,         llama_arch_name(LLM_ARCH_MUSE_GLIMMER));
++    kw.add_u32(LLM_KV_VOCAB_SIZE,                   TEST_N_VOCAB);
++    kw.add_u32(LLM_KV_CONTEXT_LENGTH,               n_ctx_train);
++    kw.add_u32(LLM_KV_EMBEDDING_LENGTH,             TEST_N_EMBD);
++    kw.add_u32(LLM_KV_BLOCK_COUNT,                  TEST_N_LAYER);
++    kw.add_u32(LLM_KV_FEED_FORWARD_LENGTH,          TEST_N_FF);
++    kw.add_u32(LLM_KV_ATTENTION_HEAD_COUNT,         TEST_N_HEAD);
++    kw.add_u32(LLM_KV_ATTENTION_HEAD_COUNT_KV,      TEST_N_HEAD_KV);
++    kw.add_f32(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
++    kw.add_u32(LLM_KV_ATTENTION_SLIDING_WINDOW,     n_swa);
++    kw.add_u32_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, { 0u, 1u });
++    kw.add_f32(LLM_KV_LOGIT_SCALE,                  1.0f);
++    kw.add_f32(LLM_KV_FINAL_LOGIT_SOFTCAPPING,      30.0f);
++    kw.add_f32(LLM_KV_ROPE_FREQ_BASE,               10000.0f);
++    kw.add_f32(LLM_KV_ROPE_FREQ_BASE_SWA,           10000.0f);
++
++    std::vector<std::string> toks(TEST_N_VOCAB);
++    std::vector<float> scores(TEST_N_VOCAB, 0.0f);
++    for (uint32_t i = 0; i < TEST_N_VOCAB; ++i) {
++        toks[i] = "t" + std::to_string(i);
++    }
++    kw.add_str(LLM_KV_TOKENIZER_MODEL, "test");
++    kw.add_str_arr(LLM_KV_TOKENIZER_LIST, toks);
++    kw.add_f32_arr(LLM_KV_TOKENIZER_SCORES, scores);
++
++    synth_pool pool;
++    pool.values.resize(262144);
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> dist(0.0f, 0.2f);
++    for (float & v : pool.values) {
++        v = dist(rng);
++    }
++
++    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    CHECK(cpu_dev != nullptr, "CPU backend device not found");
++    ggml_backend_dev_t devs[2] = { cpu_dev, nullptr };
++
++    llama_model_params mp = llama_model_default_params();
++    mp.devices           = devs;
++    mp.n_gpu_layers      = 0;
++    mp.progress_callback = silent_progress;
++
++    llama_model_ptr model(llama_model_init_from_user(gctx.get(), fill_tensor_data, &pool, mp));
++    CHECK(model != nullptr, "failed to create synthetic muse-glimmer model");
++    return model;
++}
++
++static llama_context_ptr make_ctx(
++        llama_model * model,
++        uint32_t n_ctx,
++        uint32_t n_batch,
++        uint32_t n_ubatch,
++        uint32_t n_seq_max,
++        bool kv_unified,
++        bool swa_full = false,
++        llama_flash_attn_type fa_type = LLAMA_FLASH_ATTN_TYPE_ENABLED) {
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx           = n_ctx;
++    cp.n_batch         = n_batch;
++    cp.n_ubatch        = n_ubatch;
++    cp.n_seq_max       = n_seq_max;
++    cp.n_threads       = 4;
++    cp.n_threads_batch = 4;
++    cp.kv_unified      = kv_unified;
++    cp.swa_full        = swa_full;
++    cp.flash_attn_type = fa_type;
++
++    llama_context_ptr ctx(llama_init_from_model(model, cp));
++    CHECK(ctx != nullptr, "failed to create llama_context");
++    return ctx;
++}
++
++//
++// Random tree builder and metrics
++//
++
++struct test_tree {
++    std::vector<llama_token> tokens;
++    std::vector<int32_t>     parent;
++    std::vector<int32_t>     depth;
++    std::vector<uint64_t>    anc_mask;
++
++    int32_t size() const { return (int32_t) tokens.size(); }
++};
++
++static test_tree make_random_tree(int32_t n_nodes, llama_token root_tok, std::mt19937 & rng, bool force_branching = true) {
++    CHECK(n_nodes >= 1 && n_nodes <= 64, "invalid n_nodes=%d", n_nodes);
++
++    struct raw_node {
++        llama_token tok;
++        int32_t     raw_parent;
++        int32_t     depth;
++        int32_t     orig_id;
++    };
++
++    std::uniform_int_distribution<llama_token> tok_dist(0, (llama_token) TEST_N_VOCAB - 1);
++    std::vector<raw_node> raw(n_nodes);
++    raw[0] = { root_tok, -1, 0, 0 };
++
++    for (int32_t i = 1; i < n_nodes; ++i) {
++        int32_t p = 0;
++        if (force_branching && i <= 2) {
++            // guarantee at least 2 children of root when n_nodes >= 3
++            p = 0;
++        } else if (force_branching && i == 3 && n_nodes >= 5) {
++            p = 1;
++        } else if (force_branching && i == 4 && n_nodes >= 5) {
++            p = 1; // second child of node 1 so branching occurs at depth 2 as well
++        } else {
++            // bias slightly toward earlier nodes so trees have both width and depth
++            std::uniform_int_distribution<int32_t> p_dist(0, i - 1);
++            p = p_dist(rng);
++            if (raw[p].depth >= 12) {
++                p = 0;
++            }
++        }
++        raw[i] = { tok_dist(rng), p, raw[p].depth + 1, i };
++    }
++
++    // sort by ascending (depth, raw_parent, orig_id) so positions are non-decreasing and parent < child
++    std::vector<int32_t> order(n_nodes);
++    std::iota(order.begin(), order.end(), 0);
++    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
++        if (raw[a].depth != raw[b].depth) {
++            return raw[a].depth < raw[b].depth;
++        }
++        if (raw[a].raw_parent != raw[b].raw_parent) {
++            return raw[a].raw_parent < raw[b].raw_parent;
++        }
++        return raw[a].orig_id < raw[b].orig_id;
++    });
++
++    std::vector<int32_t> inv(n_nodes, -1);
++    for (int32_t i = 0; i < n_nodes; ++i) {
++        inv[order[i]] = i;
++    }
++
++    test_tree t;
++    t.tokens.resize(n_nodes);
++    t.parent.resize(n_nodes);
++    t.depth.resize(n_nodes);
++    t.anc_mask.resize(n_nodes);
++
++    for (int32_t i = 0; i < n_nodes; ++i) {
++        const auto & r = raw[order[i]];
++        t.tokens[i]   = r.tok;
++        t.parent[i]   = r.raw_parent < 0 ? -1 : inv[r.raw_parent];
++        t.depth[i]    = r.depth;
++        t.anc_mask[i] = (1ull << i) | (t.parent[i] >= 0 ? t.anc_mask[t.parent[i]] : 0ull);
++        CHECK(t.parent[i] < i, "parent must precede child");
++        if (i > 0) {
++            CHECK(t.depth[i] >= t.depth[i - 1], "depth must be non-decreasing");
++        }
++    }
++    return t;
++}
++
++static test_tree poison_losing_nodes(const test_tree & src, uint64_t keep_mask) {
++    test_tree dst = src;
++    for (int32_t i = 0; i < dst.size(); ++i) {
++        if (!(keep_mask & (1ull << i))) {
++            dst.tokens[i] = (dst.tokens[i] + 17 + i) % (llama_token) TEST_N_VOCAB;
++        }
++    }
++    return dst;
++}
++
++// Pick a winning path of desired target depth (0 = root only, 1 = depth 1, -1 = deepest available)
++static void pick_winning_path(
++        const test_tree & tree,
++        int32_t desired_depth,
++        std::mt19937 & rng,
++        std::vector<int32_t> & path_nodes,
++        uint64_t & keep_mask) {
++    std::vector<int32_t> candidates;
++    int32_t max_d = 0;
++    for (int32_t i = 0; i < tree.size(); ++i) {
++        max_d = std::max(max_d, tree.depth[i]);
++    }
++    const int32_t target_d = (desired_depth < 0) ? max_d : std::min(desired_depth, max_d);
++    for (int32_t i = 0; i < tree.size(); ++i) {
++        if (tree.depth[i] == target_d) {
++            candidates.push_back(i);
++        }
++    }
++    CHECK(!candidates.empty(), "no candidate at depth %d", target_d);
++    std::uniform_int_distribution<size_t> pick(0, candidates.size() - 1);
++    int32_t cur = candidates[pick(rng)];
++
++    path_nodes.clear();
++    keep_mask = 0;
++    while (cur >= 0) {
++        path_nodes.push_back(cur);
++        keep_mask |= (1ull << cur);
++        cur = tree.parent[cur];
++    }
++    std::reverse(path_nodes.begin(), path_nodes.end());
++    CHECK((int) __builtin_popcountll(keep_mask) == (int) path_nodes.size(), "keep_mask popcount mismatch");
++}
++
++struct logit_cmp {
++    double nmse        = 0.0;
++    double max_abs     = 0.0;
++    int    argmax_ref  = -1;
++    int    argmax_got  = -1;
++    double ref_margin  = 0.0;
++    bool   bit_equal   = true;
++    bool   all_finite  = true;
++};
++
++static logit_cmp compare_logits(const float * ref, const float * got, uint32_t n_vocab) {
++    logit_cmp c;
++    double mse = 0.0;
++    double ref_sq = 0.0;
++    float best1 = -INFINITY, best2 = -INFINITY;
++    float best_g = -INFINITY;
++
++    for (uint32_t k = 0; k < n_vocab; ++k) {
++        const float a = ref[k];
++        const float b = got[k];
++        if (!std::isfinite(a) || !std::isfinite(b)) {
++            c.all_finite = false;
++            return c;
++        }
++        const double d = (double) a - (double) b;
++        mse    += d * d;
++        ref_sq += (double) a * (double) a;
++        c.max_abs = std::max(c.max_abs, std::fabs(d));
++        if (a > best1) {
++            best2 = best1;
++            best1 = a;
++            c.argmax_ref = (int) k;
++        } else if (a > best2) {
++            best2 = a;
++        }
++        if (b > best_g) {
++            best_g = b;
++            c.argmax_got = (int) k;
++        }
++    }
++    c.nmse       = ref_sq > 0.0 ? mse / ref_sq : mse;
++    c.ref_margin = (double) best1 - (double) best2;
++    c.bit_equal  = memcmp(ref, got, n_vocab * sizeof(float)) == 0;
++    return c;
++}
++
++static void check_gate_b(const logit_cmp & c, const char * label) {
++    CHECK(c.all_finite, "%s: non-finite logits", label);
++    CHECK(c.nmse < GATE_B_NMSE_MAX, "%s: NMSE=%.3e >= %.1e (max_abs=%.3e)", label, c.nmse, GATE_B_NMSE_MAX, c.max_abs);
++    if (c.argmax_ref != c.argmax_got) {
++        fprintf(stderr, "  NOTE near-tie? %s: argmax ref=%d got=%d ref_margin=%.3e nmse=%.3e max_abs=%.3e\n",
++                label, c.argmax_ref, c.argmax_got, c.ref_margin, c.nmse, c.max_abs);
++    }
++    CHECK(c.argmax_ref == c.argmax_got, "%s: argmax mismatch ref=%d got=%d (margin=%.3e, nmse=%.3e)",
++            label, c.argmax_ref, c.argmax_got, c.ref_margin, c.nmse);
++}
++
++// Decode tokens into seq one-by-one (or chunked prompt) on a clean serial reference context
++static std::vector<float> decode_serial_step(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, llama_token tok) {
++    common_batch batch(ctx);
++    batch.add(tok, pos, seq_id, true);
++    CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "serial decode failed");
++    const float * l = llama_get_logits_ith(ctx, 0);
++    CHECK(l != nullptr, "serial logits null");
++    return std::vector<float>(l, l + TEST_N_VOCAB);
++}
++
++static void prefill_seq(llama_context * ctx, llama_seq_id seq_id, const std::vector<llama_token> & toks, int32_t chunk_size) {
++    common_batch batch(ctx);
++    for (int32_t off = 0; off < (int32_t) toks.size(); off += chunk_size) {
++        batch.clear();
++        const int32_t n = std::min<int32_t>(chunk_size, (int32_t) toks.size() - off);
++        for (int32_t i = 0; i < n; ++i) {
++            batch.add(toks[off + i], off + i, seq_id, false);
++        }
++        CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "prefill decode failed");
++    }
++}
++
++static std::vector<llama_token> make_prompt(size_t len, uint32_t seed) {
++    std::mt19937 rng(seed);
++    std::uniform_int_distribution<llama_token> dist(0, (llama_token) TEST_N_VOCAB - 1);
++    std::vector<llama_token> out(len);
++    for (auto & t : out) {
++        t = dist(rng);
++    }
++    return out;
++}
++
++//
++// Test 1: API validation (set_branch, batch_allocr, seq_prune_branch error returns)
++//
++
++static void test_api_validation(llama_model * model) {
++    printf("[Test 1] API & batch validation...\n");
++    auto ctx = make_ctx(model, 512, 64, 64, 2, false);
++    llama_memory_t mem = llama_get_memory(ctx.get());
++
++    // seq_prune_branch on nullptr or empty cell log must return false
++    CHECK(!llama_memory_seq_prune_branch(nullptr, 0, 1ull), "prune on null mem must fail");
++    CHECK(!llama_memory_seq_prune_branch(mem, 0, 1ull), "prune on empty branch_cells must fail");
++    CHECK(!llama_memory_seq_prune_branch(mem, -1, 1ull), "prune on negative seq_id must fail");
++    CHECK(!llama_memory_seq_prune_branch(mem, 99, 1ull), "prune on out-of-range seq_id must fail");
++
++    // llama_batch_ext_set_branch validation
++    llama_batch_ext * b = llama_batch_ext_init(ctx.get());
++    CHECK(!llama_batch_ext_set_branch(b, 0, 0, 1ull), "set_branch on empty batch must fail");
++    const int32_t idx0 = llama_batch_ext_add_token(b, 0, 1);
++    const int32_t idx1 = llama_batch_ext_add_token(b, 0, 2);
++    CHECK(idx0 == 0 && idx1 == 1, "unexpected add_token idx");
++    CHECK(!llama_batch_ext_set_branch(b, -1, 0, 1ull), "negative idx must fail");
++    CHECK(!llama_batch_ext_set_branch(b, 2, 0, 1ull), "oob idx must fail");
++    CHECK(!llama_batch_ext_set_branch(b, 0, -1, 1ull), "negative branch_id must fail");
++    CHECK(!llama_batch_ext_set_branch(b, 0, 64, 1ull), "branch_id >= 64 must fail");
++    CHECK(!llama_batch_ext_set_branch(b, 0, 0, 0ull), "missing self bit must fail");
++    CHECK(!llama_batch_ext_set_branch(b, 0, 0, 0b11ull), "bit above branch_id must fail");
++    CHECK( llama_batch_ext_set_branch(b, 0, 0, 0b1ull), "valid root set_branch failed");
++    CHECK( llama_batch_ext_set_branch(b, 1, 1, 0b11ull), "valid child set_branch failed");
++    llama_batch_ext_free(b);
++
++    // Reject coupled sequence (n_seq_id > 1) on a branch row
++    {
++        llama_batch_ext * bad = llama_batch_ext_init(ctx.get());
++        int32_t i0 = llama_batch_ext_add_token(bad, 0, 3);
++        llama_pos p0 = 0;
++        llama_batch_ext_set_pos(bad, i0, &p0);
++        llama_batch_ext_add_seq(bad, i0, 1);
++        CHECK(llama_batch_ext_set_branch(bad, i0, 0, 1ull), "set_branch before decode");
++        CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, bad) != 0,
++                "decode with n_seq_id > 1 on branch row must fail");
++        llama_batch_ext_free(bad);
++    }
++
++    // Reject non-sequential branch_id (skipping 0 -> starting at 1)
++    {
++        llama_batch_ext * bad = llama_batch_ext_init(ctx.get());
++        int32_t i0 = llama_batch_ext_add_token(bad, 0, 3);
++        llama_pos p0 = 0;
++        llama_batch_ext_set_pos(bad, i0, &p0);
++        CHECK(llama_batch_ext_set_branch(bad, i0, 1, 0b11ull), "set_branch");
++        CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, bad) != 0,
++                "decode with branch_id not starting at 0 must fail");
++        llama_batch_ext_free(bad);
++    }
++
++    // Reject mixing branch and non-branch on the same sequence
++    {
++        llama_batch_ext * bad = llama_batch_ext_init(ctx.get());
++        int32_t i0 = llama_batch_ext_add_token(bad, 0, 3);
++        int32_t i1 = llama_batch_ext_add_token(bad, 0, 4);
++        llama_pos p0 = 0, p1 = 1;
++        llama_batch_ext_set_pos(bad, i0, &p0);
++        llama_batch_ext_set_pos(bad, i1, &p1);
++        CHECK(llama_batch_ext_set_branch(bad, i0, 0, 1ull), "set_branch");
++        CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, bad) != 0,
++                "decode mixing branch and non-branch on same seq must fail");
++        llama_batch_ext_free(bad);
++    }
++
++    // Decode a valid 3-node tree, test keep_mask out-of-range bit returns false without clearing branch_cells
++    {
++        common_batch batch(ctx.get());
++        int32_t i0 = batch.add(5, 0, 0, true); batch.set_branch(i0, 0, 0b001ull);
++        int32_t i1 = batch.add(6, 1, 0, true); batch.set_branch(i1, 1, 0b011ull);
++        int32_t i2 = batch.add(7, 1, 0, true); batch.set_branch(i2, 2, 0b101ull);
++        CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "valid 3-node decode failed");
++
++        // Bit 3 is beyond size 3 -> must fail and NOT clear branch_cells
++        CHECK(!llama_memory_seq_prune_branch(mem, 0, 0b1001ull), "keep_mask bit >= size must fail");
++        // Now valid prune keeping nodes 0 and 2 must succeed
++        CHECK( llama_memory_seq_prune_branch(mem, 0, 0b0101ull), "valid prune after rejected prune failed");
++        // Second prune on already-cleared branch_cells must fail
++        CHECK(!llama_memory_seq_prune_branch(mem, 0, 0b0001ull), "second prune on empty branch_cells must fail");
++        CHECK(llama_memory_seq_pos_min(mem, 0) == 0 && llama_memory_seq_pos_max(mem, 0) == 1,
++                "unexpected pos range after prune");
++    }
++
++    // Non-branch decode clears branch_cells for that seq
++    {
++        common_batch batch(ctx.get());
++        int32_t i0 = batch.add(8, 2, 0, true); batch.set_branch(i0, 0, 0b01ull);
++        int32_t i1 = batch.add(9, 3, 0, true); batch.set_branch(i1, 1, 0b11ull);
++        CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "branch decode failed");
++
++        common_batch plain(ctx.get());
++        plain.add(10, 4, 0, true);
++        CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, plain.get()) == 0, "plain decode failed");
++        CHECK(!llama_memory_seq_prune_branch(mem, 0, 0b11ull),
++                "plain decode must clear branch_cells so subsequent prune fails");
++    }
++
++    printf("  PASS\n");
++}
++
++//
++// Test 2: Solo 1-stream random 8- and 16-node trees (Gate (a) bit-equal + Gate (b) vs serial + audit)
++//
++
++static void test_solo_trees(llama_model * model) {
++    printf("[Test 2] Solo 1-stream random 8/16-node trees (multi-step, hole refill)...\n");
++
++    const std::vector<llama_token> prompt = make_prompt(40, 101);
++    std::mt19937 rng(202);
++
++    auto ctx_a   = make_ctx(model, 512, 128, 128, 1, false);
++    auto ctx_b   = make_ctx(model, 512, 128, 128, 1, false); // poisoned losing branches
++    auto ctx_ref = make_ctx(model, 512, 128, 128, 1, false); // serial reference
++
++    prefill_seq(ctx_a.get(),   0, prompt, 64);
++    prefill_seq(ctx_b.get(),   0, prompt, 64);
++    prefill_seq(ctx_ref.get(), 0, prompt, 64);
++
++    llama_pos cur_pos = (llama_pos) prompt.size();
++    llama_token cur_tok = 11;
++
++    const int32_t sizes[]  = { 8, 16, 8, 16, 16, 8, 16, 8 };
++    const int32_t depths[] = { 0, 1, 2, -1, 1, 0, 3, -1 };
++
++    double max_nmse = 0.0;
++    for (int step = 0; step < 8; ++step) {
++        const test_tree tree = make_random_tree(sizes[step], cur_tok, rng);
++        std::vector<int32_t> path;
++        uint64_t keep_mask = 0;
++        pick_winning_path(tree, depths[step], rng, path, keep_mask);
++        const test_tree poisoned = poison_losing_nodes(tree, keep_mask);
++
++        auto run_tree = [&](llama_context * ctx, const test_tree & tr) {
++            common_batch batch(ctx);
++            for (int32_t i = 0; i < tr.size(); ++i) {
++                int32_t idx = batch.add(tr.tokens[i], cur_pos + tr.depth[i], 0, true);
++                CHECK(batch.set_branch(idx, i, tr.anc_mask[i]), "set_branch failed");
++            }
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "tree decode failed");
++            std::vector<std::vector<float>> logits(path.size());
++            for (size_t p = 0; p < path.size(); ++p) {
++                const float * l = llama_get_logits_ith(ctx, path[p]);
++                CHECK(l != nullptr, "null logits");
++                logits[p].assign(l, l + TEST_N_VOCAB);
++            }
++            return logits;
++        };
++
++        const auto logits_a = run_tree(ctx_a.get(), tree);
++        const auto logits_b = run_tree(ctx_b.get(), poisoned);
++
++        for (size_t p = 0; p < path.size(); ++p) {
++            // Gate (a): bit-equal despite poisoned losing branches
++            const auto iso = compare_logits(logits_a[p].data(), logits_b[p].data(), TEST_N_VOCAB);
++            CHECK(iso.bit_equal, "Test 2 step %d path[%zu] Gate (a) failed: max_abs=%.3e", step, p, iso.max_abs);
++
++            // Gate (b): serial reference
++            const auto ref = decode_serial_step(ctx_ref.get(), 0, cur_pos + (llama_pos) p, tree.tokens[path[p]]);
++            const auto cmp = compare_logits(ref.data(), logits_a[p].data(), TEST_N_VOCAB);
++            char lbl[64];
++            snprintf(lbl, sizeof(lbl), "solo step=%d node=%d", step, path[p]);
++            check_gate_b(cmp, lbl);
++            max_nmse = std::max(max_nmse, cmp.nmse);
++        }
++
++        CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_a.get()), 0, keep_mask), "prune ctx_a failed");
++        CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_b.get()), 0, keep_mask), "prune ctx_b failed");
++
++        cur_pos += (llama_pos) path.size();
++        cur_tok = (llama_token) ((cur_tok + 7 + step) % TEST_N_VOCAB);
++    }
++
++    printf("  PASS (max NMSE vs serial = %.3e)\n", max_nmse);
++}
++
++//
++// Multi-stream helper: runs 4 streams with arbitrary per-step slot lists, tree sizes, and optional reader
++//
++
++struct slot_spec {
++    llama_seq_id seq;
++    int32_t      n_nodes;     // branch tree size (or prompt token count if is_reader)
++    int32_t      win_depth;   // desired winning depth (0, 1, ..., -1=max)
++    bool         is_reader  = false;
++    bool         no_branch  = false; // true for 1-token non-branch slot (e.g. 8,8,8,1 with plain slot 3)
++};
++
++static double run_multistream_scenario(
++        const char * name,
++        llama_model * model,
++        uint32_t n_ctx_per_seq,
++        uint32_t n_ubatch,
++        const int32_t prefill_lens[4],
++        const std::vector<std::vector<slot_spec>> & steps,
++        uint32_t seed,
++        bool check_state_roundtrip = false) {
++    constexpr int N_SEQ = 4;
++    std::mt19937 rng(seed);
++
++    auto ctx_a   = make_ctx(model, N_SEQ * n_ctx_per_seq, 512, n_ubatch, N_SEQ, false, false);
++    auto ctx_b   = make_ctx(model, N_SEQ * n_ctx_per_seq, 512, n_ubatch, N_SEQ, false, false);
++    auto ctx_ref = make_ctx(model, N_SEQ * n_ctx_per_seq, 512, n_ubatch, N_SEQ, false, false);
++
++    llama_pos pos[N_SEQ] = {};
++    llama_token next_tok[N_SEQ] = { 3, 17, 31, 45 };
++
++    for (int s = 0; s < N_SEQ; ++s) {
++        const auto pr = make_prompt(prefill_lens[s], seed + 100 + s);
++        prefill_seq(ctx_a.get(),   s, pr, (int32_t) n_ubatch);
++        prefill_seq(ctx_b.get(),   s, pr, (int32_t) n_ubatch);
++        prefill_seq(ctx_ref.get(), s, pr, (int32_t) n_ubatch);
++        pos[s] = prefill_lens[s];
++    }
++
++    double max_nmse = 0.0;
++
++    for (size_t st = 0; st < steps.size(); ++st) {
++        const auto & specs = steps[st];
++
++        // Build trees / reader prompts for each participating slot
++        std::vector<test_tree> trees(specs.size());
++        std::vector<test_tree> poisoned(specs.size());
++        std::vector<std::vector<int32_t>> paths(specs.size());
++        std::vector<uint64_t> keep_masks(specs.size(), 0);
++        std::vector<std::vector<llama_token>> reader_toks(specs.size());
++
++        for (size_t k = 0; k < specs.size(); ++k) {
++            const auto & sp = specs[k];
++            if (sp.is_reader) {
++                reader_toks[k] = make_prompt(sp.n_nodes, seed + 1000 + (uint32_t) st * 10 + (uint32_t) k);
++            } else if (sp.no_branch) {
++                CHECK(sp.n_nodes == 1, "no_branch expects 1 token");
++                reader_toks[k] = { next_tok[sp.seq] };
++            } else {
++                trees[k] = make_random_tree(sp.n_nodes, next_tok[sp.seq], rng);
++                pick_winning_path(trees[k], sp.win_depth, rng, paths[k], keep_masks[k]);
++                poisoned[k] = poison_losing_nodes(trees[k], keep_masks[k]);
++            }
++        }
++
++        // Submit joint batch to ctx_a (clean) and ctx_b (poisoned losing nodes)
++        auto run_joint = [&](llama_context * ctx, const std::vector<test_tree> & trs) {
++            common_batch batch(ctx);
++            std::vector<std::vector<int32_t>> batch_idxs(specs.size());
++            for (size_t k = 0; k < specs.size(); ++k) {
++                const auto & sp = specs[k];
++                if (sp.is_reader || sp.no_branch) {
++                    const auto & rtoks = reader_toks[k];
++                    for (size_t i = 0; i < rtoks.size(); ++i) {
++                        const bool need_out = (i + 1 == rtoks.size());
++                        int32_t idx = batch.add(rtoks[i], pos[sp.seq] + (llama_pos) i, sp.seq, need_out);
++                        if (need_out) {
++                            batch_idxs[k].push_back(idx);
++                        }
++                    }
++                } else {
++                    const auto & tr = trs[k];
++                    for (int32_t i = 0; i < tr.size(); ++i) {
++                        int32_t idx = batch.add(tr.tokens[i], pos[sp.seq] + tr.depth[i], sp.seq, true);
++                        CHECK(batch.set_branch(idx, i, tr.anc_mask[i]), "set_branch failed");
++                        batch_idxs[k].push_back(idx);
++                    }
++                }
++            }
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
++                    "%s step %zu joint decode failed", name, st);
++
++            // Extract logits for winning paths (or reader last token)
++            std::vector<std::vector<std::vector<float>>> out(specs.size());
++            for (size_t k = 0; k < specs.size(); ++k) {
++                const auto & sp = specs[k];
++                if (sp.is_reader || sp.no_branch) {
++                    const float * l = llama_get_logits_ith(ctx, batch_idxs[k][0]);
++                    CHECK(l != nullptr, "%s reader logits null", name);
++                    out[k].emplace_back(l, l + TEST_N_VOCAB);
++                } else {
++                    out[k].resize(paths[k].size());
++                    for (size_t p = 0; p < paths[k].size(); ++p) {
++                        const float * l = llama_get_logits_ith(ctx, batch_idxs[k][paths[k][p]]);
++                        CHECK(l != nullptr, "%s branch logits null", name);
++                        out[k][p].assign(l, l + TEST_N_VOCAB);
++                    }
++                }
++            }
++            return out;
++        };
++
++        const auto out_a = run_joint(ctx_a.get(), trees);
++        const auto out_b = run_joint(ctx_b.get(), poisoned);
++
++        // Compare Gate (a) and Gate (b), then prune branch slots
++        for (size_t k = 0; k < specs.size(); ++k) {
++            const auto & sp = specs[k];
++            if (sp.is_reader || sp.no_branch) {
++                const auto & rtoks = reader_toks[k];
++                // Gate (a): reader must not be affected by poisoned writers
++                const auto iso = compare_logits(out_a[k][0].data(), out_b[k][0].data(), TEST_N_VOCAB);
++                CHECK(iso.bit_equal, "%s step %zu reader seq %d Gate (a) failed: max_abs=%.3e",
++                        name, st, sp.seq, iso.max_abs);
++
++                // Gate (b): serial reference
++                std::vector<float> ref;
++                for (size_t i = 0; i < rtoks.size(); ++i) {
++                    ref = decode_serial_step(ctx_ref.get(), sp.seq, pos[sp.seq] + (llama_pos) i, rtoks[i]);
++                }
++                const auto cmp = compare_logits(ref.data(), out_a[k][0].data(), TEST_N_VOCAB);
++                char lbl[96];
++                snprintf(lbl, sizeof(lbl), "%s step=%zu reader seq=%d", name, st, sp.seq);
++                check_gate_b(cmp, lbl);
++                max_nmse = std::max(max_nmse, cmp.nmse);
++
++                pos[sp.seq] += (llama_pos) rtoks.size();
++            } else {
++                for (size_t p = 0; p < paths[k].size(); ++p) {
++                    const auto iso = compare_logits(out_a[k][p].data(), out_b[k][p].data(), TEST_N_VOCAB);
++                    CHECK(iso.bit_equal, "%s step %zu seq %d path[%zu] (node %d) Gate (a) failed: max_abs=%.3e",
++                            name, st, sp.seq, p, paths[k][p], iso.max_abs);
++
++                    const auto ref = decode_serial_step(ctx_ref.get(), sp.seq, pos[sp.seq] + (llama_pos) p, trees[k].tokens[paths[k][p]]);
++                    const auto cmp = compare_logits(ref.data(), out_a[k][p].data(), TEST_N_VOCAB);
++                    char lbl[96];
++                    snprintf(lbl, sizeof(lbl), "%s step=%zu seq=%d node=%d", name, st, sp.seq, paths[k][p]);
++                    check_gate_b(cmp, lbl);
++                    max_nmse = std::max(max_nmse, cmp.nmse);
++                }
++
++                CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_a.get()), sp.seq, keep_masks[k]),
++                        "%s step %zu seq %d prune ctx_a failed", name, st, sp.seq);
++                CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_b.get()), sp.seq, keep_masks[k]),
++                        "%s step %zu seq %d prune ctx_b failed", name, st, sp.seq);
++
++                pos[sp.seq] += (llama_pos) paths[k].size();
++                CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_a.get()), sp.seq) == pos[sp.seq] - 1,
++                        "%s step %zu seq %d unexpected pos_max=%d expected=%d",
++                        name, st, sp.seq,
++                        (int) llama_memory_seq_pos_max(llama_get_memory(ctx_a.get()), sp.seq),
++                        (int) (pos[sp.seq] - 1));
++                if (prefill_lens[sp.seq] > 2560) {
++                    CHECK(llama_memory_seq_pos_min(llama_get_memory(ctx_a.get()), sp.seq) > 0,
++                            "%s step %zu seq %d SWA cache did not wrap (pos_min=%d)",
++                            name, st, sp.seq,
++                            (int) llama_memory_seq_pos_min(llama_get_memory(ctx_a.get()), sp.seq));
++                }
++            }
++            next_tok[sp.seq] = (llama_token) ((next_tok[sp.seq] + 13 + (int) st) % TEST_N_VOCAB);
++        }
++    }
++
++    if (check_state_roundtrip) {
++        // Checkpoint save/restore with LLAMA_STATE_JOIN_READS=2 (tests both joining AND byte-equality self-check)
++        setenv("LLAMA_STATE_JOIN_READS", "2", 1);
++
++        auto ctx_restored = make_ctx(model, N_SEQ * n_ctx_per_seq, 512, n_ubatch, N_SEQ, false, false);
++        for (int s = 0; s < N_SEQ; ++s) {
++            const size_t sz = llama_state_seq_get_size(ctx_a.get(), s);
++            CHECK(sz > 0, "%s state size == 0 for seq %d", name, s);
++            std::vector<uint8_t> buf(sz);
++            const size_t n_written = llama_state_seq_get_data(ctx_a.get(), buf.data(), buf.size(), s);
++            CHECK(n_written == sz, "%s state_seq_get_data size mismatch", name);
++
++            const size_t n_read = llama_state_seq_set_data(ctx_restored.get(), buf.data(), buf.size(), s);
++            CHECK(n_read == sz, "%s state_seq_set_data size mismatch for seq %d", name, s);
++
++            // Decode one more step on restored vs serial reference and check Gate (b)
++            const llama_token tok = next_tok[s];
++            const auto got = decode_serial_step(ctx_restored.get(), s, pos[s], tok);
++            const auto ref = decode_serial_step(ctx_ref.get(),      s, pos[s], tok);
++            const auto cmp = compare_logits(ref.data(), got.data(), TEST_N_VOCAB);
++            char lbl[96];
++            snprintf(lbl, sizeof(lbl), "%s checkpoint restore seq=%d", name, s);
++            check_gate_b(cmp, lbl);
++            max_nmse = std::max(max_nmse, cmp.nmse);
++        }
++
++        setenv("LLAMA_STATE_JOIN_READS", "1", 1);
++    }
++
++    return max_nmse;
++}
++
++//
++// Test 3: 4 streams + stream gaps 0,1,3
++//
++
++static void test_stream_gaps(llama_model * model) {
++    printf("[Test 3] 4-stream trees + stream gaps 0,1,3 (LLAMA_KV_STREAM_GAPS=1)...\n");
++    const int32_t lens[4] = { 32, 48, 40, 28 };
++    const std::vector<std::vector<slot_spec>> steps = {
++        { {0, 8, -1}, {1, 8, 2}, {2, 8, 1}, {3, 8, 0} },
++        { {0, 8, 2},  {1, 8, 0}, {3, 8, -1} },            // gap at stream 2 (0,1,3)
++        { {0, 8, 1},  {1, 8, -1}, {3, 8, 2} },            // repeat 0,1,3 (hole refill)
++        { {0, 8, 0},  {2, 8, -1}, {3, 8, 1} },            // gap at stream 1 (0,2,3)
++        { {1, 8, 2},  {3, 8, 0} },                        // gap at stream 2 (1,3)
++        { {0, 8, -1}, {1, 8, 1}, {2, 8, 2}, {3, 8, -1} }, // all 4 active again
++    };
++    const double nmse = run_multistream_scenario("stream_gaps", model, 512, 256, lens, steps, 303, true);
++    printf("  PASS (max NMSE = %.3e)\n", nmse);
++}
++
++//
++// Test 4: Split ubatches 8,8,8,5 and 8,8,8,1
++//
++
++static void test_split_ubatches(llama_model * model) {
++    printf("[Test 4] Split ubatches 8,8,8,5 and 8,8,8,1...\n");
++    const int32_t lens[4] = { 36, 44, 52, 28 };
++    const std::vector<std::vector<slot_spec>> steps = {
++        // 8,8,8,5 -> ubatch 1: 4x5 (nodes 0..4), ubatch 2: 3x3 (nodes 5..7 for seqs 0,1,2)
++        { {0, 8, -1}, {1, 8, 1}, {2, 8, 0}, {3, 5, -1} },
++        // 8,8,8,5 again with different winning depths (hole refill across split)
++        { {0, 8, 0},  {1, 8, -1}, {2, 8, 2}, {3, 5, 1} },
++        // 8,8,8,1 (seq 3 as 1-node branch) -> ubatch 1: 4x1 (node 0), ubatch 2: 3x7 (nodes 1..7)
++        { {0, 8, -1}, {1, 8, 2}, {2, 8, 0}, {3, 1, 0} },
++        // 8,8,8,1 (seq 3 as plain non-branch token) -> ubatch 1: 4x1, ubatch 2: 3x7
++        { {0, 8, 1},  {1, 8, 0}, {2, 8, -1}, {3, 1, 0, false, true} },
++        // 8,8,5 with stream gap 0,1,3 -> ubatch 1: 3x5 (0,1,3), ubatch 2: 2x3 (0,1)
++        { {0, 8, -1}, {1, 8, 1}, {3, 5, 2} },
++        // 8,8,1 with stream gap 0,1,3 -> ubatch 1: 3x1 (0,1,3), ubatch 2: 2x7 (0,1)
++        { {0, 8, 2},  {1, 8, -1}, {3, 1, 0, false, true} },
++    };
++    const double nmse = run_multistream_scenario("split_ubatches", model, 512, 256, lens, steps, 404, true);
++    printf("  PASS (max NMSE = %.3e)\n", nmse);
++}
++
++//
++// Test 5: Wrapped SWA (>2,560 tokens, including shallow depth-0/1 winners after split)
++//
++
++static void test_wrapped_swa(llama_model * model) {
++    printf("[Test 5] Wrapped SWA (>2,560 tokens, shallow depth-0/1 winners after 8,8,8,5 and 8,8,8,1 splits)...\n");
++    // n_swa = 2048, n_ubatch = 512, swa_full = false -> size_swa = GGML_PAD(2048 + 512, 256) = 2560
++    const int32_t lens[4] = { 2600, 2612, 2624, 2604 };
++    const std::vector<std::vector<slot_spec>> steps = {
++        // 8,8,8,5 split with shallow depth-0 and depth-1 winners
++        { {0, 8, 0},  {1, 8, 1},  {2, 8, 0},  {3, 5, 1} },
++        // 8,8,8,1 split with shallow depth-0 and depth-1 winners (must not evict needed SWA cells!)
++        { {0, 8, 0},  {1, 8, 1},  {2, 8, 1},  {3, 1, 0} },
++        // post-shallow-winner continuation + deep winners + stream gap 0,1,3
++        { {0, 8, -1}, {1, 8, 2},  {3, 8, -1} },
++        // 8,8,8,1 with plain seq 3 + deep winners
++        { {0, 8, 2},  {1, 8, -1}, {2, 8, -1}, {3, 1, 0, false, true} },
++        // follow-up step verifying SWA integrity after shallow & deep prunes
++        { {0, 8, 1},  {1, 8, 0},  {2, 8, 2},  {3, 5, 0} },
++    };
++    const double nmse = run_multistream_scenario("wrapped_swa", model, 3072, 512, lens, steps, 505, true);
++    printf("  PASS (max NMSE = %.3e)\n", nmse);
++}
++
++//
++// Test 6: Concurrent reader ubatch (writers + multi-ubatch prompt reader)
++//
++
++static void test_concurrent_reader(llama_model * model) {
++    printf("[Test 6] Concurrent reader ubatch (writers + trailing reader ubatches)...\n");
++    const int32_t lens[4] = { 24, 48, 36, 52 };
++    // n_ubatch = 64: reader with 150 tokens produces ubatch 1 (4x8) + trailing reader ubatches (1x64, 1x64, 1x14)
++    const std::vector<std::vector<slot_spec>> steps = {
++        // seq 0 is reader (150 tok), seqs 1,2,3 are 8-node writers
++        { {0, 150, 0, true}, {1, 8, -1}, {2, 8, 1}, {3, 8, 0} },
++        // seq 2 is reader (140 tok), seqs 0,1,3 are 8-node writers (gap after reader finishes or in ubatch 1)
++        { {0, 8, 2}, {1, 8, -1}, {2, 140, 0, true}, {3, 8, 1} },
++        // seq 3 is reader (100 tok), seqs 0,1 are 8-node writers + seq 2 is 5-node writer (triple split!)
++        { {0, 8, -1}, {1, 8, 0}, {2, 5, 1}, {3, 100, 0, true} },
++        // follow-up verifying all 4 seqs remained healthy after concurrent reader
++        { {0, 8, 1}, {1, 8, 2}, {2, 8, -1}, {3, 8, 0} },
++    };
++    const double nmse = run_multistream_scenario("concurrent_reader", model, 512, 64, lens, steps, 606, false);
++    printf("  PASS (max NMSE = %.3e)\n", nmse);
++}
++
++//
++// Test 7: Unified drafter cache + common_memory::seq_prune_branch + no-mask rows!=nullptr inject check
++//
++
++static void test_unified_drafter_cache(llama_model * model) {
++    printf("[Test 7] Unified drafter cache + common_memory::seq_prune_branch...\n");
++    constexpr int N_SEQ = 4;
++    std::mt19937 rng(707);
++
++    // Target: non-unified (FA enabled, rows == nullptr); Drafter: unified (FA disabled -> rows == nullptr for full decode test)
++    auto ctx_tgt = make_ctx(model, N_SEQ * 512, 256, 256, N_SEQ, false, false, LLAMA_FLASH_ATTN_TYPE_ENABLED);
++    auto ctx_dft = make_ctx(model, N_SEQ * 512, 256, 256, N_SEQ, true,  false, LLAMA_FLASH_ATTN_TYPE_DISABLED);
++    auto ctx_dft_p = make_ctx(model, N_SEQ * 512, 256, 256, N_SEQ, true, false, LLAMA_FLASH_ATTN_TYPE_DISABLED);
++    auto ctx_ref = make_ctx(model, N_SEQ * 512, 256, 256, N_SEQ, false, false, LLAMA_FLASH_ATTN_TYPE_ENABLED);
++
++    common_memory cmem;
++    cmem.init(ctx_tgt.get(), ctx_dft.get());
++
++    llama_pos pos[N_SEQ] = {};
++    for (int s = 0; s < N_SEQ; ++s) {
++        const auto pr = make_prompt(24 + s * 4, 710 + s);
++        prefill_seq(ctx_tgt.get(),   s, pr, 64);
++        prefill_seq(ctx_dft.get(),   s, pr, 64);
++        prefill_seq(ctx_dft_p.get(), s, pr, 64);
++        prefill_seq(ctx_ref.get(),   s, pr, 64);
++        pos[s] = (llama_pos) pr.size();
++    }
++
++    const int32_t split_sizes[3][4] = {
++        { 8, 8, 8, 5 },
++        { 8, 8, 8, 1 },
++        { 8, 8, 8, 8 },
++    };
++
++    double max_nmse = 0.0;
++    for (int st = 0; st < 3; ++st) {
++        std::vector<test_tree> trees(N_SEQ), poisoned(N_SEQ);
++        std::vector<std::vector<int32_t>> paths(N_SEQ);
++        std::vector<uint64_t> keeps(N_SEQ, 0);
++
++        for (int s = 0; s < N_SEQ; ++s) {
++            trees[s] = make_random_tree(split_sizes[st][s], (llama_token) ((s * 9 + st * 5 + 1) % TEST_N_VOCAB), rng);
++            pick_winning_path(trees[s], (st + s) % 3 == 0 ? 0 : -1, rng, paths[s], keeps[s]);
++            poisoned[s] = poison_losing_nodes(trees[s], keeps[s]);
++        }
++
++        auto run_ctx = [&](llama_context * ctx, const std::vector<test_tree> & trs) {
++            common_batch batch(ctx);
++            std::vector<std::vector<int32_t>> idxs(N_SEQ);
++            for (int s = 0; s < N_SEQ; ++s) {
++                for (int32_t i = 0; i < trs[s].size(); ++i) {
++                    int32_t idx = batch.add(trs[s].tokens[i], pos[s] + trs[s].depth[i], s, true);
++                    CHECK(batch.set_branch(idx, i, trs[s].anc_mask[i]), "set_branch failed");
++                    idxs[s].push_back(idx);
++                }
++            }
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "unified decode failed");
++            std::vector<std::vector<std::vector<float>>> out(N_SEQ);
++            for (int s = 0; s < N_SEQ; ++s) {
++                out[s].resize(paths[s].size());
++                for (size_t p = 0; p < paths[s].size(); ++p) {
++                    const float * l = llama_get_logits_ith(ctx, idxs[s][paths[s][p]]);
++                    out[s][p].assign(l, l + TEST_N_VOCAB);
++                }
++            }
++            return out;
++        };
++
++        const auto out_tgt   = run_ctx(ctx_tgt.get(),   trees);
++        const auto out_dft   = run_ctx(ctx_dft.get(),   trees);
++        const auto out_dft_p = run_ctx(ctx_dft_p.get(), poisoned);
++
++        for (int s = 0; s < N_SEQ; ++s) {
++            for (size_t p = 0; p < paths[s].size(); ++p) {
++                // Gate (a) on unified drafter
++                const auto iso = compare_logits(out_dft[s][p].data(), out_dft_p[s][p].data(), TEST_N_VOCAB);
++                CHECK(iso.bit_equal, "unified drafter Gate (a) failed step=%d seq=%d p=%zu", st, s, p);
++
++                // Gate (b) on both target and unified drafter vs serial
++                const auto ref = decode_serial_step(ctx_ref.get(), s, pos[s] + (llama_pos) p, trees[s].tokens[paths[s][p]]);
++                const auto c_tgt = compare_logits(ref.data(), out_tgt[s][p].data(), TEST_N_VOCAB);
++                const auto c_dft = compare_logits(ref.data(), out_dft[s][p].data(), TEST_N_VOCAB);
++                check_gate_b(c_tgt, "unified_pair_tgt");
++                check_gate_b(c_dft, "unified_pair_dft");
++                max_nmse = std::max({ max_nmse, c_tgt.nmse, c_dft.nmse });
++            }
++
++            // Prune target + unified drafter together via common_memory::seq_prune_branch
++            cmem.seq_prune_branch(s, keeps[s]);
++            CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_dft_p.get()), s, keeps[s]),
++                    "prune ctx_dft_p failed");
++            pos[s] += (llama_pos) paths[s].size();
++        }
++    }
++
++    // Direct unified llama_kv_cache test with wrapped SWA window simulating DFlash injection
++    // (rows allocated on host, attn_mask.raw == nullptr)
++    {
++        // kv_size = 80 (>= n_swa*n_seq_max + n_ubatch = 32*2 + 8 = 72), unified = true, 2 seqs:
++        // 48 tokens/seq (96 total > 80) wraps the 80-cell unified SWA ring
++        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
++                false, false, /*unified=*/true, 80, 2, 32, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
++
++        llama_batch_allocr balloc(1);
++        const auto * vocab = llama_model_get_vocab(model);
++
++        // Prefill 48 tokens per seq (96 > 80 cells) so the unified SWA ring wraps
++        for (int off = 0; off < 48; off += 4) {
++            llama_batch_ext b(32, TEST_N_EMBD, TEST_N_EMBD, 2, &kv, TEST_N_VOCAB, 1);
++            for (int s = 0; s < 2; ++s) {
++                for (int j = 0; j < 4; ++j) {
++                    int32_t idx = b.add_token(s);
++                    b.set_token_id(idx, (off + j + s * 7) % TEST_N_VOCAB);
++                    llama_pos p = off + j;
++                    b.set_token_pos(idx, &p);
++                }
++            }
++            CHECK(balloc.init(b, *vocab, false), "direct unified SWA prefill balloc.init failed");
++            auto mctx = kv.init_batch(balloc, 8, false);
++            CHECK(mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "direct unified SWA prefill init_batch failed");
++            do {
++                CHECK(mctx->apply(), "direct unified SWA prefill apply failed");
++            } while (mctx->next());
++        }
++        CHECK(kv.seq_pos_min(0) > 0 && kv.seq_pos_max(0) == 47,
++                "direct unified SWA seq 0 did not wrap (min=%d max=%d)", (int) kv.seq_pos_min(0), (int) kv.seq_pos_max(0));
++        CHECK(kv.seq_pos_min(1) > 0 && kv.seq_pos_max(1) == 47,
++                "direct unified SWA seq 1 did not wrap (min=%d max=%d)", (int) kv.seq_pos_min(1), (int) kv.seq_pos_max(1));
++
++        // Now inject split branch batches across the wrapped unified SWA cache (seq 0: 5 nodes, seq 1: 4 nodes)
++        llama_batch_ext b(64, TEST_N_EMBD, TEST_N_EMBD, 2, &kv, TEST_N_VOCAB, 1);
++        for (int s = 0; s < 2; ++s) {
++            const int n = s == 0 ? 5 : 4;
++            for (int i = 0; i < n; ++i) {
++                int32_t idx = b.add_token(s);
++                b.set_token_id(idx, (i + 1 + s * 5) % TEST_N_VOCAB);
++                llama_pos p = 48 + ((i == 0) ? 0 : (i <= 2 ? 1 : 2));
++                b.set_token_pos(idx, &p);
++                uint64_t m = (i == 0) ? 0b1ull : (i <= 2 ? ((1ull << i) | 1ull) : ((1ull << i) | 0b11ull));
++                CHECK(b.set_branch(idx, i, m), "direct unified SWA set_branch failed");
++            }
++        }
++        CHECK(balloc.init(b, *vocab, false), "direct unified SWA branch balloc.init failed");
++        auto mctx = kv.init_batch(balloc, 3, false);
++        CHECK(mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "direct unified SWA branch init_batch failed");
++
++        do {
++            CHECK(mctx->apply(), "direct unified SWA apply failed");
++            auto * kv_ctx = static_cast<llama_kv_cache_context *>(mctx.get());
++            const auto & ub = kv_ctx->get_ubatch();
++
++            // Simulate injection: rows tensor allocated on host buffer, raw mask unallocated (nullptr)
++            ggml_context_ptr rctx(ggml_init({ 4 * ggml_tensor_overhead(), nullptr, /*no_alloc=*/true }));
++            llm_attn_mask am;
++            am.raw  = nullptr;
++            am.rows = ggml_new_tensor_2d(rctx.get(), GGML_TYPE_I32, kv_ctx->get_n_kv_rows(), llama_kv_cache::get_n_kv_slices(ub));
++            ggml_backend_buffer_ptr rbuf(ggml_backend_alloc_ctx_tensors_from_buft(rctx.get(), ggml_backend_cpu_buffer_type()));
++            CHECK(rbuf != nullptr && am.rows->buffer != nullptr, "failed to allocate host rows buffer");
++            // Must NOT assert rows == nullptr when raw is unallocated!
++            kv_ctx->set_input_attn_mask(am, &ub, true);
++        } while (mctx->next());
++
++        CHECK(kv.seq_prune_branch(0, 0b01011ull), "direct unified SWA prune seq 0 failed"); // nodes 0,1,3 -> pos 48,49,50
++        CHECK(kv.seq_prune_branch(1, 0b00001ull), "direct unified SWA prune seq 1 failed"); // root only -> pos 48
++        CHECK(kv.seq_pos_min(0) > 0 && kv.seq_pos_max(0) == 50, "direct unified SWA seq 0 pos mismatch");
++        CHECK(kv.seq_pos_min(1) > 0 && kv.seq_pos_max(1) == 48, "direct unified SWA seq 1 pos mismatch");
++    }
++
++    // Full unified ISWA drafter with wrapped SWA window (n_swa = 64, 4 seqs, n_ubatch = 64 -> size_swa = 512;
++    // 150 tok/seq = 600 > 512 wraps the shared SWA ring), paired with non-unified target via common_memory
++    {
++        auto ctx_tgt_w   = make_ctx(model, N_SEQ * 512, 256, 64, N_SEQ, false, false, LLAMA_FLASH_ATTN_TYPE_ENABLED);
++        auto ctx_dft_w   = make_ctx(model, N_SEQ * 512, 256, 64, N_SEQ, true,  false, LLAMA_FLASH_ATTN_TYPE_DISABLED);
++        auto ctx_dft_wp  = make_ctx(model, N_SEQ * 512, 256, 64, N_SEQ, true,  false, LLAMA_FLASH_ATTN_TYPE_DISABLED);
++        auto ctx_ref_w   = make_ctx(model, N_SEQ * 512, 256, 64, N_SEQ, false, false, LLAMA_FLASH_ATTN_TYPE_ENABLED);
++
++        common_memory cmem_w;
++        cmem_w.init(ctx_tgt_w.get(), ctx_dft_w.get());
++
++        llama_pos pos_w[N_SEQ] = {};
++        std::vector<std::vector<llama_token>> prompts_w(N_SEQ);
++        for (int s = 0; s < N_SEQ; ++s) {
++            prompts_w[s] = make_prompt(200 + s * 2, 740 + s);
++        }
++        // Interleave prefill across all 4 sequences (800+ tokens total > 512-cell unified SWA ring)
++        // so every sequence wraps its SWA window (pos_min > 0 for all s in 0..3).
++        for (int off = 0; off < 210; off += 50) {
++            for (int s = 0; s < N_SEQ; ++s) {
++                if (off >= (int) prompts_w[s].size()) {
++                    continue;
++                }
++                const int n = std::min(50, (int) prompts_w[s].size() - off);
++                auto decode_chunk = [&](llama_context * ctx) {
++                    common_batch b(ctx);
++                    for (int i = 0; i < n; ++i) {
++                        b.add(prompts_w[s][off + i], off + i, s, false);
++                    }
++                    CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0, "unified wrap prefill failed");
++                };
++                decode_chunk(ctx_tgt_w.get());
++                decode_chunk(ctx_dft_w.get());
++                decode_chunk(ctx_dft_wp.get());
++                decode_chunk(ctx_ref_w.get());
++                pos_w[s] += n;
++            }
++        }
++        for (int s = 0; s < N_SEQ; ++s) {
++            CHECK(llama_memory_seq_pos_min(llama_get_memory(ctx_dft_w.get()), s) > 0,
++                    "unified drafter SWA did not wrap for seq %d (pos_min=%d)",
++                    s, (int) llama_memory_seq_pos_min(llama_get_memory(ctx_dft_w.get()), s));
++        }
++
++        const int32_t wrap_splits[3][4] = {
++            { 8, 8, 8, 5 },
++            { 8, 8, 8, 1 },
++            { 8, 8, 8, 8 },
++        };
++        const int32_t wrap_depths[3][4] = {
++            { 0, 1, -1, 0 },
++            { 1, 0,  2, 0 },
++            { -1, 1, 0, -1 },
++        };
++
++        for (int st = 0; st < 3; ++st) {
++            std::vector<test_tree> trees(N_SEQ), poisoned(N_SEQ);
++            std::vector<std::vector<int32_t>> paths(N_SEQ);
++            std::vector<uint64_t> keeps(N_SEQ, 0);
++
++            for (int s = 0; s < N_SEQ; ++s) {
++                trees[s] = make_random_tree(wrap_splits[st][s], (llama_token) ((s * 11 + st * 7 + 3) % TEST_N_VOCAB), rng);
++                pick_winning_path(trees[s], wrap_depths[st][s], rng, paths[s], keeps[s]);
++                poisoned[s] = poison_losing_nodes(trees[s], keeps[s]);
++            }
++
++            auto run_ctx_w = [&](llama_context * ctx, const std::vector<test_tree> & trs) {
++                common_batch batch(ctx);
++                std::vector<std::vector<int32_t>> idxs(N_SEQ);
++                for (int s = 0; s < N_SEQ; ++s) {
++                    for (int32_t i = 0; i < trs[s].size(); ++i) {
++                        int32_t idx = batch.add(trs[s].tokens[i], pos_w[s] + trs[s].depth[i], s, true);
++                        CHECK(batch.set_branch(idx, i, trs[s].anc_mask[i]), "unified wrap set_branch failed");
++                        idxs[s].push_back(idx);
++                    }
++                }
++                CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "unified wrap decode failed");
++                std::vector<std::vector<std::vector<float>>> out(N_SEQ);
++                for (int s = 0; s < N_SEQ; ++s) {
++                    out[s].resize(paths[s].size());
++                    for (size_t p = 0; p < paths[s].size(); ++p) {
++                        const float * l = llama_get_logits_ith(ctx, idxs[s][paths[s][p]]);
++                        out[s][p].assign(l, l + TEST_N_VOCAB);
++                    }
++                }
++                return out;
++            };
++
++            const auto out_tgt   = run_ctx_w(ctx_tgt_w.get(),  trees);
++            const auto out_dft   = run_ctx_w(ctx_dft_w.get(),  trees);
++            const auto out_dft_p = run_ctx_w(ctx_dft_wp.get(), poisoned);
++
++            for (int s = 0; s < N_SEQ; ++s) {
++                for (size_t p = 0; p < paths[s].size(); ++p) {
++                    const auto iso = compare_logits(out_dft[s][p].data(), out_dft_p[s][p].data(), TEST_N_VOCAB);
++                    CHECK(iso.bit_equal, "unified wrap drafter Gate (a) failed step=%d seq=%d p=%zu", st, s, p);
++
++                    const auto ref = decode_serial_step(ctx_ref_w.get(), s, pos_w[s] + (llama_pos) p, trees[s].tokens[paths[s][p]]);
++                    const auto c_tgt = compare_logits(ref.data(), out_tgt[s][p].data(), TEST_N_VOCAB);
++                    const auto c_dft = compare_logits(ref.data(), out_dft[s][p].data(), TEST_N_VOCAB);
++                    check_gate_b(c_tgt, "unified_wrap_tgt");
++                    check_gate_b(c_dft, "unified_wrap_dft");
++                    max_nmse = std::max({ max_nmse, c_tgt.nmse, c_dft.nmse });
++                }
++
++                cmem_w.seq_prune_branch(s, keeps[s]);
++                CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_dft_wp.get()), s, keeps[s]),
++                        "prune ctx_dft_wp failed");
++                pos_w[s] += (llama_pos) paths[s].size();
++                CHECK(llama_memory_seq_pos_min(llama_get_memory(ctx_dft_w.get()), s) > 0,
++                        "unified wrap seq %d lost wrapped state", s);
++                CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_dft_w.get()), s) == pos_w[s] - 1,
++                        "unified wrap seq %d pos_max mismatch", s);
++            }
++        }
++    }
++
++    printf("  PASS (max NMSE = %.3e)\n", max_nmse);
++}
++
++//
++// Test 8: Negative controls that MUST fail (mask left out; cells of wrong node freed)
++//
++
++static void test_negative_controls(llama_model * model) {
++    printf("[Test 8] Negative controls (must fail: mask left out; wrong node cells freed)...\n");
++
++    const std::vector<llama_token> prompt = make_prompt(24, 808);
++    std::mt19937 rng(809);
++
++    // Control 1: Mask left out — set all bits up to the node's own in branch_mask.
++    // Gate (a) MUST FAIL (poisoned losing sibling leaks into winning branch logits).
++    {
++        auto ctx_clean  = make_ctx(model, 512, 64, 64, 1, false);
++        auto ctx_poison = make_ctx(model, 512, 64, 64, 1, false);
++        prefill_seq(ctx_clean.get(),  0, prompt, 64);
++        prefill_seq(ctx_poison.get(), 0, prompt, 64);
++
++        const llama_pos pos0 = (llama_pos) prompt.size();
++        const test_tree tree = make_random_tree(8, 5, rng, true);
++        // Pick a winning path going through node 2 (second child of root, so node 1 is a losing sibling at the same depth!)
++        // or a child of node 2 so node 1's KV is at pos0+1 <= pos(winning_node) and unmasked if mask is left out.
++        int32_t win_leaf = -1;
++        for (int32_t i = tree.size() - 1; i >= 1; --i) {
++            if (tree.depth[i] >= 2 && !(tree.anc_mask[i] & (1ull << 1))) {
++                win_leaf = i;
++                break;
++            }
++        }
++        if (win_leaf < 0) {
++            // fallback: node 2 (sibling of node 1 at depth 1)
++            win_leaf = 2;
++        }
++        uint64_t keep_mask = tree.anc_mask[win_leaf];
++        const test_tree poisoned = poison_losing_nodes(tree, keep_mask);
++
++        auto decode_unmasked = [&](llama_context * ctx, const test_tree & tr) {
++            common_batch batch(ctx);
++            for (int32_t i = 0; i < tr.size(); ++i) {
++                int32_t idx = batch.add(tr.tokens[i], pos0 + tr.depth[i], 0, true);
++                // Control: all bits 0..i set (no sibling masking!)
++                const uint64_t all_bits = (1ull << (i + 1)) - 1ull;
++                CHECK(batch.set_branch(idx, i, all_bits), "set_branch control failed");
++            }
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "unmasked decode failed");
++            const float * l = llama_get_logits_ith(ctx, win_leaf);
++            return std::vector<float>(l, l + TEST_N_VOCAB);
++        };
++
++        const auto la = decode_unmasked(ctx_clean.get(),  tree);
++        const auto lb = decode_unmasked(ctx_poison.get(), poisoned);
++        const auto cmp = compare_logits(la.data(), lb.data(), TEST_N_VOCAB);
++        CHECK(!cmp.bit_equal && cmp.nmse > 1e-6,
++                "Control 1 (mask left out) unexpectedly passed Gate (a)! bit_equal=%d nmse=%.3e",
++                cmp.bit_equal, cmp.nmse);
++        printf("  Control 1 (mask left out): failed Gate (a) as expected (NMSE=%.3e, max_abs=%.3e)\n",
++                cmp.nmse, cmp.max_abs);
++    }
++
++    // Control 1b (split ubatch 8,8,8,5 mask left out): losing node in ubatch 1 (node 1) leaks into winning node in ubatch 2 (node >= 5)
++    {
++        auto ctx_clean  = make_ctx(model, 4 * 256, 64, 64, 4, false);
++        auto ctx_poison = make_ctx(model, 4 * 256, 64, 64, 4, false);
++        for (int s = 0; s < 4; ++s) {
++            prefill_seq(ctx_clean.get(),  s, prompt, 64);
++            prefill_seq(ctx_poison.get(), s, prompt, 64);
++        }
++        const llama_pos pos0 = (llama_pos) prompt.size();
++        // Fixed 8-node tree where node 6 (in ubatch 2 of 8,8,8,5) descends from node 2 (not node 1 in ubatch 1)
++        test_tree tr;
++        tr.tokens   = { 5, 11, 22, 33, 44, 55, 19, 27 };
++        tr.parent   = { -1, 0,  0,  1,  1,  2,  2,  5 };
++        tr.depth    = {  0, 1,  1,  2,  2,  2,  2,  3 };
++        tr.anc_mask = { 0b00000001ull, 0b00000011ull, 0b00000101ull, 0b00001011ull,
++                        0b00010011ull, 0b00100101ull, 0b01000101ull, 0b10100101ull };
++        const int32_t win_node = 7; // in ubatch 2, ancestors {0, 2, 5, 7}; nodes {1, 3, 4} in ubatch 1 are losing
++        const test_tree tr_poison = poison_losing_nodes(tr, tr.anc_mask[win_node]);
++
++        auto decode_split_unmasked = [&](llama_context * ctx, const test_tree & seq0_tr) {
++            common_batch batch(ctx);
++            for (int s = 0; s < 4; ++s) {
++                const int n = (s == 3) ? 5 : 8;
++                const test_tree & cur = (s == 0) ? seq0_tr : tr;
++                for (int i = 0; i < n; ++i) {
++                    int32_t idx = batch.add(cur.tokens[i], pos0 + cur.depth[i], s, s == 0 && i == win_node);
++                    const uint64_t all_bits = (1ull << (i + 1)) - 1ull;
++                    CHECK(batch.set_branch(idx, i, all_bits), "split unmasked set_branch failed");
++                }
++            }
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "split unmasked decode failed");
++            const float * l = llama_get_logits_ith(ctx, win_node);
++            return std::vector<float>(l, l + TEST_N_VOCAB);
++        };
++
++        const auto la = decode_split_unmasked(ctx_clean.get(),  tr);
++        const auto lb = decode_split_unmasked(ctx_poison.get(), tr_poison);
++        const auto cmp = compare_logits(la.data(), lb.data(), TEST_N_VOCAB);
++        CHECK(!cmp.bit_equal && cmp.nmse > 1e-6,
++                "Control 1b (split 8,8,8,5 mask left out) unexpectedly passed Gate (a)! nmse=%.3e", cmp.nmse);
++        printf("  Control 1b (split 8,8,8,5 mask left out): failed Gate (a) as expected (NMSE=%.3e, max_abs=%.3e)\n",
++                cmp.nmse, cmp.max_abs);
++    }
++
++    // Control 2: Cells of the wrong node freed — keep sibling node 2 instead of winning node 1 (both at depth 1),
++    // then decode the next token and compare against serial reference of node 1. Gate (b) MUST FAIL.
++    {
++        auto ctx_wrong = make_ctx(model, 512, 64, 64, 1, false);
++        auto ctx_ref   = make_ctx(model, 512, 64, 64, 1, false);
++        prefill_seq(ctx_wrong.get(), 0, prompt, 64);
++        prefill_seq(ctx_ref.get(),   0, prompt, 64);
++
++        const llama_pos pos0 = (llama_pos) prompt.size();
++        test_tree tree;
++        tree.tokens   = { 5, 12, 47, 23 };
++        tree.parent   = { -1, 0,  0,  1 };
++        tree.depth    = {  0, 1,  1,  2 };
++        tree.anc_mask = { 0b0001ull, 0b0011ull, 0b0101ull, 0b1011ull };
++
++        common_batch batch(ctx_wrong.get());
++        for (int32_t i = 0; i < tree.size(); ++i) {
++            int32_t idx = batch.add(tree.tokens[i], pos0 + tree.depth[i], 0, true);
++            CHECK(batch.set_branch(idx, i, tree.anc_mask[i]), "set_branch failed");
++        }
++        CHECK(llama_process(ctx_wrong.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "control 2 decode failed");
++
++        // Winning path was {0, 1} (tokens 5, 12), but we wrongly free node 1 and keep sibling node 2 (token 47)!
++        const uint64_t wrong_keep = 0b0101ull; // nodes 0 and 2 instead of 0 and 1
++        CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_wrong.get()), 0, wrong_keep),
++                "control 2 prune failed");
++
++        // Serial reference decodes the true winning path {5, 12} then next token 30
++        decode_serial_step(ctx_ref.get(), 0, pos0 + 0, 5);
++        decode_serial_step(ctx_ref.get(), 0, pos0 + 1, 12);
++        const auto ref_next   = decode_serial_step(ctx_ref.get(),   0, pos0 + 2, 30);
++        const auto wrong_next = decode_serial_step(ctx_wrong.get(), 0, pos0 + 2, 30);
++
++        const auto cmp = compare_logits(ref_next.data(), wrong_next.data(), TEST_N_VOCAB);
++        CHECK(cmp.nmse > GATE_B_NMSE_MAX,
++                "Control 2 (wrong node cells freed) unexpectedly passed Gate (b)! nmse=%.3e", cmp.nmse);
++        printf("  Control 2 (wrong node freed): failed Gate (b) as expected (NMSE=%.3e, max_abs=%.3e)\n",
++                cmp.nmse, cmp.max_abs);
++    }
++
++    printf("  PASS\n");
++}
++
++//
++// Test 9: SWA eviction cap trigger across split ubatch
++//
++
++static void test_swa_eviction_cap(llama_model * model) {
++    printf("[Test 9] SWA eviction cap trigger (4 streams, 256-cell SWA ring, prefill 261 + seq_rm(69,-1) + 8,8,8,5)...\n");
++    constexpr int N_SEQ = 4;
++
++    // Small model has n_swa = 64; n_ubatch = 32 -> size_swa = GGML_PAD(64 + 32, 256) = 256 cells per stream
++    auto ctx     = make_ctx(model, N_SEQ * 512, 256, 32, N_SEQ, false, false);
++    auto ctx_ref = make_ctx(model, N_SEQ * 512, 256, 32, N_SEQ, false, false);
++    llama_memory_t mem = llama_get_memory(ctx.get());
++
++    std::vector<std::vector<llama_token>> prompts(N_SEQ);
++    for (int s = 0; s < N_SEQ; ++s) {
++        prompts[s] = make_prompt(261, 900 + s);
++        prefill_seq(ctx.get(), s, prompts[s], 32);
++        CHECK(llama_memory_seq_pos_min(mem, s) == 5 && llama_memory_seq_pos_max(mem, s) == 260,
++                "prefill 261 expected pos [5, 260], got [%d, %d]",
++                (int) llama_memory_seq_pos_min(mem, s), (int) llama_memory_seq_pos_max(mem, s));
++
++        // Cut back to 0..68: cells [0..4] and [69..255] become empty, v_heads rewinds to 0,
++        // cells [5..68] stay occupied with pos 5..68.
++        CHECK(llama_memory_seq_rm(mem, s, 69, -1), "seq_rm(69,-1) failed");
++        CHECK(llama_memory_seq_pos_min(mem, s) == 5 && llama_memory_seq_pos_max(mem, s) == 68,
++                "after seq_rm(69,-1) expected pos [5, 68], got [%d, %d]",
++                (int) llama_memory_seq_pos_min(mem, s), (int) llama_memory_seq_pos_max(mem, s));
++
++        // Reference context gets exact same prefix 0..68
++        std::vector<llama_token> prefix69(prompts[s].begin(), prompts[s].begin() + 69);
++        prefill_seq(ctx_ref.get(), s, prefix69, 32);
++    }
++
++    // 8,8,8,5 split at pos0 = 69: nodes 0..4 (ubatch 1) fill empty cells 0..4 and reach depth 2 (pos 71);
++    // ubatch 2 (nodes 5..7 for streams 0..2) starts scanning at cell 5 (pos 5).
++    // With the eviction cap (pos_max_cell = 68 -> horizon 69), cell 5 (pos 5) is evicted while cells 6,7 (pos 6,7)
++    // are protected, so after pruning to root only (pos 69), seq_pos_min MUST be 6 (without the cap it would be 8).
++    test_tree tr;
++    tr.tokens   = { 11, 21, 31, 41, 51, 13, 23, 33 };
++    tr.parent   = { -1,  0,  0,  1,  2,  3,  4,  5 };
++    tr.depth    = {  0,  1,  1,  2,  2,  3,  3,  4 };
++    tr.anc_mask = { 0b00000001ull, 0b00000011ull, 0b00000101ull, 0b00001011ull,
++                    0b00010101ull, 0b00101011ull, 0b01010101ull, 0b10101011ull };
++
++    common_batch batch(ctx.get());
++    int32_t root_idx[N_SEQ] = {};
++    for (int s = 0; s < N_SEQ; ++s) {
++        const int n = (s == 3) ? 5 : 8;
++        for (int i = 0; i < n; ++i) {
++            const llama_token tok = (tr.tokens[i] + s * 3) % (llama_token) TEST_N_VOCAB;
++            int32_t idx = batch.add(tok, 69 + tr.depth[i], s, i == 0);
++            CHECK(batch.set_branch(idx, i, tr.anc_mask[i]), "eviction cap set_branch failed");
++            if (i == 0) {
++                root_idx[s] = idx;
++            }
++        }
++    }
++    CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "eviction cap decode failed");
++
++    // Copy root logits for all 4 streams BEFORE issuing follow-up decodes on ctx
++    std::vector<std::vector<float>> root_logits(N_SEQ);
++    for (int s = 0; s < N_SEQ; ++s) {
++        const float * got_root = llama_get_logits_ith(ctx.get(), root_idx[s]);
++        CHECK(got_root != nullptr, "null root logits for seq %d", s);
++        root_logits[s].assign(got_root, got_root + TEST_N_VOCAB);
++    }
++
++    double max_nmse = 0.0;
++    for (int s = 0; s < N_SEQ; ++s) {
++        const llama_token root_tok = (tr.tokens[0] + s * 3) % (llama_token) TEST_N_VOCAB;
++        const auto ref_root = decode_serial_step(ctx_ref.get(), s, 69, root_tok);
++        const auto cmp_root = compare_logits(ref_root.data(), root_logits[s].data(), TEST_N_VOCAB);
++        check_gate_b(cmp_root, "eviction_cap_root");
++        max_nmse = std::max(max_nmse, cmp_root.nmse);
++
++        // Prune to root only (depth 0 winner)
++        CHECK(llama_memory_seq_prune_branch(mem, s, 0b1ull), "eviction cap prune failed for seq %d", s);
++
++        const llama_pos pmin = llama_memory_seq_pos_min(mem, s);
++        const llama_pos pmax = llama_memory_seq_pos_max(mem, s);
++        if (s < 3) {
++            CHECK(pmin == 6 && pmax == 69,
++                    "eviction cap seq %d expected pos [6, 69], got [%d, %d] (cap missing if pmin==8!)",
++                    s, (int) pmin, (int) pmax);
++        } else {
++            CHECK(pmin == 5 && pmax == 69,
++                    "eviction cap seq 3 expected pos [5, 69], got [%d, %d]", (int) pmin, (int) pmax);
++        }
++
++        // Decode next token at pos 70 (true SWA window [7..70], which NEEDS pos 7 that cap protected!)
++        const llama_token next_tok = (llama_token) ((42 + s * 5) % TEST_N_VOCAB);
++        const auto got_next = decode_serial_step(ctx.get(),     s, 70, next_tok);
++        const auto ref_next = decode_serial_step(ctx_ref.get(), s, 70, next_tok);
++        const auto cmp_next = compare_logits(ref_next.data(), got_next.data(), TEST_N_VOCAB);
++        char lbl[64];
++        snprintf(lbl, sizeof(lbl), "eviction_cap_post_pos70_seq%d", s);
++        check_gate_b(cmp_next, lbl);
++        max_nmse = std::max(max_nmse, cmp_next.nmse);
++    }
++
++    printf("  PASS (streams 0-2 pos_min=6 verified, max NMSE = %.3e)\n", max_nmse);
++}
++
++//
++// Test 10: Unpruned tree followed by seq_rm(pos0 + 1, -1) and further decoding
++//
++
++static void test_unpruned_tree_recovery(llama_model * model) {
++    printf("[Test 10] Unpruned tree -> seq_rm(pos0 + 1, -1) -> plain + branch decoding...\n");
++    constexpr int N_SEQ = 4;
++    std::mt19937 rng(1010);
++
++    auto ctx     = make_ctx(model, N_SEQ * 512, 256, 64, N_SEQ, false, false);
++    auto ctx_p   = make_ctx(model, N_SEQ * 512, 256, 64, N_SEQ, false, false);
++    auto ctx_ref = make_ctx(model, N_SEQ * 512, 256, 64, N_SEQ, false, false);
++    llama_memory_t mem = llama_get_memory(ctx.get());
++
++    const llama_pos pos0 = 32;
++    for (int s = 0; s < N_SEQ; ++s) {
++        const auto pr = make_prompt(pos0, 1020 + s);
++        prefill_seq(ctx.get(),     s, pr, 32);
++        prefill_seq(ctx_p.get(),   s, pr, 32);
++        prefill_seq(ctx_ref.get(), s, pr, 32);
++    }
++
++    // Decode an 8,8,8,5 split branch batch and NEVER call seq_prune_branch
++    const int32_t sizes[N_SEQ] = { 8, 8, 8, 5 };
++    std::vector<test_tree> trees(N_SEQ);
++    common_batch batch(ctx.get());
++    common_batch batch_p(ctx_p.get());
++    for (int s = 0; s < N_SEQ; ++s) {
++        trees[s] = make_random_tree(sizes[s], (llama_token) ((s * 7 + 5) % TEST_N_VOCAB), rng);
++        const test_tree poisoned = poison_losing_nodes(trees[s], 0b1ull);
++        for (int32_t i = 0; i < trees[s].size(); ++i) {
++            int32_t idx  = batch.add(trees[s].tokens[i],  pos0 + trees[s].depth[i], s, i == 0);
++            int32_t idxp = batch_p.add(poisoned.tokens[i], pos0 + poisoned.depth[i], s, i == 0);
++            CHECK(batch.set_branch(idx, i, trees[s].anc_mask[i]), "unpruned set_branch failed");
++            CHECK(batch_p.set_branch(idxp, i, poisoned.anc_mask[i]), "unpruned set_branch_p failed");
++        }
++    }
++    CHECK(llama_process(ctx.get(),   LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,   "unpruned decode failed");
++    CHECK(llama_process(ctx_p.get(), LLAMA_PROCESS_TYPE_DECODE, batch_p.get()) == 0, "unpruned decode_p failed");
++
++    // Simulate exception/fallback recovery: seq_rm(s, pos0 + 1, -1) instead of seq_prune_branch
++    double max_nmse = 0.0;
++    for (int s = 0; s < N_SEQ; ++s) {
++        CHECK(llama_memory_seq_rm(mem, s, pos0 + 1, -1), "recovery seq_rm failed for seq %d", s);
++        CHECK(llama_memory_seq_rm(llama_get_memory(ctx_p.get()), s, pos0 + 1, -1), "recovery seq_rm_p failed");
++
++        // branch_cells must have been cleared by seq_rm -> seq_prune_branch must return false
++        CHECK(!llama_memory_seq_prune_branch(mem, s, 0b1ull),
++                "seq_prune_branch must fail after seq_rm cleared unpruned branch cells");
++        CHECK(llama_memory_seq_pos_min(mem, s) == 0 && llama_memory_seq_pos_max(mem, s) == pos0,
++                "unexpected pos range after recovery seq_rm on seq %d", s);
++
++        // Advance serial reference past the kept root token at pos0
++        decode_serial_step(ctx_ref.get(), s, pos0, trees[s].tokens[0]);
++
++        // Plain non-branch decodes at pos0 + 1 and pos0 + 2
++        for (int step = 1; step <= 2; ++step) {
++            const llama_token tok = (llama_token) ((s * 13 + step * 9 + 2) % TEST_N_VOCAB);
++            const auto got  = decode_serial_step(ctx.get(),     s, pos0 + step, tok);
++            const auto gotp = decode_serial_step(ctx_p.get(),   s, pos0 + step, tok);
++            const auto ref  = decode_serial_step(ctx_ref.get(), s, pos0 + step, tok);
++
++            const auto iso = compare_logits(got.data(), gotp.data(), TEST_N_VOCAB);
++            CHECK(iso.bit_equal, "unpruned recovery plain step %d seq %d Gate (a) failed", step, s);
++            const auto cmp = compare_logits(ref.data(), got.data(), TEST_N_VOCAB);
++            char lbl[64];
++            snprintf(lbl, sizeof(lbl), "unpruned_recovery_plain_s%d_step%d", s, step);
++            check_gate_b(cmp, lbl);
++            max_nmse = std::max(max_nmse, cmp.nmse);
++        }
++    }
++
++    // Follow up with a normal branch decode + seq_prune_branch at pos0 + 3
++    const llama_pos pos3 = pos0 + 3;
++    std::vector<test_tree> t2(N_SEQ), t2p(N_SEQ);
++    std::vector<std::vector<int32_t>> paths(N_SEQ);
++    std::vector<uint64_t> keeps(N_SEQ, 0);
++    batch.clear();
++    batch_p.clear();
++    std::vector<std::vector<int32_t>> idxs(N_SEQ);
++    for (int s = 0; s < N_SEQ; ++s) {
++        t2[s] = make_random_tree(sizes[s], (llama_token) ((s * 5 + 19) % TEST_N_VOCAB), rng);
++        pick_winning_path(t2[s], -1, rng, paths[s], keeps[s]);
++        t2p[s] = poison_losing_nodes(t2[s], keeps[s]);
++        for (int32_t i = 0; i < t2[s].size(); ++i) {
++            int32_t idx  = batch.add(t2[s].tokens[i],  pos3 + t2[s].depth[i], s, true);
++            int32_t idxp = batch_p.add(t2p[s].tokens[i], pos3 + t2p[s].depth[i], s, true);
++            CHECK(batch.set_branch(idx, i, t2[s].anc_mask[i]), "post-recovery set_branch failed");
++            CHECK(batch_p.set_branch(idxp, i, t2p[s].anc_mask[i]), "post-recovery set_branch_p failed");
++            idxs[s].push_back(idx);
++        }
++    }
++    CHECK(llama_process(ctx.get(),   LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,   "post-recovery branch decode failed");
++    CHECK(llama_process(ctx_p.get(), LLAMA_PROCESS_TYPE_DECODE, batch_p.get()) == 0, "post-recovery branch decode_p failed");
++
++    for (int s = 0; s < N_SEQ; ++s) {
++        for (size_t p = 0; p < paths[s].size(); ++p) {
++            const float * la = llama_get_logits_ith(ctx.get(),   idxs[s][paths[s][p]]);
++            const float * lb = llama_get_logits_ith(ctx_p.get(), idxs[s][paths[s][p]]);
++            const auto iso = compare_logits(la, lb, TEST_N_VOCAB);
++            CHECK(iso.bit_equal, "post-recovery branch Gate (a) failed seq=%d p=%zu", s, p);
++
++            const auto ref = decode_serial_step(ctx_ref.get(), s, pos3 + (llama_pos) p, t2[s].tokens[paths[s][p]]);
++            const auto cmp = compare_logits(ref.data(), la, TEST_N_VOCAB);
++            check_gate_b(cmp, "post_recovery_branch");
++            max_nmse = std::max(max_nmse, cmp.nmse);
++        }
++        CHECK(llama_memory_seq_prune_branch(mem, s, keeps[s]), "post-recovery prune failed");
++        CHECK(llama_memory_seq_prune_branch(llama_get_memory(ctx_p.get()), s, keeps[s]), "post-recovery prune_p failed");
++    }
++
++    printf("  PASS (max NMSE = %.3e)\n", max_nmse);
++}
++
++} // namespace
++
++int main() {
++    setenv("LLAMA_KV_STREAM_GAPS", "1", 1);
++    setenv("LLAMA_KV_BRANCH_AUDIT", "1", 1);
++
++    ggml_backend_load_all();
++    llama_backend_init();
++
++    // Suppress noisy info logs unless debugging
++    llama_log_set([](ggml_log_level level, const char * text, void *) {
++        if (level >= GGML_LOG_LEVEL_ERROR) {
++            fputs(text, stderr);
++        }
++    }, nullptr);
++
++    // Model 1: small context / SWA for fast unit & multi-stream tests (n_swa = 64)
++    auto model_small = make_tiny_glimmer_model(/*n_ctx_train=*/1024, /*n_swa=*/64, /*seed=*/42);
++
++    test_api_validation(model_small.get());
++    test_solo_trees(model_small.get());
++    test_stream_gaps(model_small.get());
++    test_split_ubatches(model_small.get());
++    test_concurrent_reader(model_small.get());
++    test_unified_drafter_cache(model_small.get());
++    test_negative_controls(model_small.get());
++    test_swa_eviction_cap(model_small.get());
++    test_unpruned_tree_recovery(model_small.get());
++
++    // Model 2: full Glimmer SWA window (n_swa = 2048 -> 2,560-cell SWA ring) for wrapped SWA (>2,560 tokens)
++    auto model_swa = make_tiny_glimmer_model(/*n_ctx_train=*/4096, /*n_swa=*/2048, /*seed=*/99);
++    test_wrapped_swa(model_swa.get());
++
++    llama_backend_free();
++    printf("ALL test-kv-branch TESTS PASSED\n");
++    return 0;
++}
+-- 
+2.56.1
+

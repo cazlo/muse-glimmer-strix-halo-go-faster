@@ -1,0 +1,1436 @@
+From 9c9602709829e64175109ba10387883dedaa2108 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:31:46 -0800
+Subject: [PATCH] tests: add exact-sum, guard, and Monte Carlo distribution
+ tests for draft branches
+
+Adds CPU-only test-branch-dist exercising the real builder and single-node check: exact-sum enumeration over 240 cases (2,354 trees) with negative controls, degenerate-lattice fallback, all 16 fallback guards (common_speculative_no_sampled_drafts plus T=0), and 12 Monte Carlo chi-square cases (100k trials/case) with negative controls.
+---
+ tests/CMakeLists.txt       |    1 +
+ tests/test-branch-dist.cpp | 1402 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 1403 insertions(+)
+ create mode 100644 tests/test-branch-dist.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4ce1919a4..8fbe123b0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -293,6 +293,7 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
+     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+ set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+ llama_build_and_test(test-spec-draft-rejection.cpp LABEL behavior)
++llama_build_and_test(test-branch-dist.cpp LABEL behavior)
+ 
+ # Test context state handling across all architectures, using the generated dummy models
+ llama_test(
+diff --git a/tests/test-branch-dist.cpp b/tests/test-branch-dist.cpp
+new file mode 100644
+index 000000000..b4c23ee5e
+--- /dev/null
++++ b/tests/test-branch-dist.cpp
+@@ -0,0 +1,1402 @@
++// CPU tests for draft branch builder and branch verifier (no GPU, no model file).
++// Covers: (1) exact-sum verification over all builder draw outcomes and verifier outcomes using
++// the real builder (common_draft_branch_build_with_draw) and real single-node check
++// (common_sampler_check_draft_node), plus negative controls and degenerate-lattice fallback;
++// (2) regressions for every common_speculative_no_sampled_drafts guard and T=0 falling back to
++// fixed-only branches; (3) 100k-trial Monte Carlo chi-square tests and negative controls.
++
++#include "common.h"
++#include "draft-branch.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "gguf.h"
++#include "llama.h"
++#include "sampling.h"
++#include "speculative.h"
++
++#undef NDEBUG
++#include <algorithm>
++#include <cassert>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <functional>
++#include <map>
++#include <memory>
++#include <numeric>
++#include <random>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++static const llama_token TOK_EOG = 2; // </s>
++static const llama_token TOK_A   = 4; // a, b, c, ...
++
++static const int N_LETTERS = 26;
++static const int N_POS     = 32;
++
++using dist_t    = std::vector<llama_token_data>;
++using seq_t     = std::vector<llama_token>;
++using prob_map  = std::map<llama_token, double>;
++using seq_probs = std::map<seq_t, double>;
++
++static void set_tensor(ggml_tensor * tensor, void * userdata) {
++    auto & rng = *(std::mt19937 *) userdata;
++    std::normal_distribution<float> dis(0.0f, strcmp(tensor->name, "output.weight") == 0 ? 0.25f : 0.1f);
++    std::vector<float> data(ggml_nelements(tensor));
++    for (auto & x : data) {
++        x = strstr(tensor->name, "norm") != nullptr ? 1.0f : dis(rng);
++    }
++    GGML_ASSERT(tensor->type == GGML_TYPE_F32);
++    ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
++}
++
++static llama_model_ptr make_model() {
++    gguf_context_ptr meta(gguf_init_empty());
++    auto * g = meta.get();
++
++    std::vector<std::string> text = { "<unk>", "<s>", "</s>", "<0x0A>" };
++    std::vector<int32_t>     type = { LLAMA_TOKEN_TYPE_UNKNOWN, LLAMA_TOKEN_TYPE_CONTROL, LLAMA_TOKEN_TYPE_CONTROL, LLAMA_TOKEN_TYPE_BYTE };
++    for (int i = 0; i < N_LETTERS; ++i) {
++        text.push_back(std::string(1, (char) ('a' + i)));
++        type.push_back(LLAMA_TOKEN_TYPE_NORMAL);
++    }
++    std::vector<const char *> ptrs;
++    for (const auto & t : text) {
++        ptrs.push_back(t.c_str());
++    }
++    const std::vector<float> scores(text.size(), 0.0f);
++
++    gguf_set_val_str(g, "general.architecture", "llama");
++    gguf_set_val_u32(g, "llama.vocab_size", (uint32_t) text.size());
++    gguf_set_val_u32(g, "llama.context_length", 64);
++    gguf_set_val_u32(g, "llama.embedding_length", 32);
++    gguf_set_val_u32(g, "llama.block_count", 1);
++    gguf_set_val_u32(g, "llama.feed_forward_length", 32);
++    gguf_set_val_u32(g, "llama.attention.head_count", 2);
++    gguf_set_val_u32(g, "llama.rope.dimension_count", 16);
++    gguf_set_val_f32(g, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
++    gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
++    gguf_set_arr_str(g, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
++    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, type.data(), type.size());
++    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
++    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
++    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", TOK_EOG);
++    gguf_set_val_bool(g, "tokenizer.ggml.add_space_prefix", false);
++
++    ggml_backend_dev_t devs[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
++    auto params = llama_model_default_params();
++    params.devices      = devs;
++    params.n_gpu_layers = 0;
++
++    std::mt19937 rng(19);
++    return llama_model_ptr(llama_model_init_from_user(g, set_tensor, &rng, params));
++}
++
++static float uniform(std::mt19937 & rng, float a = 0.0f, float b = 1.0f) {
++    return std::uniform_real_distribution<float>(a, b)(rng);
++}
++
++// Deterministic mapping from emitted token history to a decoded position in [0, N_POS),
++// so different branches of a tree evaluate different target logits.
++static int idx_of_history(const seq_t & hist) {
++    if (hist.empty()) {
++        return 0;
++    }
++    uint32_t h = (uint32_t) hist.size() * 2654435761u;
++    for (llama_token id : hist) {
++        h ^= (uint32_t) id + 0x9e3779b9u + (h << 6) + (h >> 2);
++    }
++    return 1 + (int) (h % (uint32_t) (N_POS - 1));
++}
++
++// Verify all structural invariants of a common_draft_branch.
++static void check_branch_invariants(const common_draft_branch & b, llama_token id_root, int32_t target_nodes, bool allow_drawn) {
++    const int32_t n = (int32_t) b.tokens.size();
++    assert(n == target_nodes);
++    assert(n >= 2 && n <= common_draft_branch::MAX_NODES);
++    assert((int32_t) b.parent.size()      == n);
++    assert((int32_t) b.depth.size()       == n);
++    assert((int32_t) b.anc_mask.size()    == n);
++    assert((int32_t) b.drawn_child.size() == n);
++    assert((int32_t) b.drawn_q.size()     == n);
++
++    assert(b.tokens[0]   == id_root);
++    assert(b.parent[0]   == -1);
++    assert(b.depth[0]    == 0);
++    assert(b.anc_mask[0] == 1ull);
++
++    for (int32_t i = 1; i < n; ++i) {
++        assert(b.parent[i] >= 0 && b.parent[i] < i);
++        assert(b.depth[i] == b.depth[b.parent[i]] + 1);
++        assert(b.depth[i] >= b.depth[i - 1]);
++        if (b.depth[i] == b.depth[i - 1]) {
++            assert(b.parent[i] > b.parent[i - 1] ||
++                   (b.parent[i] == b.parent[i - 1] && b.tokens[i] > b.tokens[i - 1]));
++        }
++        const uint64_t expected_mask = b.anc_mask[b.parent[i]] | (1ull << i);
++        assert(b.anc_mask[i] == expected_mask);
++        assert((b.anc_mask[i] & 1ull) != 0);
++        assert((b.anc_mask[i] & (1ull << i)) != 0);
++        if (i < 63) {
++            assert((b.anc_mask[i] >> (i + 1)) == 0);
++        }
++    }
++
++    for (int32_t i = 0; i < n; ++i) {
++        const int32_t dc = b.drawn_child[i];
++        if (dc >= 0) {
++            assert(allow_drawn);
++            assert(dc > i && dc < n);
++            assert(b.parent[dc] == i);
++            assert(!b.drawn_q[i].empty());
++            std::set<llama_token> seen;
++            double sum_q = 0.0;
++            float  q_dc  = 0.0f;
++            for (const auto & e : b.drawn_q[i]) {
++                assert(seen.insert(e.id).second);
++                assert(e.p >= 0.0f);
++                sum_q += e.p;
++                if (e.id == b.tokens[dc]) {
++                    q_dc = e.p;
++                }
++            }
++            assert(std::fabs(sum_q - 1.0) < 1e-4);
++            assert(q_dc > 0.0f);
++        } else {
++            assert(b.drawn_q[i].empty());
++        }
++    }
++}
++
++// Compute the exact emitted distribution of common_sampler_check_draft_node(gsmpl, id_tgt, draft_id, q, grammar_first, next_u)
++// as a black box over (u_accept, u_resid) in [0, 1)^2, assuming gsmpl->cur_p is already populated.
++static prob_map integrate_check_node(
++        common_sampler * gsmpl,
++        llama_token id_tgt,
++        llama_token draft_id,
++        const dist_t & q,
++        bool grammar_first) {
++    auto call_accept = [&](float u) -> bool {
++        bool acc = false;
++        int step = 0;
++        auto next_u = [&]() -> float {
++            return step++ == 0 ? u : 0.5f;
++        };
++        common_sampler_check_draft_node(gsmpl, id_tgt, draft_id, q, grammar_first, next_u, &acc);
++        return acc;
++    };
++
++    const float u_hi = std::nextafter(1.0f, 0.0f);
++    double p_accept = 0.0;
++    if (!call_accept(0.0f)) {
++        p_accept = 0.0;
++    } else if (call_accept(u_hi)) {
++        p_accept = 1.0;
++    } else {
++        double lo = 0.0;
++        double hi = 1.0;
++        for (int it = 0; it < 40; ++it) {
++            const double mid = 0.5 * (lo + hi);
++            if (call_accept((float) mid)) {
++                lo = mid;
++            } else {
++                hi = mid;
++            }
++        }
++        p_accept = 0.5 * (lo + hi);
++    }
++
++    prob_map out;
++    if (p_accept > 0.0) {
++        out[draft_id] += p_accept;
++    }
++
++    const double p_reject = 1.0 - p_accept;
++    if (p_reject > 0.0) {
++        auto call_resid = [&](float u_r) -> llama_token {
++            bool acc = false;
++            int step = 0;
++            auto next_u = [&]() -> float {
++                return step++ == 0 ? u_hi : u_r;
++            };
++            const llama_token id = common_sampler_check_draft_node(gsmpl, id_tgt, draft_id, q, grammar_first, next_u, &acc);
++            assert(!acc);
++            return id;
++        };
++
++        double lo = 0.0;
++        int guard = 0;
++        while (lo < 1.0 && ++guard < 256) {
++            const float lo_f = (float) lo;
++            if (lo_f >= 1.0f) {
++                break;
++            }
++            const llama_token tok = call_resid(lo_f);
++            if (call_resid(u_hi) == tok) {
++                out[tok] += p_reject * (1.0 - lo);
++                break;
++            }
++            double l = lo;
++            double r = 1.0;
++            for (int it = 0; it < 40; ++it) {
++                const double mid = 0.5 * (l + r);
++                const float mid_f = (float) mid;
++                if (mid_f >= 1.0f) {
++                    r = mid;
++                    continue;
++                }
++                if (call_resid(mid_f) == tok) {
++                    l = mid;
++                } else {
++                    r = mid;
++                }
++            }
++            double hi = 0.5 * (l + r);
++            out[tok] += p_reject * (hi - lo);
++            float next_f = (float) hi;
++            while (next_f < 1.0f && call_resid(next_f) == tok) {
++                next_f = std::nextafter(next_f, 2.0f);
++            }
++            lo = (double) next_f;
++        }
++        assert(guard < 256);
++    }
++
++    return out;
++}
++
++static bool same_cur_p(const llama_token_data_array * a, const dist_t & b) {
++    if (a->size != b.size()) {
++        return false;
++    }
++    for (size_t i = 0; i < b.size(); ++i) {
++        if (a->data[i].id != b[i].id || std::fabs(a->data[i].p - b[i].p) > 1e-6f) {
++            return false;
++        }
++    }
++    return true;
++}
++
++struct fixture {
++    llama_model   * model;
++    llama_context * ctx;
++
++    // Build a sampler initialized with sampling + accepted history.
++    common_sampler_ptr make_sampler(common_params_sampling sampling, const seq_t & hist, uint32_t seed) const {
++        sampling.seed = seed;
++        common_sampler_ptr smpl(common_sampler_init(model, sampling));
++        for (llama_token id : hist) {
++            common_sampler_accept(smpl.get(), id, true);
++        }
++        return smpl;
++    }
++
++    // Exact serial emission distribution at idx after history hist.
++    prob_map exact_target_dist(const common_params_sampling & sampling, const seq_t & hist, int idx, bool grammar_first) const {
++        prob_map out;
++        const bool has_grmr = !sampling.grammar.empty();
++        if (!has_grmr || grammar_first) {
++            auto smpl = make_sampler(sampling, hist, 100);
++            common_sampler_sample(smpl.get(), ctx, idx, grammar_first);
++            const auto * cur = common_sampler_get_candidates(smpl.get(), true);
++            for (size_t k = 0; k < cur->size; ++k) {
++                if (cur->data[k].p > 0.0f) {
++                    out[cur->data[k].id] += cur->data[k].p;
++                }
++            }
++            return out;
++        }
++
++        // !grammar_first with grammar: mixture of Path 1 (prob P_valid) and Path 2 (prob 1 - P_valid)
++        common_params_sampling no_grmr = sampling;
++        no_grmr.grammar = common_grammar();
++        auto s1 = make_sampler(no_grmr, hist, 100);
++        common_sampler_sample(s1.get(), ctx, idx, false);
++        const auto * cur1 = common_sampler_get_candidates(s1.get(), true);
++
++        common_params_sampling grmr_only = sampling;
++        grmr_only.top_k = 0;
++        grmr_only.top_p = 1.0f;
++        grmr_only.min_p = 0.0f;
++        auto sg = make_sampler(grmr_only, hist, 100);
++        common_sampler_sample(sg.get(), ctx, idx, true);
++        const auto * curg = common_sampler_get_candidates(sg.get(), true);
++        std::set<llama_token> valid;
++        for (size_t k = 0; k < curg->size; ++k) {
++            if (curg->data[k].p > 0.0f) {
++                valid.insert(curg->data[k].id);
++            }
++        }
++
++        double p_valid = 0.0;
++        for (size_t k = 0; k < cur1->size; ++k) {
++            if (cur1->data[k].p > 0.0f && valid.count(cur1->data[k].id)) {
++                p_valid += cur1->data[k].p;
++                out[cur1->data[k].id] += cur1->data[k].p;
++            }
++        }
++
++        const double p_resamp = 1.0 - p_valid;
++        if (p_resamp > 0.0) {
++            auto s2 = make_sampler(sampling, hist, 100);
++            common_sampler_sample(s2.get(), ctx, idx, true);
++            const auto * cur2 = common_sampler_get_candidates(s2.get(), true);
++            for (size_t k = 0; k < cur2->size; ++k) {
++                if (cur2->data[k].p > 0.0f) {
++                    out[cur2->data[k].id] += p_resamp * cur2->data[k].p;
++                }
++            }
++        }
++        return out;
++    }
++
++    // Exact emitted distribution at a drawn node via the real common_sampler_check_draft_node.
++    prob_map exact_drawn_node_dist(
++            const common_params_sampling & sampling,
++            const seq_t & hist,
++            int idx,
++            llama_token draft_id,
++            const dist_t & q,
++            bool grammar_first) const {
++        const bool has_grmr = !sampling.grammar.empty();
++        if (!has_grmr || grammar_first) {
++            auto smpl = make_sampler(sampling, hist, 200);
++            const llama_token id_tgt = common_sampler_sample(smpl.get(), ctx, idx, grammar_first);
++            return integrate_check_node(smpl.get(), id_tgt, draft_id, q, grammar_first);
++        }
++
++        // !grammar_first with grammar: separate Path 1 (unmasked cur_p) and Path 2 (grammar-first cur_p)
++        common_params_sampling no_grmr = sampling;
++        no_grmr.grammar = common_grammar();
++        auto s1 = make_sampler(no_grmr, hist, 200);
++        common_sampler_sample(s1.get(), ctx, idx, false);
++        const auto * cur1_ptr = common_sampler_get_candidates(s1.get(), true);
++        dist_t p1(cur1_ptr->data, cur1_ptr->data + cur1_ptr->size);
++
++        common_params_sampling grmr_only = sampling;
++        grmr_only.top_k = 0;
++        grmr_only.top_p = 1.0f;
++        grmr_only.min_p = 0.0f;
++        auto sg = make_sampler(grmr_only, hist, 200);
++        common_sampler_sample(sg.get(), ctx, idx, true);
++        const auto * curg = common_sampler_get_candidates(sg.get(), true);
++        std::set<llama_token> valid;
++        for (size_t k = 0; k < curg->size; ++k) {
++            if (curg->data[k].p > 0.0f) {
++                valid.insert(curg->data[k].id);
++            }
++        }
++
++        double p_valid = 0.0;
++        for (const auto & e : p1) {
++            if (e.p > 0.0f && valid.count(e.id)) {
++                p_valid += e.p;
++            }
++        }
++
++        prob_map out;
++        if (p_valid > 1e-6) {
++            // Find a seed where common_sampler_sample(..., false) takes Path 1 (cur_p == p1)
++            bool found = false;
++            for (uint32_t seed = 300; seed < 50000; ++seed) {
++                auto smpl = make_sampler(sampling, hist, seed);
++                const llama_token id_tgt = common_sampler_sample(smpl.get(), ctx, idx, false);
++                const auto * cur = common_sampler_get_candidates(smpl.get(), true);
++                if (same_cur_p(cur, p1)) {
++                    const prob_map sub = integrate_check_node(smpl.get(), id_tgt, draft_id, q, false);
++                    for (const auto & [tok, pr] : sub) {
++                        out[tok] += p_valid * pr;
++                    }
++                    found = true;
++                    break;
++                }
++            }
++            assert(found);
++        }
++
++        const double p_resamp = 1.0 - p_valid;
++        if (p_resamp > 1e-9) {
++            auto smpl2 = make_sampler(sampling, hist, 201);
++            const llama_token id_tgt2 = common_sampler_sample(smpl2.get(), ctx, idx, true);
++            const prob_map sub2 = integrate_check_node(smpl2.get(), id_tgt2, draft_id, q, false);
++            for (const auto & [tok, pr] : sub2) {
++                out[tok] += p_resamp * pr;
++            }
++        }
++
++        return out;
++    }
++
++    // Exact serial sequence distribution of length up to max_len (stopping immediately on TOK_EOG).
++    void enum_serial(
++            const common_params_sampling & sampling,
++            bool grammar_first,
++            size_t max_len,
++            seq_t & hist,
++            double weight,
++            seq_probs & out) const {
++        if (hist.size() == max_len || (!hist.empty() && hist.back() == TOK_EOG)) {
++            out[hist] += weight;
++            return;
++        }
++        const int idx = idx_of_history(hist);
++        const prob_map dist = exact_target_dist(sampling, hist, idx, grammar_first);
++        for (const auto & [tok, pr] : dist) {
++            if (pr <= 0.0) {
++                continue;
++            }
++            hist.push_back(tok);
++            enum_serial(sampling, grammar_first, max_len, hist, weight * pr, out);
++            hist.pop_back();
++        }
++    }
++
++    // Exact branch verification sequence distribution for one fixed tree T, followed by exact serial
++    // completion up to max_len (stopping immediately on TOK_EOG).
++    void enum_branch_tree(
++            const common_params_sampling & sampling,
++            bool grammar_first,
++            const common_draft_branch & branch,
++            const std::vector<int> & idxs,
++            size_t max_len,
++            int32_t node,
++            seq_t & hist,
++            double weight,
++            seq_probs & out) const {
++        if (hist.size() == max_len || (!hist.empty() && hist.back() == TOK_EOG)) {
++            out[hist] += weight;
++            return;
++        }
++
++        prob_map dist;
++        if (branch.drawn_child[node] >= 0) {
++            const int32_t dc = branch.drawn_child[node];
++            dist = exact_drawn_node_dist(sampling, hist, idxs[node], branch.tokens[dc], branch.drawn_q[node], grammar_first);
++        } else {
++            dist = exact_target_dist(sampling, hist, idxs[node], grammar_first);
++        }
++
++        for (const auto & [tok, pr] : dist) {
++            if (pr <= 0.0) {
++                continue;
++            }
++            hist.push_back(tok);
++            if (tok == TOK_EOG) {
++                // EOG stops immediately: never follow a child matching EOG
++                out[hist] += weight * pr;
++            } else {
++                int32_t next = -1;
++                for (int32_t c = node + 1; c < (int32_t) branch.tokens.size(); ++c) {
++                    if (branch.parent[c] == node && branch.tokens[c] == tok) {
++                        next = c;
++                        break;
++                    }
++                }
++                if (next >= 0) {
++                    enum_branch_tree(sampling, grammar_first, branch, idxs, max_len, next, hist, weight * pr, out);
++                } else {
++                    enum_serial(sampling, grammar_first, max_len, hist, weight * pr, out);
++                }
++            }
++            hist.pop_back();
++        }
++    }
++};
++
++// Build idxs[node] = idx_of_history(path tokens from root's child to node).
++static std::vector<int> branch_idxs(const common_draft_branch & branch) {
++    const size_t n = branch.tokens.size();
++    std::vector<int> idxs(n, 0);
++    for (size_t i = 0; i < n; ++i) {
++        seq_t path;
++        int32_t cur = (int32_t) i;
++        while (cur > 0) {
++            path.push_back(branch.tokens[cur]);
++            cur = branch.parent[cur];
++        }
++        std::reverse(path.begin(), path.end());
++        idxs[i] = idx_of_history(path);
++    }
++    return idxs;
++}
++
++// Enumerate every possible tree produced by common_draft_branch_build_with_draw and its exact probability.
++static std::vector<std::pair<common_draft_branch, double>> enumerate_builder_trees(
++        const float * lattice, size_t stride, int32_t n_depths, int32_t top_k,
++        llama_token id_root, int32_t target_nodes, float req_temp,
++        const std::vector<common_spec_draft_temp> & temp_table,
++        bool allow_draw) {
++    std::vector<std::pair<common_draft_branch, double>> trees;
++
++    if (!allow_draw) {
++        common_draft_branch b;
++        const bool ok = common_draft_branch_build_with_draw(
++                lattice, stride, n_depths, top_k, id_root, target_nodes, req_temp, temp_table, {}, b);
++        assert(ok);
++        trees.emplace_back(std::move(b), 1.0);
++        return trees;
++    }
++
++    std::vector<std::vector<int32_t>> stack;
++    stack.emplace_back();
++
++    while (!stack.empty()) {
++        std::vector<int32_t> prefix = std::move(stack.back());
++        stack.pop_back();
++
++        std::vector<int32_t> cur_choices;
++        size_t step = 0;
++        double prob = 1.0;
++
++        auto draw_fn = [&](const dist_t & q) -> int32_t {
++            int32_t chosen = -1;
++            if (step < prefix.size()) {
++                chosen = prefix[step];
++                cur_choices.push_back(chosen);
++            } else {
++                std::vector<int32_t> valid;
++                for (int32_t k = 0; k < (int32_t) q.size(); ++k) {
++                    if (q[k].p > 0.0f) {
++                        valid.push_back(k);
++                    }
++                }
++                assert(!valid.empty());
++                chosen = valid[0];
++                for (size_t j = 1; j < valid.size(); ++j) {
++                    std::vector<int32_t> alt = cur_choices;
++                    alt.push_back(valid[j]);
++                    stack.push_back(std::move(alt));
++                }
++                cur_choices.push_back(chosen);
++            }
++            prob *= (double) q[chosen].p;
++            step++;
++            return chosen;
++        };
++
++        common_draft_branch b;
++        const bool ok = common_draft_branch_build_with_draw(
++                lattice, stride, n_depths, top_k, id_root, target_nodes, req_temp, temp_table, draw_fn, b);
++        assert(ok);
++        trees.emplace_back(std::move(b), prob);
++    }
++
++    return trees;
++}
++
++// Compute max |a[seq] - b[seq]| across all sequences in a U b.
++static double max_abs_diff(const seq_probs & a, const seq_probs & b) {
++    double dmax = 0.0;
++    for (const auto & [seq, pa] : a) {
++        const auto it = b.find(seq);
++        const double pb = it != b.end() ? it->second : 0.0;
++        dmax = std::max(dmax, std::fabs(pa - pb));
++    }
++    for (const auto & [seq, pb] : b) {
++        if (a.find(seq) == a.end()) {
++            dmax = std::max(dmax, std::fabs(pb));
++        }
++    }
++    return dmax;
++}
++
++// Generate a small random DFlash2 lattice of n_depths x top_k.
++static std::vector<float> make_small_lattice(
++        int32_t n_depths, int32_t top_k, const std::vector<llama_token> & pool,
++        bool force_eog, std::mt19937 & rng) {
++    const size_t stride = (size_t) top_k * (top_k + 1);
++    std::vector<float> lattice((size_t) n_depths * stride, 0.0f);
++
++    for (int32_t d = 0; d < n_depths; ++d) {
++        float * row = lattice.data() + (size_t) d * stride;
++        std::vector<llama_token> ids = pool;
++        std::shuffle(ids.begin(), ids.end(), rng);
++        if (force_eog) {
++            auto it = std::find(ids.begin(), ids.end(), TOK_EOG);
++            if (it != ids.end()) {
++                std::swap(ids[0], *it);
++            } else {
++                ids[0] = TOK_EOG;
++            }
++        }
++        ids.resize(top_k);
++        std::shuffle(ids.begin(), ids.end(), rng);
++        for (int32_t k = 0; k < top_k; ++k) {
++            row[k] = (float) ids[k];
++        }
++        for (int32_t a = 0; a < top_k; ++a) {
++            for (int32_t k = 0; k < top_k; ++k) {
++                row[top_k + a * top_k + k] = uniform(rng, -2.5f, 2.5f);
++            }
++        }
++    }
++    return lattice;
++}
++
++// Verify runtime common_sampler_verify_branch invariants (keep_mask, path_nodes, EOG stop).
++static void check_verify_runtime(
++        const fixture & f,
++        const common_params_sampling & sampling,
++        const common_draft_branch & branch,
++        const std::vector<int> & idxs,
++        bool grammar_first,
++        int n_runs) {
++    for (int r = 0; r < n_runs; ++r) {
++        auto smpl = f.make_sampler(sampling, {}, 5000 + r);
++        uint64_t keep_mask = 0;
++        std::vector<int32_t> path_nodes;
++        const seq_t res = common_sampler_verify_branch(smpl.get(), f.ctx, idxs, branch, keep_mask, path_nodes, grammar_first);
++
++        assert(!res.empty());
++        assert(__builtin_popcountll(keep_mask) == (int) res.size());
++        assert(path_nodes.size() == res.size());
++        assert(path_nodes[0] == 0);
++
++        uint64_t expected_mask = 0;
++        for (size_t j = 0; j < path_nodes.size(); ++j) {
++            const int32_t node = path_nodes[j];
++            assert(node >= 0 && node < (int32_t) branch.tokens.size());
++            expected_mask |= (1ull << node);
++            if (j > 0) {
++                assert(branch.parent[node] == path_nodes[j - 1]);
++                assert(branch.tokens[node] == res[j - 1]);
++            }
++            if (res[j] == TOK_EOG) {
++                assert(j + 1 == res.size()); // 0 post-EOG tokens
++                assert(!sampling.ignore_eos);
++            }
++        }
++        assert(keep_mask == expected_mask);
++        if (res.back() != TOK_EOG) {
++            const int32_t last_node = path_nodes.back();
++            for (int32_t c = last_node + 1; c < (int32_t) branch.tokens.size(); ++c) {
++                assert(!(branch.parent[c] == last_node && branch.tokens[c] == res.back()));
++            }
++        }
++    }
++}
++
++static const char * TABLES[] = { "", "default", "1:0.7@3.5", "1:0.8@1.5;2:0.5@1.0", "1:1@1e-30" };
++
++static void test_exact_sum(const fixture & f) {
++    const int n_cases = 240;
++    std::mt19937 rng(2026);
++
++    double worst_diff  = 0.0;
++    int    total_trees = 0;
++    int    n_drawn_cases = 0;
++    int    n_fixed_cases = 0;
++    int    n_eog_internal = 0;
++    int    n_eog_leaf     = 0;
++
++    for (int ci = 0; ci < n_cases; ++ci) {
++        common_params_sampling s;
++        s.temp  = 1.0f;
++        s.top_k = 0;
++        s.top_p = 1.0f;
++        s.min_p = 0.0f;
++
++        // 4 active letters + TOK_EOG (5 active tokens) so exact recursion stays fast and rich
++        std::vector<llama_token> letters_all(N_LETTERS);
++        std::iota(letters_all.begin(), letters_all.end(), TOK_A);
++        std::shuffle(letters_all.begin(), letters_all.end(), rng);
++        std::vector<llama_token> active(letters_all.begin(), letters_all.begin() + 4);
++        active.push_back(TOK_EOG);
++
++        const int kind = ci % 8;
++        // 0: plain fixed, 1: plain drawn, 2: top-k drawn, 3: top-p+min-p drawn,
++        // 4: heavy EOG drawn, 5: grammar_first=true drawn, 6: grammar_first=false drawn, 7: ignored EOG drawn
++        const bool allow_draw    = (kind != 0);
++        const bool grammar_first = (kind == 5);
++        const bool use_grammar   = (kind == 5 || kind == 6);
++        const bool heavy_eog     = (kind == 4);
++        const bool ignore_eog    = (kind == 7);
++
++        for (llama_token id = 0; id < TOK_A + N_LETTERS; ++id) {
++            const bool keep = std::find(active.begin(), active.end(), id) != active.end();
++            float bias = keep ? uniform(rng, -1.5f, 1.5f) : -INFINITY;
++            if (id == TOK_EOG && heavy_eog) {
++                bias = 1.8f;
++            }
++            if (id == TOK_EOG && ignore_eog) {
++                bias = -INFINITY;
++            }
++            s.logit_bias.push_back({ id, bias });
++        }
++
++        if (kind == 2) {
++            s.top_k = 3;
++        } else if (kind == 3) {
++            s.top_p = 0.85f;
++            s.min_p = 0.10f;
++        } else if (ignore_eog) {
++            s.ignore_eos = true;
++        } else if (use_grammar) {
++            // Grammar allows letters[0..1] first, then dependent choices or EOG
++            const char c0 = (char) ('a' + (active[0] - TOK_A));
++            const char c1 = (char) ('a' + (active[1] - TOK_A));
++            const char c2 = (char) ('a' + (active[2] - TOK_A));
++            const char c3 = (char) ('a' + (active[3] - TOK_A));
++            std::string g = std::string("root ::= [") + c0 + c1 + "] rest\n"
++                          + "rest ::= \"" + c1 + "\" | [" + c2 + c3 + "] rest | \"" + c0 + "\"";
++            s.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, g);
++            if (kind == 6) {
++                s.top_k = 4;
++                s.top_p = 0.92f;
++            }
++        }
++
++        const int32_t n_depths     = 2 + (ci / 8) % 2;    // 2 or 3 (depth <= 3)
++        const int32_t top_k        = 3;                   // 3^3 = 27 max draw combinations per case
++        const int32_t target_nodes = 4 + (ci / 8) % 3;    // 4, 5, or 6 nodes
++        const size_t  stride       = (size_t) top_k * (top_k + 1);
++
++        const auto lattice = make_small_lattice(n_depths, top_k, active, heavy_eog || (ci % 3 == 0), rng);
++        const char * ttxt  = TABLES[(ci / 8) % 5];
++        const auto   table = *ttxt ? common_speculative_parse_temp_table(ttxt) : std::vector<common_spec_draft_temp>();
++
++        const auto trees = enumerate_builder_trees(
++                lattice.data(), stride, n_depths, top_k, active[0], target_nodes, s.temp, table, allow_draw);
++
++        double sum_tree_p = 0.0;
++        for (const auto & [b, tp] : trees) {
++            check_branch_invariants(b, active[0], target_nodes, allow_draw);
++            sum_tree_p += tp;
++            for (int32_t i = 1; i < (int32_t) b.tokens.size(); ++i) {
++                if (b.tokens[i] == TOK_EOG) {
++                    bool has_child = false;
++                    for (int32_t c = i + 1; c < (int32_t) b.tokens.size(); ++c) {
++                        if (b.parent[c] == i) {
++                            has_child = true;
++                            break;
++                        }
++                    }
++                    if (has_child) {
++                        n_eog_internal++;
++                    } else {
++                        n_eog_leaf++;
++                    }
++                }
++            }
++        }
++        assert(std::fabs(sum_tree_p - 1.0) < 1e-4);
++
++        const size_t max_len = (size_t) n_depths + 1;
++
++        seq_probs p_serial;
++        {
++            seq_t hist;
++            f.enum_serial(s, grammar_first, max_len, hist, 1.0, p_serial);
++        }
++
++        seq_probs p_branch;
++        for (size_t ti = 0; ti < trees.size(); ++ti) {
++            const auto & [b, tp] = trees[ti];
++            const auto idxs = branch_idxs(b);
++            seq_t hist;
++            f.enum_branch_tree(s, grammar_first, b, idxs, max_len, 0, hist, tp, p_branch);
++            if (ti < 4) {
++                check_verify_runtime(f, s, b, idxs, grammar_first, 3);
++            }
++        }
++
++        // Verify 0 post-EOG tokens in every sequence with positive probability
++        for (const auto & [seq, pr] : p_branch) {
++            if (pr > 0.0) {
++                const auto eog = std::find(seq.begin(), seq.end(), TOK_EOG);
++                assert(eog == seq.end() || eog + 1 == seq.end());
++            }
++        }
++
++        double sum_s = 0.0;
++        double sum_b = 0.0;
++        for (const auto & [seq, pr] : p_serial) { sum_s += pr; }
++        for (const auto & [seq, pr] : p_branch) { sum_b += pr; }
++        assert(std::fabs(sum_s - 1.0) < 1e-4);
++        assert(std::fabs(sum_b - 1.0) < 1e-4);
++
++        const double diff = max_abs_diff(p_branch, p_serial);
++        if (diff >= 1e-5) {
++            printf("EXACT-SUM FAILED case %d (kind=%d, depths=%d, nodes=%d, trees=%zu): max diff = %.3e\n",
++                   ci, kind, n_depths, target_nodes, trees.size(), diff);
++            assert(diff < 1e-5);
++        }
++        worst_diff = std::max(worst_diff, diff);
++        total_trees += (int) trees.size();
++        if (allow_draw) { n_drawn_cases++; } else { n_fixed_cases++; }
++    }
++
++    assert(n_eog_internal > 0 && n_eog_leaf > 0);
++    printf("exact-sum: %d cases (%d drawn, %d fixed, %d total trees, %d internal-EOG / %d leaf-EOG nodes), max |P_branch - P_serial| = %.3e (< 1e-5), ok\n",
++           n_cases, n_drawn_cases, n_fixed_cases, total_trees, n_eog_internal, n_eog_leaf, worst_diff);
++
++    // Negative controls on exact-sum
++    {
++        common_params_sampling s;
++        s.temp = 1.0f;
++        std::vector<llama_token> active = { TOK_A + 0, TOK_A + 1, TOK_A + 2, TOK_A + 3 };
++        for (llama_token id = 0; id < TOK_A + N_LETTERS; ++id) {
++            const bool keep = std::find(active.begin(), active.end(), id) != active.end();
++            s.logit_bias.push_back({ id, keep ? (id == TOK_A ? 0.6f : 0.0f) : -INFINITY });
++        }
++
++        const int32_t n_depths = 2;
++        const int32_t top_k = 3;
++        const int32_t target_nodes = 4;
++        const size_t  stride = (size_t) top_k * (top_k + 1);
++        std::vector<float> lattice((size_t) n_depths * stride, 0.0f);
++        for (int32_t d = 0; d < n_depths; ++d) {
++            float * row = lattice.data() + (size_t) d * stride;
++            row[0] = (float) (TOK_A + 0);
++            row[1] = (float) (TOK_A + 1);
++            row[2] = (float) (TOK_A + 2);
++            for (int32_t a = 0; a < top_k; ++a) {
++                row[top_k + a * top_k + 0] = 1.5f;
++                row[top_k + a * top_k + 1] = 0.0f;
++                row[top_k + a * top_k + 2] = -0.8f;
++            }
++        }
++
++        const auto trees = enumerate_builder_trees(
++                lattice.data(), stride, n_depths, top_k, TOK_A, target_nodes, s.temp, {}, true);
++
++        seq_probs p_serial;
++        {
++            seq_t hist;
++            f.enum_serial(s, false, (size_t) n_depths + 1, hist, 1.0, p_serial);
++        }
++
++        // Control 1: wrong q (tell verifier uniform q when root was drawn from peaked q)
++        {
++            seq_probs p_bad;
++            for (const auto & [orig, tp] : trees) {
++                common_draft_branch b = orig;
++                assert(b.drawn_child[0] >= 0);
++                for (auto & e : b.drawn_q[0]) {
++                    e.p = 1.0f / (float) b.drawn_q[0].size();
++                }
++                const auto idxs = branch_idxs(b);
++                seq_t hist;
++                f.enum_branch_tree(s, false, b, idxs, (size_t) n_depths + 1, 0, hist, tp, p_bad);
++            }
++            const double diff = max_abs_diff(p_bad, p_serial);
++            printf("exact-sum negative control (wrong q): max diff = %.4f (must be > 0.02), ok\n", diff);
++            assert(diff > 0.02);
++        }
++
++        // Control 2: draw dropped after seeing it (drop root's drawn_child if it was not argmax)
++        {
++            seq_probs p_bad;
++            for (const auto & [orig, tp] : trees) {
++                common_draft_branch b = orig;
++                assert(b.drawn_child[0] >= 0);
++                if (b.tokens[b.drawn_child[0]] != TOK_A + 0) {
++                    b.drawn_child[0] = -1;
++                    b.drawn_q[0].clear();
++                }
++                const auto idxs = branch_idxs(b);
++                seq_t hist;
++                f.enum_branch_tree(s, false, b, idxs, (size_t) n_depths + 1, 0, hist, tp, p_bad);
++            }
++            const double diff = max_abs_diff(p_bad, p_serial);
++            printf("exact-sum negative control (draw dropped after seeing it): max diff = %.4f (must be > 0.02), ok\n", diff);
++            assert(diff > 0.02);
++        }
++    }
++
++    // Degenerate lattice fallback: < target_nodes unique nodes returns false and clears out
++    {
++        const int32_t top_k = 4;
++        const size_t  stride = (size_t) top_k * (top_k + 1);
++        std::vector<float> degen(stride, 0.0f);
++        // All 4 candidates have the same token id -> only 1 distinct child (2 total nodes < 4)
++        for (int32_t k = 0; k < top_k; ++k) {
++            degen[k] = (float) TOK_A;
++        }
++        common_draft_branch b;
++        b.tokens = { TOK_A, TOK_A + 1 };
++        std::mt19937 r2(1);
++        const bool ok = common_draft_branch_build(degen.data(), stride, 1, top_k, TOK_A, 4, 1.0f, {}, &r2, b);
++        assert(!ok && b.tokens.empty() && b.empty());
++        printf("degenerate lattice fallback: ok\n");
++    }
++}
++
++// Two-sample Wilson-Hilferty chi-square z-score (same statistic as test-spec-draft-rejection)
++static double compare_counts(const std::map<seq_t, std::pair<int, int>> & counts) {
++    double chi2   = 0.0;
++    int    df     = -1;
++    double rest_a = 0.0;
++    double rest_b = 0.0;
++    auto add = [&](double a, double b) {
++        chi2 += (a - b) * (a - b) / (a + b);
++        df++;
++    };
++    for (const auto & [seq, n] : counts) {
++        if (n.first + n.second >= 20) {
++            add(n.first, n.second);
++        } else {
++            rest_a += n.first;
++            rest_b += n.second;
++        }
++    }
++    if (rest_a + rest_b >= 20) {
++        add(rest_a, rest_b);
++    }
++    if (df < 1) {
++        return 0.0;
++    }
++    const double v = 2.0 / (9.0 * df);
++    return (std::cbrt(chi2 / df) - (1.0 - v)) / std::sqrt(v);
++}
++
++struct mc_case {
++    std::string            name;
++    common_params_sampling sampling;
++    int32_t                n_depths      = 3;
++    int32_t                top_k         = 8;
++    int32_t                target_nodes  = 8;
++    bool                   allow_draw    = true;
++    bool                   grammar_first = false;
++    std::string            temp_table;
++    std::vector<float>     lattice;
++    llama_token            id_root       = TOK_A;
++
++    // optional corruption for negative controls
++    std::function<void(common_draft_branch &)> corrupt;
++};
++
++static double run_mc_case(const fixture & f, const mc_case & c, int n_trials, double & avg_len, int & n_after_eog) {
++    const size_t stride  = (size_t) c.top_k * (c.top_k + 1);
++    const size_t max_len = (size_t) c.n_depths + 1;
++    const auto   table   = c.temp_table.empty() ? std::vector<common_spec_draft_temp>() : common_speculative_parse_temp_table(c.temp_table);
++    const bool   has_grmr = !c.sampling.grammar.empty();
++
++    std::map<seq_t, std::pair<int, int>> counts;
++    std::mt19937 rng_draft(7777);
++
++    // For stateless samplers (no grammar, no penalties), keep two persistent samplers across trials.
++    // For grammar samplers, re-init each trial so grammar state resets cleanly.
++    common_params_sampling s_ser = c.sampling;
++    common_params_sampling s_br  = c.sampling;
++    s_ser.seed = 100001;
++    s_br.seed  = 200002;
++    common_sampler_ptr smpl_ser_persist = has_grmr ? nullptr : common_sampler_ptr(common_sampler_init(f.model, s_ser));
++    common_sampler_ptr smpl_br_persist  = has_grmr ? nullptr : common_sampler_ptr(common_sampler_init(f.model, s_br));
++
++    auto complete_serial = [&](common_sampler * smpl, seq_t & seq) {
++        while (seq.size() < max_len && (seq.empty() || seq.back() != TOK_EOG)) {
++            const llama_token id = common_sampler_sample(smpl, f.ctx, idx_of_history(seq), c.grammar_first);
++            common_sampler_accept(smpl, id, true);
++            seq.push_back(id);
++        }
++    };
++
++    avg_len     = 0.0;
++    n_after_eog = 0;
++
++    common_draft_branch fixed_branch;
++    std::vector<int>    fixed_idxs;
++    if (!c.allow_draw && !c.corrupt) {
++        const bool ok = common_draft_branch_build(
++                c.lattice.data(), stride, c.n_depths, c.top_k, c.id_root, c.target_nodes, c.sampling.temp, table, nullptr, fixed_branch);
++        assert(ok);
++        fixed_idxs = branch_idxs(fixed_branch);
++    }
++
++    for (int t = 0; t < n_trials; ++t) {
++        // Arm 1: serial target alone
++        {
++            common_sampler_ptr tmp;
++            common_sampler * smpl = smpl_ser_persist.get();
++            if (has_grmr) {
++                s_ser.seed = 100000 + 2 * t;
++                tmp.reset(common_sampler_init(f.model, s_ser));
++                smpl = tmp.get();
++            }
++            seq_t seq;
++            complete_serial(smpl, seq);
++            counts[seq].first++;
++        }
++
++        // Arm 2: branch build + branch verify + serial completion
++        {
++            common_sampler_ptr tmp;
++            common_sampler * smpl = smpl_br_persist.get();
++            if (has_grmr) {
++                s_br.seed = 100001 + 2 * t;
++                tmp.reset(common_sampler_init(f.model, s_br));
++                smpl = tmp.get();
++            }
++
++            common_draft_branch local_branch;
++            std::vector<int>    local_idxs;
++            const common_draft_branch * bp = &fixed_branch;
++            const std::vector<int>    * ip = &fixed_idxs;
++
++            if (c.allow_draw || c.corrupt) {
++                const bool ok = common_draft_branch_build(
++                        c.lattice.data(), stride, c.n_depths, c.top_k, c.id_root, c.target_nodes,
++                        c.sampling.temp, table, c.allow_draw ? &rng_draft : nullptr, local_branch);
++                assert(ok);
++                if (c.corrupt) {
++                    c.corrupt(local_branch);
++                }
++                local_idxs = branch_idxs(local_branch);
++                bp = &local_branch;
++                ip = &local_idxs;
++            }
++
++            uint64_t keep_mask = 0;
++            std::vector<int32_t> path_nodes;
++            seq_t seq = common_sampler_verify_branch(smpl, f.ctx, *ip, *bp, keep_mask, path_nodes, c.grammar_first);
++
++            assert(__builtin_popcountll(keep_mask) == (int) seq.size());
++            assert(path_nodes.size() == seq.size());
++            avg_len += (double) seq.size() / n_trials;
++
++            const auto eog = std::find(seq.begin(), seq.end(), TOK_EOG);
++            if (eog != seq.end()) {
++                const size_t pos = (size_t) (eog - seq.begin());
++                if (pos + 1 < seq.size() || c.sampling.ignore_eos) {
++                    n_after_eog++;
++                }
++                seq.erase(eog + 1, seq.end());
++            }
++            complete_serial(smpl, seq);
++            counts[seq].second++;
++        }
++    }
++
++    return compare_counts(counts);
++}
++
++static void test_monte_carlo(const fixture & f, int n_trials) {
++    std::mt19937 rng(9001);
++
++    auto make_case = [&](const std::string & name, int32_t n_depths, int32_t top_k, int32_t target_nodes,
++                         bool allow_draw, bool grammar_first, const std::string & temp_table,
++                         const std::function<void(common_params_sampling &, const std::vector<llama_token> &)> & cfg,
++                         bool force_eog = false) {
++        mc_case c;
++        c.name          = name;
++        c.n_depths      = n_depths;
++        c.top_k         = top_k;
++        c.target_nodes  = target_nodes;
++        c.allow_draw    = allow_draw;
++        c.grammar_first = grammar_first;
++        c.temp_table    = temp_table;
++        c.sampling.temp  = 1.0f;
++        c.sampling.top_k = 0;
++        c.sampling.top_p = 1.0f;
++        c.sampling.min_p = 0.0f;
++
++        std::vector<llama_token> letters(N_LETTERS);
++        std::iota(letters.begin(), letters.end(), TOK_A);
++        std::shuffle(letters.begin(), letters.end(), rng);
++        std::vector<llama_token> active(letters.begin(), letters.begin() + 5);
++        active.push_back(TOK_EOG);
++
++        for (llama_token id = 0; id < TOK_A + N_LETTERS; ++id) {
++            const bool keep = std::find(active.begin(), active.end(), id) != active.end();
++            c.sampling.logit_bias.push_back({ id, keep ? uniform(rng, -1.5f, 1.5f) : -INFINITY });
++        }
++
++        cfg(c.sampling, active);
++        c.id_root = active[0];
++
++        // Build lattice pool of size >= top_k containing active tokens + extra letters,
++        // with scores correlated to target log-probs so multi-depth paths and backups are heavily exercised
++        std::vector<llama_token> pool = active;
++        for (int i = 5; (int) pool.size() < top_k && i < N_LETTERS; ++i) {
++            pool.push_back(letters[i]);
++        }
++        const size_t stride = (size_t) top_k * (top_k + 1);
++        c.lattice.assign((size_t) n_depths * stride, 0.0f);
++        const prob_map p0 = f.exact_target_dist(c.sampling, {}, 0, grammar_first);
++        for (int32_t d = 0; d < n_depths; ++d) {
++            float * row = c.lattice.data() + (size_t) d * stride;
++            std::vector<llama_token> ids = pool;
++            std::shuffle(ids.begin(), ids.end(), rng);
++            if (force_eog) {
++                auto it = std::find(ids.begin(), ids.end(), TOK_EOG);
++                if (it != ids.end()) {
++                    std::swap(ids[0], *it);
++                }
++            }
++            ids.resize(top_k);
++            std::shuffle(ids.begin(), ids.end(), rng);
++            for (int32_t k = 0; k < top_k; ++k) {
++                row[k] = (float) ids[k];
++            }
++            for (int32_t a = 0; a < top_k; ++a) {
++                const bool valid_pred = (d > 0) && (ids[a] != TOK_EOG) && (p0.find(ids[a]) != p0.end());
++                const prob_map pd = valid_pred
++                        ? f.exact_target_dist(c.sampling, { ids[a] }, idx_of_history({ ids[a] }), grammar_first)
++                        : p0;
++                for (int32_t k = 0; k < top_k; ++k) {
++                    const auto it = pd.find(ids[k]);
++                    const float base = (it != pd.end() && it->second > 1e-4) ? std::log((float) it->second) : -4.5f;
++                    row[top_k + a * top_k + k] = base + uniform(rng, -0.8f, 0.8f);
++                }
++            }
++        }
++        return c;
++    };
++
++    std::vector<mc_case> cases;
++    cases.push_back(make_case("plain_drawn_8r", 3, 8, 8, true, false, "", [](auto &, const auto &) {}));
++    cases.push_back(make_case("plain_drawn_16r_default_tbl", 4, 16, 16, true, false, "default", [](auto &, const auto &) {}));
++    cases.push_back(make_case("fixed_only_8r", 3, 8, 8, false, false, "", [](auto &, const auto &) {}));
++    cases.push_back(make_case("topk_drawn_8r", 3, 8, 8, true, false, "", [](auto & s, const auto &) { s.top_k = 3; }));
++    cases.push_back(make_case("topp_minp_drawn_8r", 3, 8, 8, true, false, "", [](auto & s, const auto &) { s.top_p = 0.85f; s.min_p = 0.10f; }));
++    cases.push_back(make_case("filters_table_12r", 3, 8, 12, true, false, "1:0.7@3.5", [](auto & s, const auto &) { s.top_k = 4; s.top_p = 0.90f; s.min_p = 0.05f; }));
++
++    auto set_grammar = [](common_params_sampling & s, const std::vector<llama_token> & a) {
++        const char c0 = (char) ('a' + (a[0] - TOK_A));
++        const char c1 = (char) ('a' + (a[1] - TOK_A));
++        const char c2 = (char) ('a' + (a[2] - TOK_A));
++        const char c3 = (char) ('a' + (a[3] - TOK_A));
++        const char c4 = (char) ('a' + (a[4] - TOK_A));
++        std::string g = std::string("root ::= [") + c0 + c1 + "] rest\n"
++                      + "rest ::= \"" + c1 + "\" | [" + c2 + c3 + "] rest | \"" + c4 + "\" \"" + c0 + "\"";
++        s.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, g);
++        for (auto & b : s.logit_bias) {
++            if (b.token == TOK_EOG) {
++                b.bias = std::max(b.bias, 0.2f);
++            }
++        }
++    };
++    cases.push_back(make_case("grammar_lazy_8r", 3, 8, 8, true, false, "", set_grammar, true));
++    cases.push_back(make_case("grammar_first_filters_8r", 3, 8, 8, true, true, "", [&](auto & s, const auto & a) {
++        set_grammar(s, a);
++        s.top_k = 4;
++        s.top_p = 0.90f;
++    }, true));
++    cases.push_back(make_case("grammar_lazy_filters_8r", 3, 8, 8, true, false, "", [&](auto & s, const auto & a) {
++        set_grammar(s, a);
++        s.top_k = 4;
++        s.top_p = 0.90f;
++    }, true));
++    cases.push_back(make_case("heavy_eog_8r", 3, 8, 8, true, false, "", [](auto & s, const auto &) {
++        for (auto & b : s.logit_bias) {
++            if (b.token == TOK_EOG) {
++                b.bias = 1.6f;
++            }
++        }
++    }, true));
++    cases.push_back(make_case("ignored_eog_8r", 3, 8, 8, true, false, "", [](auto & s, const auto &) {
++        s.ignore_eos = true;
++        for (auto & b : s.logit_bias) {
++            if (b.token == TOK_EOG) {
++                b.bias = -INFINITY;
++            }
++        }
++    }, true));
++    cases.push_back(make_case("temp_08_table_8r", 3, 8, 8, true, false, "1:0.8@1.5;2:0.5@1.0", [](auto & s, const auto &) {
++        s.temp = 0.8f;
++    }));
++
++    double worst_z = -INFINITY;
++    for (const auto & c : cases) {
++        double avg_len = 0.0;
++        int    n_eog   = 0;
++        const double z = run_mc_case(f, c, n_trials, avg_len, n_eog);
++        printf("mc %-28s (%dk trials): avg_emit=%.3f, z=%6.2f, post_eog=%d\n",
++               c.name.c_str(), n_trials / 1000, avg_len, z, n_eog);
++        assert(n_eog == 0);
++        assert(z < 4.0);
++        worst_z = std::max(worst_z, z);
++    }
++    printf("monte-carlo: %zu cases (%d trials/case), max z = %.2f (< 4.0), ok\n", cases.size(), n_trials, worst_z);
++
++    // Monte Carlo negative controls (must fail with z > 20)
++    auto make_ctrl_base = [&](const std::string & name) {
++        mc_case c;
++        c.name          = name;
++        c.n_depths      = 2;
++        c.top_k         = 4;
++        c.target_nodes  = 5;
++        c.allow_draw    = true;
++        c.sampling.temp = 1.0f;
++        for (llama_token id = 0; id < TOK_A + N_LETTERS; ++id) {
++            const bool keep = id >= TOK_A && id < TOK_A + 4;
++            c.sampling.logit_bias.push_back({ id, keep ? (id == TOK_A ? 0.5f : 0.0f) : -INFINITY });
++        }
++        const size_t stride = (size_t) c.top_k * (c.top_k + 1);
++        c.lattice.assign((size_t) c.n_depths * stride, 0.0f);
++        for (int32_t d = 0; d < c.n_depths; ++d) {
++            float * row = c.lattice.data() + (size_t) d * stride;
++            for (int32_t k = 0; k < c.top_k; ++k) {
++                row[k] = (float) (TOK_A + k);
++            }
++            for (int32_t a = 0; a < c.top_k; ++a) {
++                row[c.top_k + a * c.top_k + 0] = 2.0f;
++                row[c.top_k + a * c.top_k + 1] = 0.2f;
++                row[c.top_k + a * c.top_k + 2] = -0.5f;
++                row[c.top_k + a * c.top_k + 3] = -1.2f;
++            }
++        }
++        return c;
++    };
++
++    // Negative control 1: wrong q
++    {
++        mc_case c = make_ctrl_base("neg_wrong_q");
++        c.corrupt = [](common_draft_branch & b) {
++            assert(b.drawn_child[0] >= 0);
++            for (auto & e : b.drawn_q[0]) {
++                e.p = 1.0f / (float) b.drawn_q[0].size();
++            }
++        };
++        double avg_len = 0.0;
++        int    n_eog   = 0;
++        const double z = run_mc_case(f, c, n_trials, avg_len, n_eog);
++        printf("mc negative control (wrong q): z = %.1f (must be > 20.0), ok\n", z);
++        assert(z > 20.0);
++    }
++
++    // Negative control 2: draw dropped after seeing it
++    {
++        mc_case c = make_ctrl_base("neg_drop_draw");
++        c.corrupt = [](common_draft_branch & b) {
++            assert(b.drawn_child[0] >= 0);
++            if (b.tokens[b.drawn_child[0]] != TOK_A + 0) {
++                b.drawn_child[0] = -1;
++                b.drawn_q[0].clear();
++            }
++        };
++        double avg_len = 0.0;
++        int    n_eog   = 0;
++        const double z = run_mc_case(f, c, n_trials, avg_len, n_eog);
++        printf("mc negative control (draw dropped after seeing it): z = %.1f (must be > 20.0), ok\n", z);
++        assert(z > 20.0);
++    }
++}
++
++// Regressions for every common_speculative_no_sampled_drafts guard (and T=0) falling back to fixed-only branch
++static void test_guards(const fixture & f) {
++    std::mt19937 rng(42);
++    std::vector<llama_token> pool;
++    for (int i = 0; i < 8; ++i) {
++        pool.push_back(TOK_A + i);
++    }
++    const int32_t n_depths = 3;
++    const int32_t top_k    = 8;
++    const size_t  stride   = (size_t) top_k * (top_k + 1);
++    const auto    lattice  = make_small_lattice(n_depths, top_k, pool, false, rng);
++
++    auto check_fallback = [&](const char * label, const std::function<void(common_params_sampling &)> & cfg,
++                              float p_min, bool tgt_ckpt, bool expect_drawn) {
++        common_params_sampling s;
++        s.temp = 1.0f;
++        cfg(s);
++
++        const char * reason = common_speculative_no_sampled_drafts(s, p_min, tgt_ckpt);
++        const bool allow_draw = (s.temp > 0.0f) && (reason == nullptr);
++        if (expect_drawn) {
++            assert(allow_draw && reason == nullptr);
++        } else {
++            assert(!allow_draw);
++        }
++
++        common_draft_branch b;
++        std::mt19937 r(123);
++        const bool ok = common_draft_branch_build(
++                lattice.data(), stride, n_depths, top_k, TOK_A, 8, s.temp, {}, allow_draw ? &r : nullptr, b);
++        assert(ok);
++        check_branch_invariants(b, TOK_A, 8, expect_drawn);
++
++        if (expect_drawn) {
++            assert(b.drawn_child[0] >= 0 && !b.drawn_q[0].empty());
++        } else {
++            for (size_t i = 0; i < b.tokens.size(); ++i) {
++                assert(b.drawn_child[i] == -1);
++                assert(b.drawn_q[i].empty());
++            }
++        }
++
++        // Also verify T=0 builds fixed-only even if a non-null rng is passed directly
++        if (s.temp <= 0.0f) {
++            common_draft_branch b_direct;
++            std::mt19937 r2(123);
++            assert(common_draft_branch_build(lattice.data(), stride, n_depths, top_k, TOK_A, 8, s.temp, {}, &r2, b_direct));
++            check_branch_invariants(b_direct, TOK_A, 8, false);
++            assert(b_direct.tokens == b.tokens && b_direct.parent == b.parent);
++        }
++
++        // Verify common_sampler_verify_branch works cleanly on the resulting branch (skip backend_sampling/infill)
++        if (!s.backend_sampling && std::find(s.samplers.begin(), s.samplers.end(), COMMON_SAMPLER_TYPE_INFILL) == s.samplers.end()) {
++            const auto idxs = branch_idxs(b);
++            check_verify_runtime(f, s, b, idxs, false, 2);
++        }
++        (void) label;
++    };
++
++    // Allowed requests -> drawn-first branch
++    check_fallback("default", [](auto &) {}, 0.0f, false, true);
++    check_fallback("std_filters_grammar", [](auto & s) {
++        s.temp = 1.0f; s.top_k = 64; s.top_p = 0.95f; s.min_p = 0.05f; s.ignore_eos = true;
++        s.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= [a-z]+");
++    }, 0.0f, false, true);
++
++    // Every disallowed guard -> fixed-only branch
++    check_fallback("temp_0",           [](auto & s) { s.temp = 0.0f; }, 0.0f, false, false);
++    check_fallback("mirostat_1",       [](auto & s) { s.mirostat = 1; }, 0.0f, false, false);
++    check_fallback("mirostat_2",       [](auto & s) { s.mirostat = 2; s.samplers.clear(); }, 0.0f, false, false);
++    check_fallback("adaptive_p",       [](auto & s) { s.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P); }, 0.0f, false, false);
++    check_fallback("xtc",              [](auto & s) { s.xtc_probability = 0.5f; s.xtc_threshold = 0.6f; }, 0.0f, false, false);
++    check_fallback("penalty_repeat",   [](auto & s) { s.penalty_last_n = 16; s.penalty_repeat = 1.2f; }, 0.0f, false, false);
++    check_fallback("penalty_freq",     [](auto & s) { s.penalty_last_n = 16; s.penalty_freq = 0.2f; }, 0.0f, false, false);
++    check_fallback("penalty_present",  [](auto & s) { s.penalty_last_n = 16; s.penalty_present = 0.5f; }, 0.0f, false, false);
++    check_fallback("dry",              [](auto & s) { s.dry_multiplier = 0.5f; }, 0.0f, false, false);
++    check_fallback("typical_p",        [](auto & s) { s.typ_p = 0.9f; }, 0.0f, false, false);
++    check_fallback("top_n_sigma",      [](auto & s) { s.top_n_sigma = 2.0f; }, 0.0f, false, false);
++    check_fallback("dynatemp",         [](auto & s) { s.dynatemp_range = 0.5f; }, 0.0f, false, false);
++    check_fallback("infill",           [](auto & s) { s.samplers = { COMMON_SAMPLER_TYPE_INFILL }; }, 0.0f, false, false);
++    check_fallback("backend_sampling", [](auto & s) { s.backend_sampling = true; }, 0.0f, false, false);
++    check_fallback("p_min",            [](auto &) {}, 0.4f, false, false);
++    check_fallback("tgt_ckpt",         [](auto &) {}, 0.0f, true,  false);
++
++    printf("guard regressions (16 fallback guards + 2 allowed): ok\n");
++}
++
++int main(int argc, char ** argv) {
++    const int n_trials = argc > 1 ? std::atoi(argv[1]) : 100000;
++
++    llama_log_set([](ggml_log_level level, const char * text, void *) {
++        if (level == GGML_LOG_LEVEL_ERROR) {
++            fputs(text, stderr);
++        }
++    }, nullptr);
++    llama_backend_init();
++    ggml_backend_load_all();
++
++    llama_model_ptr model = make_model();
++    assert(model);
++    assert(llama_vocab_is_eog(llama_model_get_vocab(model.get()), TOK_EOG));
++
++    auto cparams = llama_context_default_params();
++    cparams.n_ctx           = 64;
++    cparams.n_threads       = 1;
++    cparams.n_threads_batch = 1;
++    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
++    assert(ctx);
++
++    common_batch batch(ctx.get());
++    for (int i = 0; i < N_POS; ++i) {
++        batch.add(TOK_A + (3 * i + 1) % N_LETTERS, i, 0, true);
++    }
++    assert(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++
++    const fixture f = { model.get(), ctx.get() };
++    test_exact_sum(f);
++    test_guards(f);
++    test_monte_carlo(f, n_trials);
++
++    llama_backend_free();
++    return 0;
++}
+-- 
+2.56.1
+
