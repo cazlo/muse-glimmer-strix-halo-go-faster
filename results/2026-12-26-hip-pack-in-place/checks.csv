@@ -1,0 +1,10 @@
+check,scope,cases,passed,failed,key_metric,note
+CPU round-trip,Target + drafter GGUFs (117827840 blocks),340,340,0,"0 byte diffs","314 target (313 GPU + token_embd) + 26 drafter"
+GPU pack + readback SHA-256,All GPU Q4_K tensors in WEIGHTS buffers,339,339,0,"339/339 SHA-256 match GGUF","282 in place + 57 doubled O; 15.34 GB restored"
+Whole-model FP32 logits (INPLACE=1 vs unset),1 slot (9) + 2nd context (4) + 4 slots (9),22,22,0,"0 bit diffs (SHA-256 exact)","Rows 1, 2, 3, 16, 17, 32, 33, 512 + warmups; all GPU switches on; 1064 rebuilds"
+test-glimmer-q4k --mode inplace,INPLACE=1 and INPLACE_O=1 + forked aborts,all,all,0,"Hard Stop 1 and 2 aborts verified","Includes sync + async full-span 2D gap writes, race, row-sliced head (1/2/33 rows), graph replay epoch"
+test-glimmer-q4k-wide graph/fgraph/rgraph,INPLACE=1 + all HIP switches on,3,3,0,"3/3 ALL OK","Wide, fused, and rounded fused graphs"
+test-glimmer-q4k --expect-disabled,All switches unset,all,all,0,"0 packs, 0 dispatches","Unset matches baseline"
+HIP code object comparison,libggml-hip.so vs build without inplace,166,164,0,"164/166 identical","All three fast Q4_K kernels untouched; only 2 pack/verify/rebuild objects differ"
+Live DRAFTS=tree (1 slot),3 prompts with STATS=1,3,3,0,"inplace_total=282, packed_bytes_peak=0.77 GiB","fused=255, rounded_for_down=255, refused_oom=0"
+No-drafter single-row decode,1 slot without --model-draft (2x256 tok alt.),2,2,0,"2.36 vs 14.37 tok/s stock HIP (6.1x slower); WRN logged","Packing off 14.35 tok/s (6.1x); rebuilds 256 tensors/step (counter: 1536 rebuilds, 78.1 GB, without steps replayed from a captured graph)"

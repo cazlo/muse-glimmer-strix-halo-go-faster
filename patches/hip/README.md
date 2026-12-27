@@ -24,6 +24,9 @@ A series for llama.cpp b13489 (`b4db4ebf88c515e9d525c4065748741e0912e829`), HIP 
 | `0016-tests-fattn-gqa16.patch` | Attention FP64/timing driver and whole-model step driver | test only |
 | `0017-hip-step-column-groups.patch` | [Column groups](#column-groups-0017-to-0018): 17 to 32 columns in groups of 16 for small `Q4_K` and `BF16` products, plus opt-in `O` in the wide kernel at 17 to 32 columns | `GGML_HIP_GLIMMER_STEP_GROUPS=1`; `GGML_HIP_GLIMMER_Q4K_WIDE_O=1` with the switches of 0006 |
 | `0018-tests-step-column-groups.patch` | Bit-exact unit test for 0017, including misaligned BF16 views | test only |
+| `0019-hip-q4k-pack-in-place.patch` | [Packing weights in place](#packing-weights-in-place-0019-to-0021): reversible 142-byte in-place Q4_K packing (64 KiB aligned), row-sliced on-demand rebuild into 143 MiB scratch, host/2D restore, graph invalidation, and three hard stops | `GGML_HIP_GLIMMER_Q4K_INPLACE=1` with `GGML_HIP_GLIMMER_Q4K=1` (`_INPLACE_O=1` for `O`) |
+| `0020-server-warn-q4k-inplace-no-drafter.patch` | [Packing weights in place](#packing-weights-in-place-0019-to-0021): logs a startup warning in `llama-server` when `GGML_HIP_GLIMMER_Q4K_INPLACE=1` is set without a draft model | same |
+| `0021-tests-hip-q4k-pack-in-place.patch` | [Packing weights in place](#packing-weights-in-place-0019-to-0021): alignment place diagnostic in `test-glimmer-q4k-wide` and full in-place/rebuild/2D-gap/race/hard-stop suite in `test-glimmer-q4k` | test only |
 
 A second series, after 0001 to 0005 and **instead of** 0006 to 0014:
 
@@ -50,6 +53,7 @@ Our builds also had the three test patches named there, and 0004 and 0005. The c
 - [Fusion inside the wide kernel (0009 to 0014)](#fusion-inside-the-wide-kernel-0009-to-0014)
 - [Grouped attention (0015 to 0016)](#grouped-attention-0015-to-0016)
 - [Column groups (0017 to 0018)](#column-groups-0017-to-0018)
+- [Packing weights in place (0019 to 0021)](#packing-weights-in-place-0019-to-0021)
 - [The fusion (`fuse-glu/`)](#the-fusion-fuse-glu)
 
 # The small patch (0001)
@@ -271,6 +275,37 @@ The first fused product is logged as a warning, so that the server's log shows t
 - **Whole-model logits:** passes frozen 32-row limits with groups alone (`73` flips, mean KL `0.000446`, p99 `0.00527`) and with groups + `O` + all switches on the final build (`60` flips, mean KL `0.000414`, p99 `0.00473`).
 - **Applies:** `0017` and `0018` apply cleanly on top of `patches/hip/` `0001` to `0014` (`0017` modifies `mmq-glimmer-q4k-wide.cu` from `0006`). They need no server patches, and not `0015` or `0016`.
 - **Origin and licence:** written for these patches against b13489 inside `ggml/src/ggml-cuda/` and `tests/`, MIT (Copyright (c) 2023-2026 The ggml authors). No code was taken from other repositories.
+
+# Packing weights in place (0019 to 0021)
+
+**Off by default (`GGML_HIP_GLIMMER_Q4K_INPLACE=1`), prototype, measured on two machines (memory, alignment, short replay, and public-series checks on Gorgon Halo, Radeon 8065S, 192 GB; 25-run comparison per machine on both Radeon 8060S and 8065S).** Cuts steady GPU memory by **13.6 GiB** (`33.39` to `19.77 GiB` with `--mmproj`; `31.58` to `18.22 GiB` without) with **bit-for-bit identical FP32 logits in 22 of 22 checks**, while missing our +0.5% speed target in short replay (**+0.7% to +1.9%** total time) and running at **2.36 tok/s without a drafter (6.1x slower than stock HIP)**. Attention output `O` (57 tensors, 0.77 GiB) stays doubled by default. [Results](../../results/2026-12-26-hip-pack-in-place/README.md).
+
+## What it does
+
+- **Reversible 4-plane in-place layout (142 of 144 bytes/block):** packs each eligible uniform Q4_K weight tensor inside its own uploaded GPU slot: the existing 128-byte `qs` and 8-byte `(S, B)` planes stay identical so the three fast kernels (`0003`, `0006`, `0009`/`0011`) compile to the same machine code (`164/166` code objects unchanged), followed by two real-row-only planes holding the raw 4-byte `(d, dmin)` and 2-byte `(sc, mn)` codes.
+- **64 KiB internal alignment:** an 8-round randomized place diagnostic showed `+128 B` alignment inside a large buffer lost 1.5% to 2.1% at 16 rows while `>= 4 KiB` eliminated the loss; `64 KiB` fits all 339 tensors with zero extra memory.
+- **Verify before overwrite, pack head first:** every block of the temporary packed copy is checked on GPU against all 144 original bytes before overwriting the slot (a failing tensor stays canonical). The output head is packed first so its temporary is freed before doubled `O` copies and scratch allocate (`+0.57 GiB` peak above steady during first-request pack).
+- **On-demand row-sliced rebuild:** 1- and 2-row products and refused stock fallbacks rebuild canonical Q4_K bytes into a per-context scratch buffer (up to 143 MiB; halves down to one row on OOM) on the same stream, using row slicing for tensors larger than the scratch (e.g. the 756.5 MiB output head).
+- **Three hard stops and full lifecycle safety:**
+  1. **Hard Stop 1 (graph prepare, Pass 2.5):** aborts if any non-`MUL_MAT`, non-`src[0]`, view, or mismatched-key read overlaps an in-place packed range.
+  2. **Hard Stop 2 (stock kernel entry):** asserts in `mmvq`, `mmq`, `mmq-few`, `cublas`, `getrows`, and `convert` abort even if Hard Stop 1 is bypassed.
+  3. **Hard Stop 3 (buffer/async host paths):** restores canonical bytes before host reads/copies and partial or strided-2D writes with gaps (`stride_tensor != size`, sync and async), drops entries on full overwrite/clear/free, and bumps the device graph epoch so captured HIP graphs recapture cleanly.
+- **Attention output `O` stays doubled (`0.77 GiB`):** `4,096 x 6,656` (52 target + 5 drafter = 57 tensors) keeps doubled copies unless `GGML_HIP_GLIMMER_Q4K_INPLACE_O=1` is set (untested on 2K/20K prompt timings).
+- **No-drafter startup warning (`0020`):** `llama-server` logs a warning (`about 6x slower`) if `GGML_HIP_GLIMMER_Q4K_INPLACE=1` is set without a draft model, because single-row decode rebuilds 256 tensors per step (**2.36 tok/s**, `424.5 ms/tok`, measured **6.1x slower than stock HIP** at `14.37 tok/s` and `6.1x` slower than packing off at `14.35 tok/s`). A packed 1/2-row kernel comes later.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GGML_HIP_GLIMMER_Q4K_INPLACE` | unset | `1` (with `GGML_HIP_GLIMMER_Q4K=1`) packs eligible uniform Q4_K weights in place |
+| `GGML_HIP_GLIMMER_Q4K_INPLACE_O` | unset | `1` also packs the 57 attention output `O` tensors in place (deferred; default keeps `O` doubled) |
+
+## Checks, speed caveat, and dependencies
+
+- **Memory (50 ms DRM polling, 1 slot, ctx 32,768):** steady GTT `33.39 -> 19.77 GiB` with `--mmproj` (**13.62 GiB saved**; `31.58 -> 18.22 GiB` without, **13.37 GiB**), first-pack peak `33.39 -> 20.34 GiB` (**13.05 GiB lower**), wake peak `33.43 -> 20.39 GiB` (**13.04 GiB lower**), packed copy pool `14.26 -> 0.77 GiB` + at most `143 MiB` scratch. Compared with the doubled copies of the packed kernels, not with stock: after the first request the server holds 0.9 GiB more than right after loading (`18.88` to `19.77 GiB`).
+- **Correctness:** 340/340 CPU round-trip (`117,827,840` blocks), 339/339 GPU pack + readback SHA-256 equal to GGUF files (`282` in place, `57` doubled `O`), **22/22 whole-model FP32 logits bit-for-bit equal** to unset across 1 slot, 4 slots, and a second shared context (`1, 2, 3, 16, 17, 32, 33, 512` rows), all `test-glimmer-q4k --mode inplace` and hard-stop abort tests pass (including the five review fixes: sync/async full-span 2D gap writes, read-lock race, failed insert restore+abort, `ne[0] % 512 == 0` guard, OOM scratch halving).
+- **Short replay speed (+0.5% limit missed):** four agents **+1.9%** mean over both pairs (`149.49 -> 152.34 s`, first pair `+2.5%` with a cold off run; warm runs `+0.67%` to `+1.37%`), one agent **+0.9%** (`153.95 -> 155.30 s`, one run each). Warm writing steps are flat (`-0.30%` to `+0.04%`); the extra time is `+0.42–0.44 s` one-time first-step pack+verify, `+0.56–0.82 s` from 24–33 one-row `head` rebuilds at prompt ends (~23–28 ms each in the current uncoalesced rebuild kernel), and `~0.16 ms/graph` in Hard Stop 1's scan. **First answers are slower:** in the memory test the first prompt after a load or wake took 0.43 s longer to read, and writing the first 32 to 48 tokens took 0.07 to 0.46 s longer (`466 -> 629`, `843 -> 914`, `550 -> 1,013 ms`; one run each, the second part not traced).
+- **Measured and published code:** the 25 runs per machine (50 runs total across Radeon 8060S and 8065S; `inplace_total=282` and `Hard Stop=0` in all 20 runs of this build, peak GPU memory `27 GiB` vs `26 GiB` stock HIP and `28 GiB` stock Vulkan, `200/200` tasks passed) used our own combined build, whose runtime files are the same as those of the public series, apart from the warning text named below. The exact combined 45-patch public series (tree `a70d6e2fb0b8`) was built and passed all CPU tests, `166/166` matching `gfx1151` code objects, `test-glimmer-q4k --mode inplace` (default and `INPLACE_O=1`) and `--expect-disabled`, `22/22` exact FP32 logits, a 4-writer `AUDIT=1` check (`inplace_total=282`, 0 Hard Stops), and the no-drafter timing (`2.36` vs `14.37 tok/s`, `6.1x` slower). After that check, `0020` updated only the warning string from `"~3x slower"` to `"about 6x slower"` (tree `a5d6879b83de`, 1-line string diff, not built again). HIP patches without the server patches were not built alone.
+- **Applies:** `0019` requires `patches/hip/` `0001` to `0014` and `0017` (`mm.cu` context); `0020` applies cleanly alone on `b13489` or with any server/HIP patches; `0021` requires `0001` to `0014`, `0017` and `0019`. Together `0019` to `0021` apply cleanly after `0001` to `0014` + `0017` to `0018` (with or without `0015`) and after the full combined HIP + server series; they need no server patches and not `0015` or `0016`.
+- **Origin and licence:** written for these patches against b13489 inside `ggml/src/ggml-cuda/`, `tools/server/` and `tests/`, MIT (Copyright (c) 2023-2026 The ggml authors). No code was taken from other repositories.
 
 # The fusion (`fuse-glu/`)
 

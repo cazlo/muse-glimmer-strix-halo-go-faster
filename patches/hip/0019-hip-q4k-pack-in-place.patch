@@ -1,0 +1,1949 @@
+From ea80e2ab252351648226f6fec2863572da1ec4cc Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:41:57 -0800
+Subject: [PATCH] ggml-hip: pack uniform Q4_K weights in place with
+ on-demand rebuild and three hard stops
+
+Replaces the doubled 136 B/block packed copy with an in-place 142 B/block
+reversible layout inside the original 144 B/block tensor slot behind
+GGML_HIP_GLIMMER_Q4K_INPLACE=1 (off by default). Keeps the existing 3-16,
+17-512, and fused SwiGLU kernel binaries untouched, aligns the packed view
+to 64 KiB inside each slot, verifies every block before overwriting,
+rebuilds into a 143 MiB scratch buffer (with row slicing for larger
+tensors and OOM fallback sizing) on stock fallbacks, restores on host
+reads/copies and partial or strided-2D writes, invalidates captured
+graphs on layout change, and enforces the three hard stops.
+---
+ ggml/src/ggml-cuda/common-context.cuh        |   6 +
+ ggml/src/ggml-cuda/convert.cu                |   3 +
+ ggml/src/ggml-cuda/fusion.cu                 | 101 ++--
+ ggml/src/ggml-cuda/getrows.cu                |   9 +
+ ggml/src/ggml-cuda/ggml-cuda.cu              | 554 ++++++++++++++++++-
+ ggml/src/ggml-cuda/mm.cu                     | 163 ++++--
+ ggml/src/ggml-cuda/mmq-few.cu                |   6 +
+ ggml/src/ggml-cuda/mmq-glimmer-q4k-stats.cuh |   1 +
+ ggml/src/ggml-cuda/mmq-glimmer-q4k.cu        | 446 ++++++++++++++-
+ ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh       |  98 +++-
+ ggml/src/ggml-cuda/mmq.cu                    |   9 +
+ ggml/src/ggml-cuda/mmvq.cu                   |  15 +
+ 12 files changed, 1277 insertions(+), 134 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 136a115b1..d27b6f2fe 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -201,6 +201,12 @@ struct ggml_backend_cuda_context {
+     size_t   glimmer_wide_scratch_failed     = 0; // the size that was refused last
+     uint64_t glimmer_wide_scratch_failed_gen = 0; // and when: it is tried again after memory was freed
+ 
++    // Rebuilt canonical Q4_K weights for stock products (1-2 rows, fused 1-row, O above 32 rows, refused) when
++    // GGML_HIP_GLIMMER_Q4K_INPLACE=1 is set. Reserved by the pre-graph pass (at most 143 MiB), never allocated or freed
++    // while a graph runs. Larger tensors (e.g. output head) are rebuilt and multiplied in row slices.
++    void *   glimmer_rebuild_scratch         = nullptr;
++    size_t   glimmer_rebuild_scratch_size    = 0;
++
+     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
+     std::vector<ggml_tensor *> convert_written;
+ 
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index f486d2756..107b93b07 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -4,6 +4,7 @@
+ #include "common-float.cuh"
+ #include "common-math.cuh"
+ #include "convert.cuh"
++#include "mmq-glimmer-q4k.cuh"
+ #include "dequantize.cuh"
+ 
+ #include <cstdint>
+@@ -341,6 +342,8 @@ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k
+ template<typename dst_t>
+ static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+     const int nb = k / QK_K;
++    // Hard Stop 2: stock Q4_K dequantize must never read in-place packed Q4_K bytes directly.
++    ggml_cuda_glimmer_q4k_assert_not_inplace(vx, (size_t) nb * sizeof(block_q4_K), __func__);
+     dequantize_block_q4_K<<<nb, 32, 0, stream>>>(vx, y);
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index be957800b..8003b23e9 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2039,6 +2039,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+ 
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
++            !ggml_cuda_glimmer_q4k_has_inplace() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
+         const int outputs[] = { i + 2, i + 5 };
+@@ -2354,19 +2355,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+             }
+ 
+             if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+-                ggml_cuda_mm_fusion_args_host fusion_data{};
+-                fusion_data.gate       = gate_n->src[0];
+-                fusion_data.x_bias     = up_bias_tensor;
+-                fusion_data.gate_bias  = gate_bias_tensor;
+-                fusion_data.x_scale    = ggml_get_src_scale(up_n, 0);
+-                fusion_data.gate_scale = ggml_get_src_scale(gate_n, 0);
+-                fusion_data.glu_op     = ggml_get_glu_op(glu);
+-                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+-
+-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+-                fused_mul_mat_vec = true;
+-                fused_node_count  = 5;
+-                break;
++                ggml_tensor src0_reb, gate_reb;
++                const ggml_tensor * src0_use = src0;
++                const ggml_tensor * gate_use = gate_n->src[0];
++                if (ggml_cuda_glimmer_q4k_prepare_fused_stock(*cuda_ctx, src0, gate_n->src[0], src0_reb, gate_reb, src0_use, gate_use)) {
++                    ggml_cuda_mm_fusion_args_host fusion_data{};
++                    fusion_data.gate       = gate_use;
++                    fusion_data.x_bias     = up_bias_tensor;
++                    fusion_data.gate_bias  = gate_bias_tensor;
++                    fusion_data.x_scale    = ggml_get_src_scale(up_n, 0);
++                    fusion_data.gate_scale = ggml_get_src_scale(gate_n, 0);
++                    fusion_data.glu_op     = ggml_get_glu_op(glu);
++                    fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
++
++                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0_use, src1, ids, glu, &fusion_data);
++                    fused_mul_mat_vec = true;
++                    fused_node_count  = 5;
++                    break;
++                }
+             }
+         } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
+             ggml_tensor * glu  = cgraph->nodes[i + 2];
+@@ -2399,32 +2405,42 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+             }
+ 
+             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+-                ggml_cuda_mm_fusion_args_host fusion_data{};
+-                fusion_data.gate       = gate->src[0];
+-                fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+-                fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
+-                fusion_data.glu_op     = ggml_get_glu_op(glu);
+-                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+-
+-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+-                fused_mul_mat_vec = true;
+-                fused_node_count  = 3;
+-                break;
++                ggml_tensor src0_reb, gate_reb;
++                const ggml_tensor * src0_use = src0;
++                const ggml_tensor * gate_use = gate->src[0];
++                if (ggml_cuda_glimmer_q4k_prepare_fused_stock(*cuda_ctx, src0, gate->src[0], src0_reb, gate_reb, src0_use, gate_use)) {
++                    ggml_cuda_mm_fusion_args_host fusion_data{};
++                    fusion_data.gate       = gate_use;
++                    fusion_data.x_scale    = ggml_get_src_scale(up, 0);
++                    fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
++                    fusion_data.glu_op     = ggml_get_glu_op(glu);
++                    fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
++
++                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0_use, src1, ids, glu, &fusion_data);
++                    fused_mul_mat_vec = true;
++                    fused_node_count  = 3;
++                    break;
++                }
+             }
+ 
+             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
+-                ggml_cuda_mm_fusion_args_host fusion_data{};
+-                fusion_data.gate       = gate->src[0];
+-                fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+-                fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
+-                fusion_data.glu_op     = ggml_get_glu_op(glu);
+-                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+-                fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
+-
+-                ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+-                fused_mul_mat_vec = true;
+-                fused_node_count  = 3;
+-                break;
++                ggml_tensor src0_reb, gate_reb;
++                const ggml_tensor * src0_use = src0;
++                const ggml_tensor * gate_use = gate->src[0];
++                if (ggml_cuda_glimmer_q4k_prepare_fused_stock(*cuda_ctx, src0, gate->src[0], src0_reb, gate_reb, src0_use, gate_use)) {
++                    ggml_cuda_mm_fusion_args_host fusion_data{};
++                    fusion_data.gate       = gate_use;
++                    fusion_data.x_scale    = ggml_get_src_scale(up, 0);
++                    fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
++                    fusion_data.glu_op     = ggml_get_glu_op(glu);
++                    fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
++                    fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
++
++                    ggml_cuda_mul_mat_q(*cuda_ctx, src0_use, src1, ids, glu, &fusion_data);
++                    fused_mul_mat_vec = true;
++                    fused_node_count  = 3;
++                    break;
++                }
+             }
+ 
+             // gfx1151, after everything stock would take: both products on the wide packed Q4_K kernel
+@@ -2518,10 +2534,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+ 
+         if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+-            ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+-            fused_mul_mat_vec = true;
+-            fused_node_count  = 2;
+-            break;
++            ggml_tensor src0_reb, gate_reb;
++            const ggml_tensor * src0_use = src0;
++            const ggml_tensor * gate_use = nullptr;
++            if (ggml_cuda_glimmer_q4k_prepare_fused_stock(*cuda_ctx, src0, nullptr, src0_reb, gate_reb, src0_use, gate_use)) {
++                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0_use, src1, ids, bias_node, &fusion_data);
++                fused_mul_mat_vec = true;
++                fused_node_count  = 2;
++                break;
++            }
+         }
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
+index 9a7d7a99d..f8d939fb5 100644
+--- a/ggml/src/ggml-cuda/getrows.cu
++++ b/ggml/src/ggml-cuda/getrows.cu
+@@ -2,6 +2,7 @@
+ #include "common-launch.cuh"
+ #include "common-fastdiv.cuh"
+ #include "getrows.cuh"
++#include "mmq-glimmer-q4k.cuh"
+ #include "dequantize.cuh"
+ #include "convert.cuh"
+ 
+@@ -430,6 +431,9 @@ void get_rows_cuda(
+         int64_t ne10, int64_t ne11, int64_t ne12, size_t nb10, size_t nb11, size_t nb12,
+         size_t nb1, size_t nb2, size_t nb3,
+         cudaStream_t stream) {
++    if (src0_type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_assert_not_inplace(src0_d, nb01 > 0 ? nb01 : 1, __func__);
++    }
+     switch (dst_type) {
+         case GGML_TYPE_F32:
+             ggml_cuda_get_rows_switch_src0_type(src0_d, src0_type, src1_d, (float *) dst_d,
+@@ -467,6 +471,11 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
+     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
+ 
++    // Hard Stop 2: row lookup must never read in-place packed Q4_K bytes directly.
++    if (src0->type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_assert_not_inplace(src0->data, ggml_nbytes(src0), __func__);
++    }
++
+     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
+         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1da4dfb02..a512c7c37 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1063,6 +1063,10 @@ struct ggml_cuda_glimmer_q4k_stats_state {
+     std::atomic<uint64_t> packed_bytes_cur{0};
+     std::atomic<uint64_t> packed_bytes_peak{0};
+     std::atomic<uint64_t> packed_bytes_total{0};
++    std::atomic<uint64_t> inplace_tensors_cur{0};
++    std::atomic<uint64_t> inplace_tensors_total{0};
++    std::atomic<uint64_t> rebuilds{0};
++    std::atomic<uint64_t> rebuild_bytes{0};
+     std::atomic<uint64_t> invalidations{0};
+     std::atomic<uint64_t> refused[GGML_CUDA_GLIMMER_Q4K_STATUS_COUNT];
+     std::mutex shape_mutex;
+@@ -1071,6 +1075,58 @@ struct ggml_cuda_glimmer_q4k_stats_state {
+ 
+ static ggml_cuda_glimmer_q4k_stats_state ggml_cuda_glimmer_q4k_stats;
+ 
++struct ggml_cuda_glimmer_q4k_inplace_range {
++    uintptr_t start;
++    uintptr_t end;
++    int       device;
++};
++
++static std::mutex                                       ggml_cuda_glimmer_q4k_inplace_ranges_mutex;
++static std::vector<ggml_cuda_glimmer_q4k_inplace_range> ggml_cuda_glimmer_q4k_inplace_ranges;
++static std::atomic<uint64_t>                            ggml_cuda_glimmer_q4k_inplace_count{0};
++static std::atomic<int>                                 ggml_cuda_glimmer_q4k_test_bypass_stop1{0};
++
++bool ggml_cuda_glimmer_q4k_has_inplace() {
++    return ggml_cuda_glimmer_q4k_inplace_count.load(std::memory_order_acquire) != 0;
++}
++
++void ggml_cuda_glimmer_q4k_assert_not_inplace(const void * ptr, const size_t nbytes, const char * caller) {
++    if (ggml_cuda_glimmer_q4k_inplace_count.load(std::memory_order_acquire) == 0 || ptr == nullptr) {
++        return;
++    }
++    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
++    const size_t    len   = nbytes > 0 ? nbytes : 1;
++    const uintptr_t end   = start > UINTPTR_MAX - len ? UINTPTR_MAX : start + len;
++    std::lock_guard<std::mutex> lock(ggml_cuda_glimmer_q4k_inplace_ranges_mutex);
++    for (const auto & r : ggml_cuda_glimmer_q4k_inplace_ranges) {
++        if (r.start < end && start < r.end) {
++            GGML_ABORT("glimmer-q4k-inplace: Hard Stop 2: %s attempted to read in-place packed Q4_K bytes at %p (len %zu, packed range [%p, %p)); refusing to compute on packed bytes",
++                caller, ptr, nbytes, reinterpret_cast<const void *>(r.start), reinterpret_cast<const void *>(r.end));
++        }
++    }
++}
++
++extern "C" __attribute__((visibility("default")))
++void ggml_cuda_glimmer_q4k_test_bypass_graph_stop(int on) {
++    ggml_cuda_glimmer_q4k_test_bypass_stop1.store(on ? 1 : 0, std::memory_order_release);
++}
++
++extern "C" __attribute__((visibility("default")))
++uint64_t ggml_cuda_glimmer_q4k_test_inplace_count(void) {
++    return ggml_cuda_glimmer_q4k_inplace_count.load(std::memory_order_acquire);
++}
++
++extern "C" __attribute__((visibility("default")))
++uint64_t ggml_cuda_glimmer_q4k_test_rebuild_count(void) {
++    return ggml_cuda_glimmer_q4k_stats.rebuilds.load(std::memory_order_acquire);
++}
++
++extern "C" __attribute__((visibility("default")))
++int ggml_cuda_glimmer_q4k_test_is_inplace(const ggml_tensor * t) {
++    ggml_cuda_glimmer_q4k_entry e;
++    return (ggml_cuda_glimmer_q4k_lookup(t, &e) && e.status == GGML_CUDA_GLIMMER_Q4K_OK && e.in_place) ? 1 : 0;
++}
++
+ extern "C" __attribute__((visibility("default")))
+ uint64_t ggml_cuda_glimmer_q4k_dispatched_count(void) {
+     return ggml_cuda_glimmer_q4k_stats.dispatched.load(std::memory_order_acquire);
+@@ -1090,13 +1146,22 @@ void ggml_cuda_glimmer_q4k_stat_refused(int status) {
+     }
+ }
+ 
++void ggml_cuda_glimmer_q4k_stat_rebuild(int64_t nrows, int64_t nunits) {
++    ggml_cuda_glimmer_q4k_stats.rebuilds.fetch_add(1, std::memory_order_relaxed);
++    ggml_cuda_glimmer_q4k_stats.rebuild_bytes.fetch_add(uint64_t(nrows) * uint64_t(nunits) * 144ULL, std::memory_order_relaxed);
++}
++
+ void ggml_cuda_glimmer_q4k_print_stats() {
+-    const uint64_t disp   = ggml_cuda_glimmer_q4k_stats.dispatched.load(std::memory_order_relaxed);
+-    const uint64_t packed = ggml_cuda_glimmer_q4k_stats.tensors_packed.load(std::memory_order_relaxed);
+-    const uint64_t cur_b  = ggml_cuda_glimmer_q4k_stats.packed_bytes_cur.load(std::memory_order_relaxed);
+-    const uint64_t peak_b = ggml_cuda_glimmer_q4k_stats.packed_bytes_peak.load(std::memory_order_relaxed);
+-    const uint64_t tot_b  = ggml_cuda_glimmer_q4k_stats.packed_bytes_total.load(std::memory_order_relaxed);
+-    const uint64_t inv    = ggml_cuda_glimmer_q4k_stats.invalidations.load(std::memory_order_relaxed);
++    const uint64_t disp    = ggml_cuda_glimmer_q4k_stats.dispatched.load(std::memory_order_relaxed);
++    const uint64_t packed  = ggml_cuda_glimmer_q4k_stats.tensors_packed.load(std::memory_order_relaxed);
++    const uint64_t cur_b   = ggml_cuda_glimmer_q4k_stats.packed_bytes_cur.load(std::memory_order_relaxed);
++    const uint64_t peak_b  = ggml_cuda_glimmer_q4k_stats.packed_bytes_peak.load(std::memory_order_relaxed);
++    const uint64_t tot_b   = ggml_cuda_glimmer_q4k_stats.packed_bytes_total.load(std::memory_order_relaxed);
++    const uint64_t inp_cur = ggml_cuda_glimmer_q4k_stats.inplace_tensors_cur.load(std::memory_order_relaxed);
++    const uint64_t inp_tot = ggml_cuda_glimmer_q4k_stats.inplace_tensors_total.load(std::memory_order_relaxed);
++    const uint64_t reb     = ggml_cuda_glimmer_q4k_stats.rebuilds.load(std::memory_order_relaxed);
++    const uint64_t reb_b   = ggml_cuda_glimmer_q4k_stats.rebuild_bytes.load(std::memory_order_relaxed);
++    const uint64_t inv     = ggml_cuda_glimmer_q4k_stats.invalidations.load(std::memory_order_relaxed);
+     std::fprintf(stderr,
+         "ggml_glimmer_q4k_stats: dispatched=%" PRIu64
+         " tensors_packed=%" PRIu64
+@@ -1123,6 +1188,14 @@ void ggml_cuda_glimmer_q4k_print_stats() {
+         ggml_cuda_glimmer_q4k_stats.refused[GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM].load(std::memory_order_relaxed),
+         ggml_cuda_glimmer_q4k_stats.refused[GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM].load(std::memory_order_relaxed),
+         ggml_cuda_glimmer_q4k_stats.refused[GGML_CUDA_GLIMMER_Q4K_REFUSED_GRAPH].load(std::memory_order_relaxed));
++    if (inp_tot > 0 || reb > 0) {
++        std::fprintf(stderr,
++            "ggml_glimmer_q4k_inplace: inplace_cur=%" PRIu64
++            " inplace_total=%" PRIu64
++            " rebuilds=%" PRIu64
++            " rebuild_bytes=%" PRIu64 "\n",
++            inp_cur, inp_tot, reb, reb_b);
++    }
+     {
+         std::vector<std::pair<ggml_cuda_glimmer_q4k_shape_key, uint64_t>> shapes;
+         {
+@@ -1188,11 +1261,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+ 
+-    if (glimmer_wide_scratch != nullptr) {
++    if (glimmer_wide_scratch != nullptr || glimmer_rebuild_scratch != nullptr) {
+         ggml_cuda_set_device(device);
+         CUDA_CHECK(cudaDeviceSynchronize());
+-        CUDA_CHECK(cudaFree(glimmer_wide_scratch));
+-        glimmer_wide_scratch = nullptr;
++        if (glimmer_wide_scratch != nullptr) {
++            CUDA_CHECK(cudaFree(glimmer_wide_scratch));
++            glimmer_wide_scratch = nullptr;
++        }
++        if (glimmer_rebuild_scratch != nullptr) {
++            CUDA_CHECK(cudaFree(glimmer_rebuild_scratch));
++            glimmer_rebuild_scratch      = nullptr;
++            glimmer_rebuild_scratch_size = 0;
++        }
+     }
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+@@ -1426,10 +1506,20 @@ static bool ggml_cuda_glimmer_q4k_insert_with_oom_gen(
+ 
+         if (entry.status == GGML_CUDA_GLIMMER_Q4K_OK && entry.packed != nullptr) {
+             ggml_cuda_glimmer_q4k_stats.tensors_packed.fetch_add(1, std::memory_order_relaxed);
+-            ggml_cuda_glimmer_q4k_stats.packed_bytes_total.fetch_add(entry.layout.nbytes, std::memory_order_relaxed);
+-            const uint64_t new_cur = ggml_cuda_glimmer_q4k_stats.packed_bytes_cur.fetch_add(entry.layout.nbytes, std::memory_order_relaxed) + entry.layout.nbytes;
+-            uint64_t peak = ggml_cuda_glimmer_q4k_stats.packed_bytes_peak.load(std::memory_order_relaxed);
+-            while (new_cur > peak && !ggml_cuda_glimmer_q4k_stats.packed_bytes_peak.compare_exchange_weak(peak, new_cur, std::memory_order_relaxed)) {
++            if (entry.in_place) {
++                ggml_cuda_glimmer_q4k_stats.inplace_tensors_total.fetch_add(1, std::memory_order_relaxed);
++                ggml_cuda_glimmer_q4k_stats.inplace_tensors_cur.fetch_add(1, std::memory_order_relaxed);
++                const uintptr_t s = reinterpret_cast<uintptr_t>(entry.src0_data);
++                const uintptr_t e = s > UINTPTR_MAX - entry.layout.orig_nbytes ? UINTPTR_MAX : s + entry.layout.orig_nbytes;
++                std::lock_guard<std::mutex> rlock(ggml_cuda_glimmer_q4k_inplace_ranges_mutex);
++                ggml_cuda_glimmer_q4k_inplace_ranges.push_back({ s, e, ctx->device });
++                ggml_cuda_glimmer_q4k_inplace_count.store(ggml_cuda_glimmer_q4k_inplace_ranges.size(), std::memory_order_release);
++            } else {
++                ggml_cuda_glimmer_q4k_stats.packed_bytes_total.fetch_add(entry.layout.nbytes, std::memory_order_relaxed);
++                const uint64_t new_cur = ggml_cuda_glimmer_q4k_stats.packed_bytes_cur.fetch_add(entry.layout.nbytes, std::memory_order_relaxed) + entry.layout.nbytes;
++                uint64_t peak = ggml_cuda_glimmer_q4k_stats.packed_bytes_peak.load(std::memory_order_relaxed);
++                while (new_cur > peak && !ggml_cuda_glimmer_q4k_stats.packed_bytes_peak.compare_exchange_weak(peak, new_cur, std::memory_order_relaxed)) {
++                }
+             }
+         }
+         if (ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES) {
+@@ -1446,9 +1536,14 @@ bool ggml_cuda_glimmer_q4k_insert(ggml_backend_buffer_t buffer, const ggml_cuda_
+ 
+ static void ggml_cuda_glimmer_q4k_account_evicted(const std::vector<ggml_cuda_glimmer_q4k_entry> & evicted) {
+     uint64_t freed_bytes = 0;
++    uint64_t evicted_inplace = 0;
+     for (const auto & e : evicted) {
+         if (e.status == GGML_CUDA_GLIMMER_Q4K_OK && e.packed != nullptr) {
+-            freed_bytes += e.layout.nbytes;
++            if (e.in_place) {
++                evicted_inplace++;
++            } else {
++                freed_bytes += e.layout.nbytes;
++            }
+         }
+     }
+     if (!evicted.empty()) {
+@@ -1457,6 +1552,25 @@ static void ggml_cuda_glimmer_q4k_account_evicted(const std::vector<ggml_cuda_gl
+     if (freed_bytes > 0) {
+         ggml_cuda_glimmer_q4k_stats.packed_bytes_cur.fetch_sub(freed_bytes, std::memory_order_relaxed);
+     }
++    if (evicted_inplace > 0) {
++        ggml_cuda_glimmer_q4k_stats.inplace_tensors_cur.fetch_sub(evicted_inplace, std::memory_order_relaxed);
++        std::lock_guard<std::mutex> rlock(ggml_cuda_glimmer_q4k_inplace_ranges_mutex);
++        for (const auto & e : evicted) {
++            if (e.status != GGML_CUDA_GLIMMER_Q4K_OK || !e.in_place || e.packed == nullptr) {
++                continue;
++            }
++            const uintptr_t s = reinterpret_cast<uintptr_t>(e.src0_data);
++            const uintptr_t end = s > UINTPTR_MAX - e.layout.orig_nbytes ? UINTPTR_MAX : s + e.layout.orig_nbytes;
++            for (size_t i = 0; i < ggml_cuda_glimmer_q4k_inplace_ranges.size(); ++i) {
++                if (ggml_cuda_glimmer_q4k_inplace_ranges[i].start == s && ggml_cuda_glimmer_q4k_inplace_ranges[i].end == end) {
++                    ggml_cuda_glimmer_q4k_inplace_ranges[i] = ggml_cuda_glimmer_q4k_inplace_ranges.back();
++                    ggml_cuda_glimmer_q4k_inplace_ranges.pop_back();
++                    break;
++                }
++            }
++        }
++        ggml_cuda_glimmer_q4k_inplace_count.store(ggml_cuda_glimmer_q4k_inplace_ranges.size(), std::memory_order_release);
++    }
+ }
+ 
+ static void ggml_cuda_glimmer_q4k_drop_range_locked(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+@@ -1597,7 +1711,105 @@ static bool ggml_cuda_glimmer_q4k_needs_write_lock(ggml_backend_buffer_t buffer)
+            ctx->glimmer_q4k_entry_count.load(std::memory_order_acquire) > 0;
+ }
+ 
+-static void ggml_cuda_glimmer_q4k_drop_tensor_range_locked(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset, size_t size) {
++static bool ggml_cuda_glimmer_q4k_needs_read_lock(ggml_backend_buffer_t buffer) {
++    if (!ggml_cuda_glimmer_q4k_inplace_enabled() || buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
++        return false;
++    }
++    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    if (ctx == nullptr) {
++        return false;
++    }
++    return ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++           ctx->glimmer_q4k_entry_count.load(std::memory_order_acquire) > 0;
++}
++
++// Restores any in-place packed entries in `buffer` whose original bytes overlap [offset, offset + size)
++// back to canonical Q4_K bytes in place, removes those entries from the table and global range list,
++// and bumps the device epoch. If skip_full_overwrite is true, entries completely covered by [offset, offset + size)
++// are dropped without spending time restoring bytes that are about to be completely overwritten.
++// Caller holds ggml_cuda_glimmer_q4k_lifecycle_mutex.
++static void ggml_cuda_glimmer_q4k_restore_range_locked(
++        ggml_backend_buffer_t buffer, size_t offset, size_t size, bool skip_full_overwrite) {
++    if (size == 0 || buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
++        return;
++    }
++    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    if (ctx == nullptr || ctx->glimmer_q4k_entry_count.load(std::memory_order_acquire) == 0) {
++        return;
++    }
++
++    const size_t r_start = offset;
++    const size_t r_end   = ggml_cuda_glimmer_q4k_sat_add(offset, size);
++    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(ctx->dev_ptr);
++
++    std::vector<ggml_cuda_glimmer_q4k_entry> to_restore;
++    std::vector<ggml_cuda_glimmer_q4k_entry> evicted;
++    int device = ctx->device;
++    {
++        std::lock_guard<std::mutex> lock(ctx->glimmer_q4k_mutex);
++        auto & entries = ctx->glimmer_q4k_entries;
++        size_t keep = 0;
++        for (size_t i = 0; i < entries.size(); ++i) {
++            const auto & e = entries[i].entry;
++            bool match_inplace = false;
++            bool full_cover = false;
++            if (e.status == GGML_CUDA_GLIMMER_Q4K_OK && e.in_place && e.packed != nullptr) {
++                const uintptr_t e_addr = reinterpret_cast<uintptr_t>(e.src0_data);
++                if (e_addr >= base_addr) {
++                    const size_t e_start = static_cast<size_t>(e_addr - base_addr);
++                    const size_t e_end   = ggml_cuda_glimmer_q4k_sat_add(e_start, e.layout.orig_nbytes);
++                    if (e_start < r_end && r_start < e_end) {
++                        match_inplace = true;
++                        full_cover = (r_start <= e_start && r_end >= e_end);
++                    }
++                }
++            }
++            if (match_inplace) {
++                evicted.push_back(e);
++                if (!(skip_full_overwrite && full_cover)) {
++                    to_restore.push_back(e);
++                }
++            } else {
++                if (keep != i) {
++                    entries[keep] = entries[i];
++                }
++                ++keep;
++            }
++        }
++        if (evicted.empty()) {
++            return;
++        }
++        entries.resize(keep);
++        ctx->glimmer_q4k_entry_count.store(entries.size(), std::memory_order_release);
++        ggml_cuda_glimmer_q4k_account_evicted(evicted);
++        if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
++            ggml_cuda_glimmer_q4k_device_epoch[device].fetch_add(1, std::memory_order_release);
++        }
++    }
++
++    // Drain all in-flight GPU readers before restoring canonical bytes in place (or letting the caller overwrite them).
++    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
++    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
++
++    int prev_device = -1;
++    const bool had_prev_device = (cudaGetDevice(&prev_device) == cudaSuccess);
++    if (!had_prev_device) {
++        (void) cudaGetLastError();
++    }
++
++    ggml_cuda_set_device(device);
++    CUDA_CHECK(cudaDeviceSynchronize());
++    for (const auto & e : to_restore) {
++        ggml_cuda_glimmer_q4k_restore_inplace_entry(e, cudaStreamPerThread);
++    }
++
++    if (had_prev_device && prev_device != device) {
++        ggml_cuda_set_device(prev_device);
++    }
++}
++
++static void ggml_cuda_glimmer_q4k_restore_tensor_range_locked(
++        ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset, size_t size, bool skip_full_overwrite) {
+     if (size == 0 || buffer == nullptr || tensor == nullptr || tensor->data == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+         return;
+     }
+@@ -1614,6 +1826,30 @@ static void ggml_cuda_glimmer_q4k_drop_tensor_range_locked(ggml_backend_buffer_t
+     if (offset > SIZE_MAX - tensor_off) {
+         return;
+     }
++    ggml_cuda_glimmer_q4k_restore_range_locked(buffer, tensor_off + offset, size, skip_full_overwrite);
++}
++
++static void ggml_cuda_glimmer_q4k_drop_tensor_range_locked(
++        ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset, size_t size, bool skip_full_overwrite = true) {
++    if (size == 0 || buffer == nullptr || tensor == nullptr || tensor->data == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
++        return;
++    }
++    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    if (ctx == nullptr || ctx->glimmer_q4k_entry_count.load(std::memory_order_acquire) == 0) {
++        return;
++    }
++    const uintptr_t base_addr   = reinterpret_cast<uintptr_t>(ctx->dev_ptr);
++    const uintptr_t tensor_addr = reinterpret_cast<uintptr_t>(tensor->data);
++    if (tensor_addr < base_addr) {
++        return;
++    }
++    const size_t tensor_off = static_cast<size_t>(tensor_addr - base_addr);
++    if (offset > SIZE_MAX - tensor_off) {
++        return;
++    }
++    // For any write overlapping an in-place packed tensor: restore partial overlaps (and strided 2D writes
++    // with gaps where skip_full_overwrite == false) first so untouched bytes survive, then drop entries.
++    ggml_cuda_glimmer_q4k_restore_range_locked(buffer, tensor_off + offset, size, skip_full_overwrite);
+     ggml_cuda_glimmer_q4k_drop_range_locked(buffer, tensor_off + offset, size);
+ }
+ 
+@@ -1681,6 +1917,11 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
++    std::unique_lock<std::mutex> life_lock(ggml_cuda_glimmer_q4k_lifecycle_mutex, std::defer_lock);
++    if (size > 0 && ggml_cuda_glimmer_q4k_needs_read_lock(buffer)) {
++        life_lock.lock();
++        ggml_cuda_glimmer_q4k_restore_tensor_range_locked(buffer, tensor, offset, size, /*skip_full_overwrite=*/ false);
++    }
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+@@ -1694,7 +1935,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+     if (n_copies > 0 && size > 0 && ggml_cuda_glimmer_q4k_needs_write_lock(buffer)) {
+         const size_t span = ggml_cuda_glimmer_q4k_sat_add(ggml_cuda_glimmer_q4k_sat_mul(n_copies - 1, stride_tensor), size);
+         life_lock.lock();
+-        ggml_cuda_glimmer_q4k_drop_tensor_range_locked(buffer, tensor, offset, span);
++        ggml_cuda_glimmer_q4k_drop_tensor_range_locked(buffer, tensor, offset, span, /*skip_full_overwrite=*/ stride_tensor == size);
+     }
+     ggml_cuda_set_device(ctx->device);
+ #ifdef GGML_USE_HIP
+@@ -1714,6 +1955,12 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
++    std::unique_lock<std::mutex> life_lock(ggml_cuda_glimmer_q4k_lifecycle_mutex, std::defer_lock);
++    if (n_copies > 0 && size > 0 && ggml_cuda_glimmer_q4k_needs_read_lock(buffer)) {
++        const size_t span = ggml_cuda_glimmer_q4k_sat_add(ggml_cuda_glimmer_q4k_sat_mul(n_copies - 1, stride_tensor), size);
++        life_lock.lock();
++        ggml_cuda_glimmer_q4k_restore_tensor_range_locked(buffer, tensor, offset, span, /*skip_full_overwrite=*/ false);
++    }
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemcpy2DAsync(
+         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+@@ -1779,6 +2026,37 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
++    std::unique_lock<std::mutex> life_lock(ggml_cuda_glimmer_q4k_lifecycle_mutex, std::defer_lock);
++    bool need_lock = false;
++    if (ggml_cuda_glimmer_q4k_inplace_enabled()) {
++        for (size_t i = 0; i < n_tensors; i++) {
++            if (sizes[i] == 0) {
++                continue;
++            }
++            ggml_backend_buffer_t tbuf = ggml_cuda_glimmer_q4k_resolve_buffer(tensors[i]);
++            if (tbuf == nullptr) {
++                tbuf = buffer;
++            }
++            if (ggml_cuda_glimmer_q4k_needs_read_lock(tbuf)) {
++                need_lock = true;
++                break;
++            }
++        }
++    }
++    if (need_lock) {
++        life_lock.lock();
++        for (size_t i = 0; i < n_tensors; i++) {
++            if (sizes[i] == 0) {
++                continue;
++            }
++            ggml_backend_buffer_t tbuf = ggml_cuda_glimmer_q4k_resolve_buffer(tensors[i]);
++            if (tbuf == nullptr) {
++                tbuf = buffer;
++            }
++            ggml_cuda_glimmer_q4k_restore_tensor_range_locked(tbuf, tensors[i], offsets[i], sizes[i], /*skip_full_overwrite=*/ false);
++        }
++    }
++
+     ggml_cuda_set_device(ctx->device);
+ 
+     if (!ggml_cuda_pinned_memory_disabled() &&
+@@ -1809,11 +2087,13 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+         // in which case a same-device copy (not a peer copy) is required
+         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
+         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
++        ggml_backend_buffer_t src_buf = ggml_cuda_glimmer_q4k_resolve_buffer(src);
+         ggml_backend_buffer_t dst_buf = ggml_cuda_glimmer_q4k_resolve_buffer(dst);
+         std::unique_lock<std::mutex> life_lock(ggml_cuda_glimmer_q4k_lifecycle_mutex, std::defer_lock);
+         if (src_physical == dst_physical) {
+-            if (ggml_cuda_glimmer_q4k_needs_write_lock(dst_buf)) {
++            if (ggml_cuda_glimmer_q4k_needs_read_lock(src_buf) || ggml_cuda_glimmer_q4k_needs_write_lock(dst_buf)) {
+                 life_lock.lock();
++                ggml_cuda_glimmer_q4k_restore_tensor_range_locked(src_buf, src, 0, ggml_nbytes(src), /*skip_full_overwrite=*/ false);
+                 ggml_cuda_glimmer_q4k_drop_tensor_range_locked(dst_buf, dst, 0, ggml_nbytes(src));
+             }
+             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+@@ -1821,8 +2101,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             return false;
+ #else
+-            if (ggml_cuda_glimmer_q4k_needs_write_lock(dst_buf)) {
++            if (ggml_cuda_glimmer_q4k_needs_read_lock(src_buf) || ggml_cuda_glimmer_q4k_needs_write_lock(dst_buf)) {
+                 life_lock.lock();
++                ggml_cuda_glimmer_q4k_restore_tensor_range_locked(src_buf, src, 0, ggml_nbytes(src), /*skip_full_overwrite=*/ false);
+                 ggml_cuda_glimmer_q4k_drop_tensor_range_locked(dst_buf, dst, 0, ggml_nbytes(src));
+             }
+             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
+@@ -1864,8 +2145,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+     bool need_lock = false;
+     if (ggml_cuda_glimmer_q4k_enabled()) {
+         for (size_t i = 0; i < n_tensors; i++) {
++            ggml_backend_buffer_t src_buf = ggml_cuda_glimmer_q4k_resolve_buffer(srcs[i]);
+             ggml_backend_buffer_t dst_buf = ggml_cuda_glimmer_q4k_resolve_buffer(dsts[i]);
+-            if (ggml_cuda_glimmer_q4k_needs_write_lock(dst_buf)) {
++            if (ggml_cuda_glimmer_q4k_needs_read_lock(src_buf) || ggml_cuda_glimmer_q4k_needs_write_lock(dst_buf)) {
+                 need_lock = true;
+                 break;
+             }
+@@ -1873,6 +2155,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+     }
+     if (need_lock) {
+         life_lock.lock();
++        for (size_t i = 0; i < n_tensors; i++) {
++            ggml_backend_buffer_t src_buf = ggml_cuda_glimmer_q4k_resolve_buffer(srcs[i]);
++            ggml_cuda_glimmer_q4k_restore_tensor_range_locked(src_buf, srcs[i], 0, ggml_nbytes(srcs[i]), /*skip_full_overwrite=*/ false);
++        }
+         for (size_t i = 0; i < n_tensors; i++) {
+             ggml_backend_buffer_t dst_buf = ggml_cuda_glimmer_q4k_resolve_buffer(dsts[i]);
+             ggml_cuda_glimmer_q4k_drop_tensor_range_locked(dst_buf, dsts[i], 0, ggml_nbytes(srcs[i]));
+@@ -2910,6 +3196,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    ggml_backend_buffer_t root_buf = ggml_cuda_glimmer_q4k_resolve_buffer(tensor);
++    std::unique_lock<std::mutex> life_lock(ggml_cuda_glimmer_q4k_lifecycle_mutex, std::defer_lock);
++    if (size > 0 && ggml_cuda_glimmer_q4k_needs_read_lock(root_buf)) {
++        life_lock.lock();
++        ggml_cuda_glimmer_q4k_restore_tensor_range_locked(root_buf, tensor, offset, size, /*skip_full_overwrite=*/ false);
++    }
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+@@ -2925,7 +3217,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+     if (n_copies > 0 && size > 0 && ggml_cuda_glimmer_q4k_needs_write_lock(root_buf)) {
+         const size_t span = ggml_cuda_glimmer_q4k_sat_add(ggml_cuda_glimmer_q4k_sat_mul(n_copies - 1, stride_tensor), size);
+         life_lock.lock();
+-        ggml_cuda_glimmer_q4k_drop_tensor_range_locked(root_buf, tensor, offset, span);
++        ggml_cuda_glimmer_q4k_drop_tensor_range_locked(root_buf, tensor, offset, span, /*skip_full_overwrite=*/ stride_tensor == size);
+     }
+     CUDA_CHECK(cudaMemcpy2DAsync(
+         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+@@ -2938,6 +3230,13 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    ggml_backend_buffer_t root_buf = ggml_cuda_glimmer_q4k_resolve_buffer(tensor);
++    std::unique_lock<std::mutex> life_lock(ggml_cuda_glimmer_q4k_lifecycle_mutex, std::defer_lock);
++    if (n_copies > 0 && size > 0 && ggml_cuda_glimmer_q4k_needs_read_lock(root_buf)) {
++        const size_t span = ggml_cuda_glimmer_q4k_sat_add(ggml_cuda_glimmer_q4k_sat_mul(n_copies - 1, stride_tensor), size);
++        life_lock.lock();
++        ggml_cuda_glimmer_q4k_restore_tensor_range_locked(root_buf, tensor, offset, span, /*skip_full_overwrite=*/ false);
++    }
+     CUDA_CHECK(cudaMemcpy2DAsync(
+         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+@@ -2968,6 +3267,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+         return false;
+     }
+ 
++    ggml_backend_buffer_t root_buf_src = ggml_cuda_glimmer_q4k_resolve_buffer(src);
+     ggml_backend_buffer_t root_buf_dst = ggml_cuda_glimmer_q4k_resolve_buffer(dst);
+     std::unique_lock<std::mutex> life_lock(ggml_cuda_glimmer_q4k_lifecycle_mutex, std::defer_lock);
+ 
+@@ -2979,8 +3279,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+             return false;
+         }
+ #endif // GGML_CUDA_NO_PEER_COPY
+-        if (ggml_cuda_glimmer_q4k_needs_write_lock(root_buf_dst)) {
++        if (ggml_cuda_glimmer_q4k_needs_read_lock(root_buf_src) || ggml_cuda_glimmer_q4k_needs_write_lock(root_buf_dst)) {
+             life_lock.lock();
++            ggml_cuda_glimmer_q4k_restore_tensor_range_locked(root_buf_src, src, 0, ggml_nbytes(dst), /*skip_full_overwrite=*/ false);
+             ggml_cuda_glimmer_q4k_drop_tensor_range_locked(root_buf_dst, dst, 0, ggml_nbytes(dst));
+         }
+ 
+@@ -3015,8 +3316,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+     } else {
+         // src and dst are on the same backend
+-        if (ggml_cuda_glimmer_q4k_needs_write_lock(root_buf_dst)) {
++        if (ggml_cuda_glimmer_q4k_needs_read_lock(root_buf_src) || ggml_cuda_glimmer_q4k_needs_write_lock(root_buf_dst)) {
+             life_lock.lock();
++            ggml_cuda_glimmer_q4k_restore_tensor_range_locked(root_buf_src, src, 0, ggml_nbytes(dst), /*skip_full_overwrite=*/ false);
+             ggml_cuda_glimmer_q4k_drop_tensor_range_locked(root_buf_dst, dst, 0, ggml_nbytes(dst));
+         }
+         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+@@ -3637,6 +3939,8 @@ static void ggml_cuda_glimmer_q4k_prepare_graph_locked(ggml_backend_cuda_context
+             return;
+         }
+         const size_t off = static_cast<size_t>(node_addr - base_addr);
++        // Restore any in-place packed tensor overlapped by a graph write before dropping its entry.
++        ggml_cuda_glimmer_q4k_restore_range_locked(dst_buf, off, span, /*skip_full_overwrite=*/ false);
+         ggml_cuda_glimmer_q4k_drop_range_locked(dst_buf, off, span);
+         if (ggml_backend_buffer_get_usage(dst_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+             weight_dst_ranges.push_back({ dst_buf, off, ggml_cuda_glimmer_q4k_sat_add(off, span) });
+@@ -3705,7 +4009,15 @@ static void ggml_cuda_glimmer_q4k_prepare_graph_locked(ggml_backend_cuda_context
+         ? 0ULL
+         : ggml_cuda_glimmer_q4k_sat_add(base_reserve, max_eligible_scratch_bytes);
+ 
+-    // Pass 2: require full MUL_MAT eligibility (src0, src1, dst, cols, stride alignment) before packing.
++    // Pass 2: collect eligible MUL_MAT weights to pack. When in-place packing is enabled, pack in-place
++    // candidates FIRST in descending byte-size order (head first, so its temporary is freed before O's
++    // doubled copies and before the rebuild scratch exist).
++    struct pack_candidate {
++        const ggml_tensor * src0;
++        bool                inplace;
++        size_t              orig_bytes;
++    };
++    std::vector<pack_candidate> candidates;
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         const ggml_tensor * node = cgraph->nodes[i];
+         if (node == nullptr || node->op != GGML_OP_MUL_MAT || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+@@ -3751,12 +4063,43 @@ static void ggml_cuda_glimmer_q4k_prepare_graph_locked(ggml_backend_cuda_context
+             continue;
+         }
+ 
++        bool dup = false;
++        for (const auto & c : candidates) {
++            if (c.src0->data == src0->data && c.src0->ne[0] == src0->ne[0] &&
++                    c.src0->ne[1] == src0->ne[1] && c.src0->nb[1] == src0->nb[1]) {
++                dup = true;
++                break;
++            }
++        }
++        if (!dup) {
++            candidates.push_back({ src0, ggml_cuda_glimmer_q4k_inplace_takes(src0), ggml_nbytes(src0) });
++        }
++    }
++
++    if (ggml_cuda_glimmer_q4k_inplace_enabled() && candidates.size() > 1) {
++        std::stable_sort(candidates.begin(), candidates.end(), [](const pack_candidate & a, const pack_candidate & b) {
++            if (a.inplace != b.inplace) {
++                return a.inplace > b.inplace; // in-place first
++            }
++            if (a.inplace) {
++                return a.orig_bytes > b.orig_bytes; // largest (head) first
++            }
++            return false;
++        });
++    }
++
++    for (const auto & cand : candidates) {
++        const ggml_tensor * src0 = cand.src0;
++        if (ggml_cuda_glimmer_q4k_lookup_or_expire_oom(src0, cur_oom_gen)) {
++            continue;
++        }
++
+         const ggml_cuda_glimmer_q4k_layout layout = ggml_cuda_glimmer_q4k_make_layout(src0->ne[0], src0->ne[1]);
+-        const uint64_t need_bytes = static_cast<uint64_t>(layout.nbytes);
++        const uint64_t need_bytes = static_cast<uint64_t>(cand.inplace ? layout.inplace_nbytes : layout.nbytes);
+         const uint64_t cur_bytes  = ggml_cuda_glimmer_q4k_stats.packed_bytes_cur.load(std::memory_order_relaxed);
+ 
+         bool refuse_oom = sim_oom;
+-        if (!refuse_oom && max_bytes > 0 && (need_bytes > max_bytes || cur_bytes > max_bytes - need_bytes)) {
++        if (!refuse_oom && !cand.inplace && max_bytes > 0 && (need_bytes > max_bytes || cur_bytes > max_bytes - need_bytes)) {
+             refuse_oom = true;
+         }
+         if (!refuse_oom && !reserve_explicit_zero) {
+@@ -3788,15 +4131,24 @@ static void ggml_cuda_glimmer_q4k_prepare_graph_locked(ggml_backend_cuda_context
+             entry.nb01      = src0->nb[1];
+             entry.device    = cuda_ctx.device;
+             entry.packed    = nullptr;
++            entry.in_place  = false;
+             entry.layout    = layout;
+             entry.status    = GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM;
+         } else {
+-            // Drain any previously enqueued cross-stream async writes to weights before reading src0->data.
++            // Drain any previously enqueued cross-stream async writes/reads before reading or overwriting src0->data.
+             if (!device_synced_for_pack) {
++                if (cand.inplace) {
++                    std::unique_lock<std::mutex> glock(ggml_cuda_lock);
++                    ggml_cuda_lock_cv.wait(glock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
++                }
+                 CUDA_CHECK(cudaDeviceSynchronize());
+                 device_synced_for_pack = true;
+             }
+-            ggml_cuda_glimmer_q4k_check_and_pack(src0, cuda_ctx.device, cuda_ctx.stream(), &entry);
++            if (cand.inplace) {
++                ggml_cuda_glimmer_q4k_check_and_pack_inplace(src0, cuda_ctx.device, cuda_ctx.stream(), &entry);
++            } else {
++                ggml_cuda_glimmer_q4k_check_and_pack(src0, cuda_ctx.device, cuda_ctx.stream(), &entry);
++            }
+ #if defined(GGML_USE_HIP)
+             const cudaError_t last_err = hipPeekAtLastError();
+ #else
+@@ -3814,9 +4166,157 @@ static void ggml_cuda_glimmer_q4k_prepare_graph_locked(ggml_backend_cuda_context
+         }
+ 
+         if (!ggml_cuda_glimmer_q4k_insert_with_oom_gen(src0->buffer, entry, cur_oom_gen)) {
++            if (entry.in_place) {
++                ggml_cuda_glimmer_q4k_restore_inplace_entry(entry, cuda_ctx.stream());
++                GGML_ABORT("glimmer-q4k-inplace: unexpected failed table insert after in-place pack at %p", entry.src0_data);
++            }
+             ggml_cuda_glimmer_q4k_free_packed(entry);
+         }
+     }
++
++    // Pass 2.5 (Hard Stop 1): if any tensor is packed in place, allow it ONLY as src[0] of a plain
++    // GGML_OP_MUL_MAT with the exact key (no views, no other op, no other source slot). Anything else aborts.
++    if (ggml_cuda_glimmer_q4k_has_inplace() && ggml_cuda_glimmer_q4k_test_bypass_stop1.load(std::memory_order_acquire) == 0) {
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            const ggml_tensor * node = cgraph->nodes[i];
++            if (node == nullptr || ggml_cuda_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++                continue;
++            }
++            for (int j = 0; j < GGML_MAX_SRC; ++j) {
++                const ggml_tensor * src = node->src[j];
++                if (src == nullptr || src->data == nullptr) {
++                    continue;
++                }
++                ggml_backend_buffer_t sbuf = ggml_cuda_glimmer_q4k_resolve_buffer(src);
++                if (sbuf == nullptr || !ggml_backend_buffer_is_cuda(sbuf)) {
++                    continue;
++                }
++                auto * sctx = (ggml_backend_cuda_buffer_context *) sbuf->context;
++                if (sctx == nullptr || sctx->glimmer_q4k_entry_count.load(std::memory_order_acquire) == 0) {
++                    continue;
++                }
++                const size_t span = ggml_cuda_glimmer_q4k_tensor_span(src);
++                if (span == 0) {
++                    continue;
++                }
++                const uintptr_t s_start = reinterpret_cast<uintptr_t>(src->data);
++                const uintptr_t s_end   = s_start > UINTPTR_MAX - span ? UINTPTR_MAX : s_start + span;
++                std::lock_guard<std::mutex> elock(sctx->glimmer_q4k_mutex);
++                for (const auto & slot : sctx->glimmer_q4k_entries) {
++                    const auto & e = slot.entry;
++                    if (e.status != GGML_CUDA_GLIMMER_Q4K_OK || !e.in_place || e.packed == nullptr) {
++                        continue;
++                    }
++                    const uintptr_t e_start = reinterpret_cast<uintptr_t>(e.src0_data);
++                    const uintptr_t e_end   = e_start > UINTPTR_MAX - e.layout.orig_nbytes ? UINTPTR_MAX : e_start + e.layout.orig_nbytes;
++                    if (s_start < e_end && e_start < s_end) {
++                        const bool allowed =
++                            node->op == GGML_OP_MUL_MAT &&
++                            j == 0 &&
++                            src->view_src == nullptr &&
++                            src->type == GGML_TYPE_Q4_K &&
++                            src->data == e.src0_data &&
++                            src->ne[0] == e.ne00 &&
++                            src->ne[1] == e.ne01 &&
++                            src->nb[1] == e.nb01 &&
++                            src->ne[2] == 1 &&
++                            src->ne[3] == 1;
++                        if (!allowed) {
++                            GGML_ABORT("glimmer-q4k-inplace: Hard Stop 1: op %s (node '%s') src[%d] ('%s', type=%s, data=%p, view=%d, ne=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "]) touches in-place packed tensor at %p (%" PRId64 " x %" PRId64 "); refusing to compute on packed bytes",
++                                ggml_op_name(node->op), node->name, j, src->name, ggml_type_name(src->type),
++                                src->data, (int) (src->view_src != nullptr),
++                                src->ne[0], src->ne[1], src->ne[2], src->ne[3],
++                                e.src0_data, e.ne01, e.ne00);
++                        }
++                        break; // exact disjoint tensor matched and allowed
++                    }
++                }
++            }
++        }
++    }
++
++    // Pass 3: reserve per-context rebuild scratch (at most 143 MiB) if any MUL_MAT in this graph
++    // reads an in-place packed tensor on the stock fallback path (1-2 rows, fused 1-row, O > 32 rows, refused).
++    if (ggml_cuda_glimmer_q4k_has_inplace()) {
++        const auto align128 = [](size_t n) -> size_t { return (n + 127ULL) & ~127ULL; };
++        size_t need_rebuild  = 0;
++        size_t min_row_bytes = 0;
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            const ggml_tensor * node = cgraph->nodes[i];
++            if (node == nullptr || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++                continue;
++            }
++            if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[0]->type == GGML_TYPE_Q4_K) {
++                ggml_cuda_glimmer_q4k_entry e;
++                if (ggml_cuda_glimmer_q4k_lookup(node->src[0], &e) &&
++                        e.status == GGML_CUDA_GLIMMER_Q4K_OK && e.in_place && e.device == cuda_ctx.device) {
++                    const bool scale_fold = ggml_get_src_scale(node, 0) != nullptr;
++                    const bool packed_runs = !scale_fold &&
++                        ggml_cuda_glimmer_q4k_supported(node->src[0], node->src[1], node, cc) == GGML_CUDA_GLIMMER_Q4K_OK &&
++                        ggml_cuda_glimmer_q4k_wide_ready(cuda_ctx, node->src[1]);
++                    if (!packed_runs) {
++                        need_rebuild  = std::max(need_rebuild, std::min(align128(e.layout.orig_nbytes), GGML_CUDA_GLIMMER_Q4K_REBUILD_SCRATCH_MAX));
++                        min_row_bytes = std::max(min_row_bytes, align128(node->src[0]->nb[1]));
++                    }
++                }
++            } else if (node->op == GGML_OP_GLU && node->src[0] != nullptr && node->src[1] != nullptr &&
++                    node->src[0]->op == GGML_OP_MUL_MAT && node->src[1]->op == GGML_OP_MUL_MAT) {
++                const ggml_tensor * gate_w = node->src[0]->src[0];
++                const ggml_tensor * up_w   = node->src[1]->src[0];
++                if (gate_w != nullptr && up_w != nullptr && gate_w->type == GGML_TYPE_Q4_K && up_w->type == GGML_TYPE_Q4_K) {
++                    ggml_cuda_glimmer_q4k_entry eg, eu;
++                    const bool ing = ggml_cuda_glimmer_q4k_lookup(gate_w, &eg) && eg.status == GGML_CUDA_GLIMMER_Q4K_OK && eg.in_place && eg.device == cuda_ctx.device;
++                    const bool inu = ggml_cuda_glimmer_q4k_lookup(up_w, &eu)   && eu.status == GGML_CUDA_GLIMMER_Q4K_OK && eu.in_place && eu.device == cuda_ctx.device;
++                    if (ing || inu) {
++                        const bool up_packed = ggml_cuda_glimmer_q4k_supported(up_w, node->src[1]->src[1], node->src[1], cc) == GGML_CUDA_GLIMMER_Q4K_OK &&
++                            ggml_cuda_glimmer_q4k_wide_ready(cuda_ctx, node->src[1]->src[1]);
++                        if (!up_packed) {
++                            const size_t pair_bytes = (ing ? align128(eg.layout.orig_nbytes) : 0) + (inu ? align128(eu.layout.orig_nbytes) : 0);
++                            if (pair_bytes <= GGML_CUDA_GLIMMER_Q4K_REBUILD_SCRATCH_MAX) {
++                                need_rebuild = std::max(need_rebuild, pair_bytes);
++                            }
++                            if (ing) { min_row_bytes = std::max(min_row_bytes, align128(gate_w->nb[1])); }
++                            if (inu) { min_row_bytes = std::max(min_row_bytes, align128(up_w->nb[1])); }
++                        }
++                    }
++                }
++            }
++        }
++        if (need_rebuild > cuda_ctx.glimmer_rebuild_scratch_size) {
++            void * ptr = nullptr;
++            size_t alloc_size = need_rebuild;
++            cudaError_t err = cudaErrorMemoryAllocation;
++            // If full request fails under memory pressure, try progressively smaller sizes; row slicing handles any size >= 1 row.
++            while (alloc_size > cuda_ctx.glimmer_rebuild_scratch_size) {
++                err = ggml_cuda_device_malloc(&ptr, alloc_size, cuda_ctx.device);
++                if (err == cudaSuccess) {
++                    break;
++                }
++                if (err != cudaErrorMemoryAllocation) {
++                    CUDA_CHECK(err);
++                }
++                (void) cudaGetLastError();
++                if (alloc_size <= min_row_bytes) {
++                    break;
++                }
++                alloc_size = std::max(min_row_bytes, align128(alloc_size / 2));
++            }
++            if (err == cudaSuccess && ptr != nullptr) {
++                CUDA_CHECK(cudaDeviceSynchronize());
++#ifdef USE_CUDA_GRAPH
++                cuda_ctx.cuda_graphs.clear();
++#endif // USE_CUDA_GRAPH
++                if (cuda_ctx.glimmer_rebuild_scratch != nullptr) {
++                    CUDA_CHECK(cudaFree(cuda_ctx.glimmer_rebuild_scratch));
++                }
++                cuda_ctx.glimmer_rebuild_scratch      = ptr;
++                cuda_ctx.glimmer_rebuild_scratch_size = alloc_size;
++            } else if (cuda_ctx.glimmer_rebuild_scratch == nullptr || cuda_ctx.glimmer_rebuild_scratch_size < min_row_bytes) {
++                GGML_ABORT("glimmer-q4k-inplace: failed to allocate rebuild scratch (need %.1f MiB, min %.1f KiB) on device %d: %s",
++                    need_rebuild / 1024.0 / 1024.0, min_row_bytes / 1024.0, cuda_ctx.device, cudaGetErrorString(err));
++            }
++        }
++    }
+ }
+ 
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 4d3548458..843b9bd0d 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -343,6 +343,10 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
+ 
+ // returns true if the GEMM applied the weight scale of dst
+ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    // Hard Stop 2: BLAS must never read in-place packed Q4_K bytes directly.
++    if (src0->type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_assert_not_inplace(src0->data, ggml_nbytes(src0), __func__);
++    }
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     const ggml_prec prec = ggml_prec_get_acc(dst);
+     ggml_type compute_type = src0->type;
+@@ -562,24 +566,11 @@ static bool ggml_cuda_mul_mat_col_groups(
+ #endif // defined(GGML_USE_HIP)
+ }
+ 
+-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
+-// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+-static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++static bool ggml_cuda_mul_mat_stock_body(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++        const bool scale_fold, ggml_cuda_mm_fusion_args_host & fusion) {
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+-    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+-        return false;
+-    }
+-
+-    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+-        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+-    ggml_cuda_mm_fusion_args_host fusion = {};
+-    if (scale_fold) {
+-        fusion.x_scale   = ggml_get_src_scale(dst, 0);
+-        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+-    }
+-
+     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+     // Therefore, in such cases use cuBLAS.
+@@ -597,32 +588,6 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
+     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+ 
+-    if (ggml_cuda_glimmer_q4k_enabled() && src0->type == GGML_TYPE_Q4_K) {
+-        if (scale_fold) {
+-            ggml_cuda_glimmer_q4k_stat_refused(GGML_CUDA_GLIMMER_Q4K_REFUSED_TYPE);
+-        } else {
+-            const ggml_cuda_glimmer_q4k_status st = ggml_cuda_glimmer_q4k_supported(src0, src1, dst, cc);
+-            if (st == GGML_CUDA_GLIMMER_Q4K_OK && !ggml_cuda_glimmer_q4k_wide_ready(ctx, src1)) {
+-                ggml_cuda_glimmer_q4k_stat_refused(GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM);
+-            } else if (st == GGML_CUDA_GLIMMER_Q4K_OK) {
+-                ggml_cuda_glimmer_q4k_entry entry;
+-                if (ggml_cuda_glimmer_q4k_lookup(src0, &entry)) {
+-                    if (entry.status == GGML_CUDA_GLIMMER_Q4K_OK && entry.packed != nullptr && entry.device == ctx.device) {
+-                        ggml_cuda_glimmer_q4k_mul_mat(ctx, entry, src0, src1, dst);
+-                        ggml_cuda_glimmer_q4k_stat_dispatch(ne01, ne11, ne00);
+-                        return false;
+-                    }
+-                    ggml_cuda_glimmer_q4k_stat_refused(
+-                        entry.status == GGML_CUDA_GLIMMER_Q4K_OK ? GGML_CUDA_GLIMMER_Q4K_REFUSED_DEVICE : entry.status);
+-                } else {
+-                    ggml_cuda_glimmer_q4k_stat_refused(GGML_CUDA_GLIMMER_Q4K_REFUSED_GRAPH);
+-                }
+-            } else {
+-                ggml_cuda_glimmer_q4k_stat_refused(st);
+-            }
+-        }
+-    }
+-
+     if (!use_mmq_few && !scale_fold && ggml_cuda_mul_mat_col_groups(ctx, src0, src1, dst, cc, warp_size)) {
+         return false;
+     }
+@@ -681,6 +646,120 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+ }
+ 
++// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
++// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
++static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    GGML_TENSOR_BINARY_OP_LOCALS
++
++    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
++        return false;
++    }
++
++    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
++    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
++        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
++    ggml_cuda_mm_fusion_args_host fusion = {};
++    if (scale_fold) {
++        fusion.x_scale   = ggml_get_src_scale(dst, 0);
++        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
++    }
++
++    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
++        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
++    const bool stock_quant_types = !bad_padding_clear &&
++        (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
++        (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
++
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++
++    if (stock_quant_types && ggml_cuda_glimmer_q4k_enabled() && src0->type == GGML_TYPE_Q4_K) {
++        if (scale_fold) {
++            ggml_cuda_glimmer_q4k_stat_refused(GGML_CUDA_GLIMMER_Q4K_REFUSED_TYPE);
++        } else {
++            const ggml_cuda_glimmer_q4k_status st = ggml_cuda_glimmer_q4k_supported(src0, src1, dst, cc);
++            if (st == GGML_CUDA_GLIMMER_Q4K_OK && !ggml_cuda_glimmer_q4k_wide_ready(ctx, src1)) {
++                ggml_cuda_glimmer_q4k_stat_refused(GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM);
++            } else if (st == GGML_CUDA_GLIMMER_Q4K_OK) {
++                ggml_cuda_glimmer_q4k_entry entry;
++                if (ggml_cuda_glimmer_q4k_lookup(src0, &entry)) {
++                    if (entry.status == GGML_CUDA_GLIMMER_Q4K_OK && entry.packed != nullptr && entry.device == ctx.device) {
++                        ggml_cuda_glimmer_q4k_mul_mat(ctx, entry, src0, src1, dst);
++                        ggml_cuda_glimmer_q4k_stat_dispatch(ne01, ne11, ne00);
++                        return false;
++                    }
++                    ggml_cuda_glimmer_q4k_stat_refused(
++                        entry.status == GGML_CUDA_GLIMMER_Q4K_OK ? GGML_CUDA_GLIMMER_Q4K_REFUSED_DEVICE : entry.status);
++                } else {
++                    ggml_cuda_glimmer_q4k_stat_refused(GGML_CUDA_GLIMMER_Q4K_REFUSED_GRAPH);
++                }
++            } else {
++                ggml_cuda_glimmer_q4k_stat_refused(st);
++            }
++        }
++    }
++
++    // If src0 is packed in place and this product falls back to stock (1-2 rows, O > 32 rows, refused, etc.),
++    // rebuild canonical Q4_K bytes into the 143 MiB rebuild scratch (in row slices if larger than scratch).
++    if (ggml_cuda_glimmer_q4k_has_inplace() && src0->type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_entry entry;
++        if (ggml_cuda_glimmer_q4k_lookup(src0, &entry) &&
++                entry.status == GGML_CUDA_GLIMMER_Q4K_OK && entry.in_place && entry.device == ctx.device) {
++            void * scratch = nullptr;
++            size_t scratch_size = 0;
++            ggml_cuda_pool_alloc<char> pool_scratch(ctx.pool());
++            if (ctx.curr_stream_no == 0 && ctx.glimmer_rebuild_scratch != nullptr) {
++                scratch      = ctx.glimmer_rebuild_scratch;
++                scratch_size = ctx.glimmer_rebuild_scratch_size;
++            } else {
++                scratch_size = std::min(entry.layout.orig_nbytes, GGML_CUDA_GLIMMER_Q4K_REBUILD_SCRATCH_MAX);
++                scratch      = pool_scratch.alloc(scratch_size);
++            }
++            if (entry.layout.orig_nbytes <= scratch_size) {
++                ggml_cuda_glimmer_q4k_rebuild_rows(entry, 0, ne01, scratch, ctx.stream());
++                ggml_tensor s0 = *src0;
++                s0.data = scratch;
++                return ggml_cuda_mul_mat_stock_body(ctx, &s0, src1, dst, scale_fold, fusion);
++            }
++            int64_t chunk_rows = (int64_t) (scratch_size / src0->nb[1]);
++            if (chunk_rows >= 128) {
++                chunk_rows = (chunk_rows / 128) * 128;
++            }
++            GGML_ASSERT(chunk_rows >= 1);
++            bool scale_applied = false;
++            const bool need_contig_dst = !stock_quant_types && dst->ne[1] > 1;
++            for (int64_t row0 = 0; row0 < ne01; row0 += chunk_rows) {
++                const int64_t n_rows = std::min(chunk_rows, ne01 - row0);
++                ggml_cuda_glimmer_q4k_rebuild_rows(entry, row0, n_rows, scratch, ctx.stream());
++                ggml_tensor s0 = *src0;
++                s0.data  = scratch;
++                s0.ne[1] = n_rows;
++                ggml_tensor d = *dst;
++                d.data  = (char *) dst->data + row0 * dst->nb[0];
++                d.ne[0] = n_rows;
++                bool applied = false;
++                if (need_contig_dst) {
++                    const size_t col_bytes = (size_t) n_rows * d.nb[0];
++                    ggml_cuda_pool_alloc<char> d_contig(ctx.pool(), col_bytes * (size_t) d.ne[1]);
++                    ggml_tensor dc = d;
++                    dc.data  = d_contig.get();
++                    dc.nb[1] = col_bytes;
++                    dc.nb[2] = col_bytes * (size_t) dc.ne[1];
++                    dc.nb[3] = dc.nb[2];
++                    applied = ggml_cuda_mul_mat_stock_body(ctx, &s0, src1, &dc, scale_fold, fusion);
++                    CUDA_CHECK(cudaMemcpy2DAsync(d.data, d.nb[1], dc.data, dc.nb[1], col_bytes, (size_t) d.ne[1], cudaMemcpyDeviceToDevice, ctx.stream()));
++                } else {
++                    applied = ggml_cuda_mul_mat_stock_body(ctx, &s0, src1, &d, scale_fold, fusion);
++                }
++                GGML_ASSERT(row0 == 0 || applied == scale_applied);
++                scale_applied = applied;
++            }
++            return scale_applied;
++        }
++    }
++
++    return ggml_cuda_mul_mat_stock_body(ctx, src0, src1, dst, scale_fold, fusion);
++}
++
+ // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+ // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 1dd9e1a4b..84eb7e2e2 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -4,6 +4,7 @@
+ #include "common-float.cuh"
+ #include "common-math.cuh"
+ #include "mmq-few.cuh"
++#include "mmq-glimmer-q4k.cuh"
+ #include "convert.cuh"
+ #include "cp-async.cuh"
+ #include "mma.cuh"
+@@ -1660,6 +1661,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+     GGML_ASSERT(nb0  == ggml_type_size(dst->type));
+     GGML_ASSERT(ne00 % QK_K == 0);
+ 
++    // Hard Stop 2: stock few-row MMQ must never read in-place packed Q4_K bytes directly.
++    if (src0->type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_assert_not_inplace(src0->data, ggml_nbytes(src0), __func__);
++    }
++
+     if (mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
+         GGML_ASSERT(!ids && !fusion);
+         ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst);
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k-stats.cuh b/ggml/src/ggml-cuda/mmq-glimmer-q4k-stats.cuh
+index 2b46e873d..719e9a7f3 100644
+--- a/ggml/src/ggml-cuda/mmq-glimmer-q4k-stats.cuh
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k-stats.cuh
+@@ -7,4 +7,5 @@
+ 
+ void ggml_cuda_glimmer_q4k_stat_dispatch(int64_t M, int64_t N, int64_t K);
+ void ggml_cuda_glimmer_q4k_stat_refused(int status);
++void ggml_cuda_glimmer_q4k_stat_rebuild(int64_t nrows, int64_t nunits);
+ void ggml_cuda_glimmer_q4k_print_stats();
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cu b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cu
+index 694a0a5a5..b411dd1df 100644
+--- a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cu
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cu
+@@ -29,11 +29,14 @@
+ #include "common-float.cuh"
+ #include "common-math.cuh"
+ #include "mmq-glimmer-q4k.cuh"
++#include "mmq-glimmer-q4k-stats.cuh"
+ #include "quantize.cuh"
+ 
+ #include "ggml-backend-impl.h"
+ 
++#include <cinttypes>
+ #include <cstdlib>
++#include <vector>
+ 
+ #if defined(GGML_USE_HIP)
+ 
+@@ -321,6 +324,152 @@ static __global__ void glimmer_q4k_pack_kernel(
+     w_sb[b] = make_float2(dm.x*float(sc), -(dm.y*float(mn)));
+ }
+ 
++// In-place reversible pack: writes planes 0 (qs), 1 (meta: S, B), 2 (raw_dm: 4B), 3 (raw_sm: 2B) into temporary buffer.
++static __global__ void glimmer_q4k_pack_inplace_kernel(
++        const char * GGML_CUDA_RESTRICT x,
++        uint4 * GGML_CUDA_RESTRICT w_qs, float2 * GGML_CUDA_RESTRICT w_sb,
++        uint32_t * GGML_CUDA_RESTRICT raw_dm, uint16_t * GGML_CUDA_RESTRICT raw_sm,
++        const int64_t nunits, const int64_t nrows, const int64_t nblocks_pad) {
++    const int64_t b = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
++    if (b >= nblocks_pad) {
++        return;
++    }
++    const int64_t group = nunits*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t rg    = b / group;
++    const int64_t rem   = b - rg*group;
++    const int64_t g     = rem / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t row   = rg*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP + rem % GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++
++    if (row >= nrows) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            w_qs[b*8 + i] = make_uint4(0, 0, 0, 0);
++        }
++        w_sb[b] = make_float2(0.0f, 0.0f);
++        return;
++    }
++    const int64_t nat = row*nunits + g;
++    const char *  bx  = x + nat*GLQ_BLOCK_Q4K;
++    const int4    hdr = *(const int4 *) bx;
++    unsigned int sc, mn;
++    glimmer_q4k_is_uniform(hdr, sc, mn);
++    const float2 dm = __half22float2(*(const half2 *) &hdr.x);
++    const uint4 * qs = (const uint4 *) (bx + 16);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        w_qs[b*8 + i] = qs[i];
++    }
++    w_sb[b]     = make_float2(dm.x*float(sc), -(dm.y*float(mn)));
++    raw_dm[nat] = (uint32_t) hdr.x;
++    raw_sm[nat] = (uint16_t) (sc | (mn << 6));
++}
++
++// Verifies EVERY block of the temporary packed copy against the original tensor BEFORE overwriting in place.
++// Checks all 144 rebuilt bytes and (S, B) for real rows, and zero fill for padding rows.
++static __global__ void glimmer_q4k_verify_inplace_kernel(
++        const char * GGML_CUDA_RESTRICT orig,
++        const uint4 * GGML_CUDA_RESTRICT w_qs, const float2 * GGML_CUDA_RESTRICT w_sb,
++        const uint32_t * GGML_CUDA_RESTRICT raw_dm, const uint16_t * GGML_CUDA_RESTRICT raw_sm,
++        int * GGML_CUDA_RESTRICT bad,
++        const int64_t nunits, const int64_t nrows, const int64_t nblocks_pad) {
++    const int64_t pb = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
++    if (pb >= nblocks_pad) {
++        return;
++    }
++    const int64_t group = nunits*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t rg    = pb / group;
++    const int64_t rem   = pb - rg*group;
++    const int64_t g     = rem / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t row   = rg*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP + rem % GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++
++    if (row >= nrows) {
++        bool ok = true;
++        const uint4 * pack_qs = w_qs + pb*8;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const uint4 q = pack_qs[i];
++            ok = ok && (q.x == 0 && q.y == 0 && q.z == 0 && q.w == 0);
++        }
++        const float2 sb = w_sb[pb];
++        ok = ok && (__float_as_uint(sb.x) == 0 && __float_as_uint(sb.y) == 0);
++        if (!ok) {
++            atomicOr(bad, 1);
++        }
++        return;
++    }
++
++    const int64_t nat     = row*nunits + g;
++    const uint32_t dm_raw = raw_dm[nat];
++    const uint16_t sm     = raw_sm[nat];
++    const unsigned int sc = sm & 63u;
++    const unsigned int mn = (sm >> 6) & 63u;
++    const unsigned int w0 = (sc | ((sc >> 4) << 6))*0x01010101u;
++    const unsigned int w1 = (mn | ((mn >> 4) << 6))*0x01010101u;
++    const unsigned int w2 = ((sc & 15u) | ((mn & 15u) << 4))*0x01010101u;
++
++    const char * bx = orig + nat*GLQ_BLOCK_Q4K;
++    const int4 orig_hdr = *(const int4 *) bx;
++    bool ok = ((uint32_t) orig_hdr.x == dm_raw) &&
++              ((uint32_t) orig_hdr.y == w0) &&
++              ((uint32_t) orig_hdr.z == w1) &&
++              ((uint32_t) orig_hdr.w == w2);
++    const float2 dm      = __half22float2(*(const half2 *) &dm_raw);
++    const float2 want_sb = make_float2(dm.x*float(sc), -(dm.y*float(mn)));
++    const float2 got_sb  = w_sb[pb];
++    ok = ok && (__float_as_uint(got_sb.x) == __float_as_uint(want_sb.x)) &&
++               (__float_as_uint(got_sb.y) == __float_as_uint(want_sb.y));
++    const uint4 * orig_qs = (const uint4 *) (bx + 16);
++    const uint4 * pack_qs = w_qs + pb*8;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const uint4 a = orig_qs[i];
++        const uint4 b = pack_qs[i];
++        ok = ok && (a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w);
++    }
++    if (!ok) {
++        atomicOr(bad, 1);
++    }
++}
++
++// Rebuilds canonical block_q4_K rows [row0, row0 + nrows_out) from an in-place packed entry into dst.
++static __global__ void glimmer_q4k_rebuild_rows_kernel(
++        const uint4 * GGML_CUDA_RESTRICT w_qs,
++        const uint32_t * GGML_CUDA_RESTRICT raw_dm, const uint16_t * GGML_CUDA_RESTRICT raw_sm,
++        char * GGML_CUDA_RESTRICT dst,
++        const int64_t nunits, const int64_t row0, const int64_t nrows_out) {
++    const int64_t idx   = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
++    const int64_t total = nrows_out*nunits;
++    if (idx >= total) {
++        return;
++    }
++    const int64_t rel_row = idx / nunits;
++    const int64_t g       = idx - rel_row*nunits;
++    const int64_t row     = row0 + rel_row;
++    const int64_t nat     = row*nunits + g;
++    const int64_t rg      = row / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t r       = row - rg*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    const int64_t pb      = (rg*nunits + g)*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP + r;
++
++    const uint32_t dm_raw = raw_dm[nat];
++    const uint16_t sm     = raw_sm[nat];
++    const unsigned int sc = sm & 63u;
++    const unsigned int mn = (sm >> 6) & 63u;
++    int4 hdr;
++    hdr.x = (int) dm_raw;
++    hdr.y = (int) ((sc | ((sc >> 4) << 6))*0x01010101u);
++    hdr.z = (int) ((mn | ((mn >> 4) << 6))*0x01010101u);
++    hdr.w = (int) (((sc & 15u) | ((mn & 15u) << 4))*0x01010101u);
++
++    char * out = dst + idx*GLQ_BLOCK_Q4K;
++    *(int4 *) out = hdr;
++    const uint4 * pack_qs = w_qs + pb*8;
++    uint4 *       out_qs  = (uint4 *) (out + 16);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        out_qs[i] = pack_qs[i];
++    }
++}
++
+ static void glimmer_q4k_launch(
+         const ggml_cuda_glimmer_q4k_entry & entry, const int4 * y, float * dst, const int ncols, const int stride_col_dst,
+         const int mode, const bool allow_half, cudaStream_t stream) {
+@@ -366,6 +515,40 @@ bool ggml_cuda_glimmer_q4k_enabled() {
+ #endif
+ }
+ 
++bool ggml_cuda_glimmer_q4k_inplace_enabled() {
++#if defined(GGML_USE_HIP)
++    static const bool enabled = ggml_cuda_glimmer_q4k_enabled() && glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_INPLACE", 0) == 1;
++    return enabled;
++#else
++    return false;
++#endif
++}
++
++bool ggml_cuda_glimmer_q4k_inplace_o_enabled() {
++#if defined(GGML_USE_HIP)
++    static const bool enabled = ggml_cuda_glimmer_q4k_inplace_enabled() && glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_INPLACE_O", 0) == 1;
++    return enabled;
++#else
++    return false;
++#endif
++}
++
++bool ggml_cuda_glimmer_q4k_inplace_takes(const ggml_tensor * src0) {
++    if (!ggml_cuda_glimmer_q4k_inplace_enabled() || src0 == nullptr) {
++        return false;
++    }
++    // Require ne[0] % 512 == 0 so stock kernels' row padding assumptions hold in the rebuild scratch without tail NaNs.
++    if (src0->ne[0] % 512 != 0) {
++        return false;
++    }
++    // Step 2 keeps attention output matrix O (4096 x 6656) doubled unless GGML_HIP_GLIMMER_Q4K_INPLACE_O=1 (Step 3).
++    if (src0->ne[0] == 4096 && src0->ne[1] == 6656 && !ggml_cuda_glimmer_q4k_inplace_o_enabled()) {
++        return false;
++    }
++    const ggml_cuda_glimmer_q4k_layout l = ggml_cuda_glimmer_q4k_make_layout(src0->ne[0], src0->ne[1]);
++    return l.inplace_nbytes <= l.orig_nbytes;
++}
++
+ const char * ggml_cuda_glimmer_q4k_status_name(const ggml_cuda_glimmer_q4k_status status) {
+     switch (status) {
+         case GGML_CUDA_GLIMMER_Q4K_OK:                 return "ok";
+@@ -541,11 +724,250 @@ ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_check_and_pack(
+ 
+ void ggml_cuda_glimmer_q4k_free_packed(ggml_cuda_glimmer_q4k_entry & entry) {
+     if (entry.packed != nullptr) {
+-        CUDA_CHECK(cudaFree(entry.packed));
+-        entry.packed = nullptr;
++        if (!entry.in_place) {
++            CUDA_CHECK(cudaFree(entry.packed));
++        }
++        entry.packed   = nullptr;
++        entry.in_place = false;
+     }
+ }
+ 
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_check_and_pack_inplace(
++        const ggml_tensor * src0, const int device, cudaStream_t stream, ggml_cuda_glimmer_q4k_entry * entry) {
++    *entry = ggml_cuda_glimmer_q4k_entry();
++    entry->src0_data = src0->data;
++    entry->ne00      = src0->ne[0];
++    entry->ne01      = src0->ne[1];
++    entry->nb01      = src0->nb[1];
++    entry->device    = device;
++    entry->layout    = ggml_cuda_glimmer_q4k_make_layout(src0->ne[0], src0->ne[1]);
++    entry->status    = GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM;
++    entry->in_place  = false;
++#if defined(GGML_USE_HIP)
++    const ggml_cuda_glimmer_q4k_layout & l = entry->layout;
++    if (l.inplace_nbytes > l.orig_nbytes) {
++        return ggml_cuda_glimmer_q4k_check_and_pack(src0, device, stream, entry);
++    }
++    const int64_t nblocks     = l.nrows*l.nunits;
++    const int64_t nblocks_pad = l.nrows_pad*l.nunits;
++    const dim3 block_dims(256, 1, 1);
++
++    // 1. Check uniformity of every block before allocating the temporary or touching src0->data.
++    int * flag_dev = nullptr;
++    cudaError_t err = cudaMalloc((void **) &flag_dev, sizeof(int));
++    if (err == cudaErrorMemoryAllocation) {
++        (void) cudaGetLastError();
++        entry->status = GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM;
++        return entry->status;
++    }
++    CUDA_CHECK(err);
++    int flag_host = 0;
++    CUDA_CHECK(cudaMemsetAsync(flag_dev, 0, sizeof(int), stream));
++    {
++        const dim3 block_nums((nblocks + 255) / 256, 1, 1);
++        const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++        ggml_cuda_kernel_launch(glimmer_q4k_check_kernel, params, (const char *) src0->data, flag_dev, nblocks);
++    }
++    CUDA_CHECK(cudaMemcpyAsync(&flag_host, flag_dev, sizeof(int), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    if (flag_host != 0) {
++        CUDA_CHECK(cudaFree(flag_dev));
++        return entry->status; // NONUNIFORM, original untouched
++    }
++
++    // 2. Allocate one temporary buffer for the reversible 142-byte packed copy.
++    void * tmp = nullptr;
++    err = glimmer_q4k_env_int("GGML_HIP_GLIMMER_Q4K_SIMULATE_OOM", 0) != 0 ? cudaErrorMemoryAllocation : cudaMalloc(&tmp, l.inplace_nbytes);
++    if (err == cudaErrorMemoryAllocation) {
++        (void) cudaGetLastError();
++        CUDA_CHECK(cudaFree(flag_dev));
++        entry->status = GGML_CUDA_GLIMMER_Q4K_REFUSED_OOM;
++        return entry->status; // OOM, original untouched
++    }
++    CUDA_CHECK(err);
++
++    uint4 *    tmp_qs  = (uint4 *)    ((char *) tmp + l.qs_offset);
++    float2 *   tmp_sb  = (float2 *)   ((char *) tmp + l.meta_offset);
++    uint32_t * tmp_dm  = (uint32_t *) ((char *) tmp + l.raw_dm_offset);
++    uint16_t * tmp_sm  = (uint16_t *) ((char *) tmp + l.raw_sm_offset);
++
++    // 3. Pack into tmp.
++    {
++        const dim3 block_nums((nblocks_pad + 255) / 256, 1, 1);
++        const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++        ggml_cuda_kernel_launch(glimmer_q4k_pack_inplace_kernel, params,
++            (const char *) src0->data, tmp_qs, tmp_sb, tmp_dm, tmp_sm, l.nunits, l.nrows, nblocks_pad);
++    }
++
++    // 4. Verify EVERY block (all 144 rebuilt bytes + S,B + zero padding) on GPU before overwriting anything.
++    flag_host = 0;
++    CUDA_CHECK(cudaMemsetAsync(flag_dev, 0, sizeof(int), stream));
++    {
++        const dim3 block_nums((nblocks_pad + 255) / 256, 1, 1);
++        const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++        ggml_cuda_kernel_launch(glimmer_q4k_verify_inplace_kernel, params,
++            (const char *) src0->data, tmp_qs, tmp_sb, tmp_dm, tmp_sm, flag_dev, l.nunits, l.nrows, nblocks_pad);
++    }
++    CUDA_CHECK(cudaMemcpyAsync(&flag_host, flag_dev, sizeof(int), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(flag_dev));
++    if (flag_host != 0) {
++        CUDA_CHECK(cudaFree(tmp));
++        GGML_LOG_WARN("%s: in-place verification failed for %p (%" PRId64 " x %" PRId64 "), leaving original untouched\n",
++            __func__, src0->data, src0->ne[1], src0->ne[0]);
++        entry->status = GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM;
++        return entry->status;
++    }
++
++    // 5. Align packed copy inside the tensor's own slot using the single constant GGML_CUDA_GLIMMER_Q4K_INPLACE_ALIGN,
++    //    falling back to offset 0 if slack is smaller than the alignment pad.
++    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(src0->data);
++    size_t head_pad = (GGML_CUDA_GLIMMER_Q4K_INPLACE_ALIGN - (base_addr % GGML_CUDA_GLIMMER_Q4K_INPLACE_ALIGN)) % GGML_CUDA_GLIMMER_Q4K_INPLACE_ALIGN;
++    if (head_pad + l.inplace_nbytes > l.orig_nbytes) {
++        head_pad = 0;
++    }
++    char * dst_base = (char *) src0->data;
++    char * dst_pack = dst_base + head_pad;
++
++    // 6. Overwrite original slot with verified packed bytes and immediately free tmp.
++    if (head_pad > 0) {
++        CUDA_CHECK(cudaMemsetAsync(dst_base, 0, head_pad, stream));
++    }
++    CUDA_CHECK(cudaMemcpyAsync(dst_pack, tmp, l.inplace_nbytes, cudaMemcpyDeviceToDevice, stream));
++    const size_t tail_off = head_pad + l.inplace_nbytes;
++    if (tail_off < l.orig_nbytes) {
++        CUDA_CHECK(cudaMemsetAsync(dst_base + tail_off, 0, l.orig_nbytes - tail_off, stream));
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(tmp));
++
++    entry->packed   = dst_pack;
++    entry->in_place = true;
++    entry->status   = GGML_CUDA_GLIMMER_Q4K_OK;
++#else
++    GGML_UNUSED(stream);
++#endif // defined(GGML_USE_HIP)
++    return entry->status;
++}
++
++void ggml_cuda_glimmer_q4k_rebuild_rows(
++        const ggml_cuda_glimmer_q4k_entry & entry, const int64_t row0, const int64_t nrows, void * dst_dev, cudaStream_t stream) {
++#if defined(GGML_USE_HIP)
++    GGML_ASSERT(entry.status == GGML_CUDA_GLIMMER_Q4K_OK && entry.in_place && entry.packed != nullptr);
++    GGML_ASSERT(row0 >= 0 && nrows > 0 && row0 + nrows <= entry.layout.nrows);
++    const ggml_cuda_glimmer_q4k_layout & l = entry.layout;
++    const uint4 *    w_qs   = (const uint4 *)    ((const char *) entry.packed + l.qs_offset);
++    const uint32_t * raw_dm = (const uint32_t *) ((const char *) entry.packed + l.raw_dm_offset);
++    const uint16_t * raw_sm = (const uint16_t *) ((const char *) entry.packed + l.raw_sm_offset);
++    const int64_t total = nrows*l.nunits;
++    const dim3 block_dims(256, 1, 1);
++    const dim3 block_nums((total + 255) / 256, 1, 1);
++    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, 0, stream);
++    ggml_cuda_kernel_launch(glimmer_q4k_rebuild_rows_kernel, params, w_qs, raw_dm, raw_sm, (char *) dst_dev, l.nunits, row0, nrows);
++    ggml_cuda_glimmer_q4k_stat_rebuild(nrows, l.nunits);
++#else
++    GGML_UNUSED_VARS(entry, row0, nrows, dst_dev, stream);
++    GGML_ABORT("the Glimmer Q4_K in-place rebuild needs HIP");
++#endif
++}
++
++void ggml_cuda_glimmer_q4k_restore_inplace_entry(const ggml_cuda_glimmer_q4k_entry & entry, cudaStream_t stream) {
++#if defined(GGML_USE_HIP)
++    GGML_ASSERT(entry.status == GGML_CUDA_GLIMMER_Q4K_OK && entry.in_place && entry.packed != nullptr && entry.src0_data != nullptr);
++    const ggml_cuda_glimmer_q4k_layout & l = entry.layout;
++    void * tmp = nullptr;
++    const cudaError_t err = cudaMalloc(&tmp, l.orig_nbytes);
++    if (err == cudaSuccess) {
++        ggml_cuda_glimmer_q4k_rebuild_rows(entry, 0, l.nrows, tmp, stream);
++        CUDA_CHECK(cudaMemcpyAsync(const_cast<void *>(entry.src0_data), tmp, l.orig_nbytes, cudaMemcpyDeviceToDevice, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(cudaFree(tmp));
++        return;
++    }
++    if (err != cudaErrorMemoryAllocation) {
++        CUDA_CHECK(err);
++    }
++    (void) cudaGetLastError();
++
++    // GPU OOM fallback: copy packed bytes to host, rebuild on CPU, upload canonical Q4_K bytes back.
++    std::vector<uint8_t> h_pack(l.inplace_nbytes);
++    std::vector<uint8_t> h_orig(l.orig_nbytes);
++    CUDA_CHECK(cudaMemcpyAsync(h_pack.data(), entry.packed, l.inplace_nbytes, cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    const uint8_t *  w_qs   = h_pack.data() + l.qs_offset;
++    const uint32_t * raw_dm = (const uint32_t *) (h_pack.data() + l.raw_dm_offset);
++    const uint16_t * raw_sm = (const uint16_t *) (h_pack.data() + l.raw_sm_offset);
++    for (int64_t row = 0; row < l.nrows; ++row) {
++        const int64_t rg = row / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++        const int64_t r  = row - rg*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++        for (int64_t g = 0; g < l.nunits; ++g) {
++            const int64_t nat = row*l.nunits + g;
++            const int64_t pb  = (rg*l.nunits + g)*GGML_CUDA_GLIMMER_Q4K_ROW_GROUP + r;
++            uint8_t * out = h_orig.data() + size_t(nat)*GLQ_BLOCK_Q4K;
++            const uint32_t dm_raw = raw_dm[nat];
++            const uint16_t sm     = raw_sm[nat];
++            const uint32_t sc     = sm & 63u;
++            const uint32_t mn     = (sm >> 6) & 63u;
++            const uint32_t w0     = (sc | ((sc >> 4) << 6))*0x01010101u;
++            const uint32_t w1     = (mn | ((mn >> 4) << 6))*0x01010101u;
++            const uint32_t w2     = ((sc & 15u) | ((mn & 15u) << 4))*0x01010101u;
++            memcpy(out + 0,  &dm_raw, 4);
++            memcpy(out + 4,  &w0, 4);
++            memcpy(out + 8,  &w1, 4);
++            memcpy(out + 12, &w2, 4);
++            memcpy(out + 16, w_qs + size_t(pb)*128, 128);
++        }
++    }
++    CUDA_CHECK(cudaMemcpyAsync(const_cast<void *>(entry.src0_data), h_orig.data(), l.orig_nbytes, cudaMemcpyHostToDevice, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    ggml_cuda_glimmer_q4k_stat_rebuild(l.nrows, l.nunits);
++#else
++    GGML_UNUSED_VARS(entry, stream);
++    GGML_ABORT("the Glimmer Q4_K in-place restore needs HIP");
++#endif
++}
++
++bool ggml_cuda_glimmer_q4k_prepare_fused_stock(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * gate,
++        ggml_tensor & src0_out, ggml_tensor & gate_out, const ggml_tensor *& src0_use, const ggml_tensor *& gate_use) {
++    src0_use = src0;
++    gate_use = gate;
++    if (!ggml_cuda_glimmer_q4k_has_inplace()) {
++        return true;
++    }
++    ggml_cuda_glimmer_q4k_entry e0, eg;
++    const bool in0 = src0 != nullptr && src0->type == GGML_TYPE_Q4_K &&
++        ggml_cuda_glimmer_q4k_lookup(src0, &e0) && e0.status == GGML_CUDA_GLIMMER_Q4K_OK && e0.in_place && e0.device == ctx.device;
++    const bool ing = gate != nullptr && gate->type == GGML_TYPE_Q4_K &&
++        ggml_cuda_glimmer_q4k_lookup(gate, &eg) && eg.status == GGML_CUDA_GLIMMER_Q4K_OK && eg.in_place && eg.device == ctx.device;
++    if (!in0 && !ing) {
++        return true;
++    }
++    if (ctx.curr_stream_no != 0 || ctx.glimmer_rebuild_scratch == nullptr) {
++        return false; // let unfused mm.cu handle with pool or row slicing
++    }
++    const auto align128 = [](size_t n) -> size_t { return (n + 127ULL) & ~127ULL; };
++    const size_t n0 = in0 ? align128(e0.layout.orig_nbytes) : 0;
++    const size_t ng = ing ? align128(eg.layout.orig_nbytes) : 0;
++    if (n0 + ng > ctx.glimmer_rebuild_scratch_size) {
++        return false; // too big for 143 MiB scratch together; skip fusion so unfused mm.cu slices
++    }
++    char * scratch = (char *) ctx.glimmer_rebuild_scratch;
++    if (in0) {
++        ggml_cuda_glimmer_q4k_rebuild_rows(e0, 0, e0.layout.nrows, scratch, ctx.stream());
++        src0_out      = *src0;
++        src0_out.data = scratch;
++        src0_use      = &src0_out;
++    }
++    if (ing) {
++        ggml_cuda_glimmer_q4k_rebuild_rows(eg, 0, eg.layout.nrows, scratch + n0, ctx.stream());
++        gate_out      = *gate;
++        gate_out.data = scratch + n0;
++        gate_use      = &gate_out;
++    }
++    return true;
++}
++
+ #if defined(GGML_USE_HIP)
+ static void glimmer_q4k_mul_mat_mode(
+         ggml_backend_cuda_context & ctx, const ggml_cuda_glimmer_q4k_entry & entry,
+@@ -669,4 +1091,24 @@ void ggml_cuda_glimmer_q4k_test_free(ggml_backend_t backend, void * entry) {
+     delete e;
+ }
+ 
++// Copies a packed entry into an existing device allocation at byte offset `offset` (for the Step 1 place test).
++// Returns a non-owning entry pointing to (char *) dst_dev + offset; free with ggml_cuda_glimmer_q4k_test_free_placed.
++__attribute__((visibility("default")))
++void * ggml_cuda_glimmer_q4k_test_place(ggml_backend_t backend, const void * src_entry, void * dst_dev, size_t offset) {
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(ctx->device);
++    const ggml_cuda_glimmer_q4k_entry * s = (const ggml_cuda_glimmer_q4k_entry *) src_entry;
++    GGML_ASSERT(s != nullptr && s->packed != nullptr);
++    ggml_cuda_glimmer_q4k_entry * e = new ggml_cuda_glimmer_q4k_entry(*s);
++    e->packed = (char *) dst_dev + offset;
++    CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
++    CUDA_CHECK(cudaMemcpy(e->packed, s->packed, s->layout.nbytes, cudaMemcpyDeviceToDevice));
++    return e;
++}
++
++__attribute__((visibility("default")))
++void ggml_cuda_glimmer_q4k_test_free_placed(void * entry) {
++    delete (ggml_cuda_glimmer_q4k_entry *) entry;
++}
++
+ } // extern "C"
+diff --git a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+index 519ab9e85..5e8bda16e 100644
+--- a/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
++++ b/ggml/src/ggml-cuda/mmq-glimmer-q4k.cuh
+@@ -30,34 +30,49 @@
+ // Then weight[i] = S*q[i] + B with S = float(d)*sc and B = -float(dmin)*mn, both exact in FP32,
+ // and S*q + B has the same bits as dequantize_row_q4_K (d*sc*q - dmin*mn).
+ 
+-static constexpr int GGML_CUDA_GLIMMER_Q4K_ROW_GROUP = 128; // rows per workgroup
+-static constexpr int GGML_CUDA_GLIMMER_Q4K_MAX_COLS  = 16;  // src1 columns per launch
+-static constexpr int GGML_CUDA_GLIMMER_Q4K_MIN_K     = 2048; // as stock few-row MMQ (ne00 >= 8*QK_K)
+-
+-// The packed copy: ONE device allocation with two planes.
++static constexpr int    GGML_CUDA_GLIMMER_Q4K_ROW_GROUP          = 128;              // rows per workgroup
++static constexpr int    GGML_CUDA_GLIMMER_Q4K_MAX_COLS           = 16;               // src1 columns per launch
++static constexpr int    GGML_CUDA_GLIMMER_Q4K_MIN_K              = 2048;             // as stock few-row MMQ (ne00 >= 8*QK_K)
++static constexpr size_t GGML_CUDA_GLIMMER_Q4K_INPLACE_ALIGN      = 65536;            // in-slot alignment for packed copy (one constant)
++static constexpr size_t GGML_CUDA_GLIMMER_Q4K_REBUILD_SCRATCH_MAX = 143ULL * 1024ULL * 1024ULL; // 143 MiB: gate + up together
++
++// The packed copy: ONE device allocation with two planes (doubled mode), or four planes inside the original
++// tensor's bytes (in-place mode, GGML_HIP_GLIMMER_Q4K_INPLACE=1):
+ //   M = ne01 rows, G = ne00/256 blocks per row, RG = ceil(M/128) row groups, M_pad = 128*RG.
+ //   Rows M .. M_pad-1 are padding: qs all zero, (S, B) = (0, 0). The kernel reads them and discards the result.
+ //   block_index(row, g) = ((row/128)*G + g)*128 + row%128
+-//   plane 0, qs:   offset 0,           128 bytes per block, a byte copy of block_q4_K::qs
+-//   plane 1, meta: offset meta_offset, 8 bytes per block, float S then float B
+-// So the 128 rows of a row group lie side by side for each g, and consecutive g follow each other.
++//   plane 0, qs:     offset 0,             128 bytes per block (M_pad * G blocks), byte copy of block_q4_K::qs
++//   plane 1, meta:   offset meta_offset,   8 bytes per block   (M_pad * G blocks), float S then float B
++//   plane 2, raw_dm: offset raw_dm_offset, 4 bytes per block   (M * G real blocks, row-major), raw block_q4_K::dm
++//   plane 3, raw_sm: offset raw_sm_offset, 2 bytes per block   (M * G real blocks, row-major), uint16_t(sc | (mn << 6))
++// Planes 0 and 1 are unchanged for all three fast kernels. Planes 2 and 3 allow exact byte-for-byte rebuild
++// of every uniform Q4_K block (142 of 144 bytes per block for real rows; fits every tensor where pad*68 <= M).
+ struct ggml_cuda_glimmer_q4k_layout {
+-    int64_t nrows     = 0; // M
+-    int64_t nunits    = 0; // G
+-    int64_t nrows_pad = 0; // M_pad
+-    size_t  qs_offset   = 0;
+-    size_t  meta_offset = 0;
+-    size_t  nbytes      = 0; // size of the allocation
++    int64_t nrows          = 0; // M
++    int64_t nunits         = 0; // G
++    int64_t nrows_pad      = 0; // M_pad
++    size_t  qs_offset      = 0;
++    size_t  meta_offset    = 0;
++    size_t  nbytes         = 0; // size of the 136-byte doubled allocation (planes 0 + 1)
++    size_t  raw_dm_offset  = 0; // plane 2 offset (relative to packed base)
++    size_t  raw_sm_offset  = 0; // plane 3 offset (relative to packed base)
++    size_t  inplace_nbytes = 0; // size of planes 0..3 combined
++    size_t  orig_nbytes    = 0; // M * G * 144
+ };
+ 
+ static inline ggml_cuda_glimmer_q4k_layout ggml_cuda_glimmer_q4k_make_layout(const int64_t ne00, const int64_t ne01) {
+     ggml_cuda_glimmer_q4k_layout l;
+-    l.nrows       = ne01;
+-    l.nunits      = ne00 / 256;
+-    l.nrows_pad   = (ne01 + GGML_CUDA_GLIMMER_Q4K_ROW_GROUP - 1) / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP * GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
+-    l.qs_offset   = 0;
+-    l.meta_offset = size_t(l.nrows_pad) * size_t(l.nunits) * 128;
+-    l.nbytes      = l.meta_offset + size_t(l.nrows_pad) * size_t(l.nunits) * 8;
++    l.nrows          = ne01;
++    l.nunits         = ne00 / 256;
++    l.nrows_pad      = (ne01 + GGML_CUDA_GLIMMER_Q4K_ROW_GROUP - 1) / GGML_CUDA_GLIMMER_Q4K_ROW_GROUP * GGML_CUDA_GLIMMER_Q4K_ROW_GROUP;
++    l.qs_offset      = 0;
++    l.meta_offset    = size_t(l.nrows_pad) * size_t(l.nunits) * 128;
++    l.nbytes         = l.meta_offset + size_t(l.nrows_pad) * size_t(l.nunits) * 8;
++    const size_t nb  = size_t(l.nrows) * size_t(l.nunits);
++    l.raw_dm_offset  = l.nbytes;
++    l.raw_sm_offset  = l.raw_dm_offset + nb * 4;
++    l.inplace_nbytes = l.raw_sm_offset + nb * 2;
++    l.orig_nbytes    = nb * 144;
+     return l;
+ }
+ 
+@@ -116,9 +131,10 @@ struct ggml_cuda_glimmer_q4k_entry {
+     int64_t      ne01      = 0;
+     size_t       nb01      = 0;
+ 
+-    ggml_cuda_glimmer_q4k_status status = GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM;
+-    int                          device = -1;
+-    void *                       packed = nullptr; // device pointer of the allocation, nullptr for a negative entry
++    ggml_cuda_glimmer_q4k_status status   = GGML_CUDA_GLIMMER_Q4K_REFUSED_NONUNIFORM;
++    int                          device   = -1;
++    void *                       packed   = nullptr; // device pointer: own allocation (in_place=false) or inside [src0_data, src0_data+orig_nbytes) (in_place=true)
++    bool                         in_place = false;   // true: packed lives inside src0_data; do not cudaFree(packed)
+     ggml_cuda_glimmer_q4k_layout layout;
+ };
+ 
+@@ -129,6 +145,42 @@ struct ggml_cuda_glimmer_q4k_entry {
+ // GGML_HIP_GLIMMER_Q4K=1, read once. False in builds without AMD_WMMA_256B_AVAILABLE.
+ bool ggml_cuda_glimmer_q4k_enabled();
+ 
++// GGML_HIP_GLIMMER_Q4K_INPLACE=1 (on top of GGML_HIP_GLIMMER_Q4K=1), off by default.
++// GGML_HIP_GLIMMER_Q4K_INPLACE_O=1 also packs attention O (4096 x 6656) in place; off by default in step 2.
++bool ggml_cuda_glimmer_q4k_inplace_enabled();
++bool ggml_cuda_glimmer_q4k_inplace_o_enabled();
++
++// Whether src0 should be packed in place (switch on, fits in original bytes, and O policy allows it).
++bool ggml_cuda_glimmer_q4k_inplace_takes(const ggml_tensor * src0);
++
++// Packs src0 into a temporary buffer with the raw planes (142 B/block), verifies EVERY block byte-for-byte
++// on the GPU against src0->data, then copies over src0->data (at an aligned in-slot offset if it fits) and
++// frees the temporary. If any block fails uniformity or verification, or on OOM, src0->data is NOT modified.
++ggml_cuda_glimmer_q4k_status ggml_cuda_glimmer_q4k_check_and_pack_inplace(
++    const ggml_tensor * src0, int device, cudaStream_t stream, ggml_cuda_glimmer_q4k_entry * entry);
++
++// Rebuilds canonical block_q4_K bytes for rows [row0, row0 + nrows) of an in-place entry into dst_dev on stream.
++// Safe during CUDA graph capture (no allocations, no host sync).
++void ggml_cuda_glimmer_q4k_rebuild_rows(
++    const ggml_cuda_glimmer_q4k_entry & entry, int64_t row0, int64_t nrows, void * dst_dev, cudaStream_t stream);
++
++// Restores an in-place entry's full canonical Q4_K bytes back into entry.src0_data synchronously on stream.
++// Uses a temporary GPU allocation, falling back to host memory if GPU allocation fails.
++void ggml_cuda_glimmer_q4k_restore_inplace_entry(const ggml_cuda_glimmer_q4k_entry & entry, cudaStream_t stream);
++
++// Hard Stop 2 (implemented in ggml-cuda.cu): aborts with a clear message if [ptr, ptr + max(nbytes, 1)) overlaps
++// any currently in-place packed tensor. Fast path is a single relaxed/acquire atomic load when no tensor is in place.
++bool ggml_cuda_glimmer_q4k_has_inplace();
++void ggml_cuda_glimmer_q4k_assert_not_inplace(const void * ptr, size_t nbytes, const char * caller);
++
++// Rebuilds up to two weights (src0 and optional gate) into ctx.glimmer_rebuild_scratch for stock fused MMVQ/MMQ.
++// Returns true if neither is in place (pointers left unchanged) or if all in-place weights were rebuilt into scratch
++// (src0_out / gate_out updated to point to scratch). Returns false if they do not fit in scratch or stream != 0
++// (caller must skip fusion and fall back to unfused mm.cu which supports row slicing).
++bool ggml_cuda_glimmer_q4k_prepare_fused_stock(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * gate,
++    ggml_tensor & src0_out, ggml_tensor & gate_out, const ggml_tensor *& src0_use, const ggml_tensor *& gate_use);
++
+ const char * ggml_cuda_glimmer_q4k_status_name(ggml_cuda_glimmer_q4k_status status);
+ 
+ // Whether src0 can be packed at all: the checks that do not depend on src1 (enabled, device, type, shape, view/usage).
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index d2b5fc5b5..b55951fbf 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,6 +1,7 @@
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "mmq-config.cuh"
++#include "mmq-glimmer-q4k.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
+ 
+@@ -226,6 +227,14 @@ void ggml_cuda_mul_mat_q(
+     const char  * src0_d = (const char  *) src0->data;
+     void        *  dst_d =                  dst->data;
+ 
++    // Hard Stop 2: stock MMQ must never read in-place packed Q4_K bytes directly.
++    if (src0->type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_assert_not_inplace(src0->data, ggml_nbytes(src0), __func__);
++        if (gate) {
++            ggml_cuda_glimmer_q4k_assert_not_inplace(gate->data, ggml_nbytes(gate), __func__);
++        }
++    }
++
+     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
+     for (const ggml_tensor * t : { src0, gate }) {
+         if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index ff0dbaa28..9a08274e5 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -5,6 +5,7 @@
+ #include "common-fastdiv.cuh"
+ #include "common-math.cuh"
+ #include "mmvq.cuh"
++#include "mmq-glimmer-q4k.cuh"
+ #include "convert.cuh"
+ #include "quantize.cuh"
+ #include "fusion.cuh"
+@@ -1722,6 +1723,16 @@ void ggml_cuda_mul_mat_vec_q(
+     GGML_ASSERT(        nb0        == ts_dst);
+     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
+ 
++    // Hard Stop 2: stock MMVQ must never read in-place packed Q4_K bytes directly.
++    if (src0->type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_assert_not_inplace(src0->data, ggml_nbytes(src0), __func__);
++        if (fusion) {
++            if (fusion->gate)        { ggml_cuda_glimmer_q4k_assert_not_inplace(fusion->gate->data,        ggml_nbytes(fusion->gate),        __func__); }
++            if (fusion->shared_up)   { ggml_cuda_glimmer_q4k_assert_not_inplace(fusion->shared_up->data,   ggml_nbytes(fusion->shared_up),   __func__); }
++            if (fusion->shared_gate) { ggml_cuda_glimmer_q4k_assert_not_inplace(fusion->shared_gate->data, ggml_nbytes(fusion->shared_gate), __func__); }
++        }
++    }
++
+     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+ 
+     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
+@@ -1851,6 +1862,10 @@ void ggml_cuda_op_mul_mat_vec_q(
+     const int64_t ne00 = src0->ne[0];
+     const int64_t row_diff = row_high - row_low;
+ 
++    if (src0->type == GGML_TYPE_Q4_K) {
++        ggml_cuda_glimmer_q4k_assert_not_inplace(src0_dd_i, (size_t) row_diff * (size_t) (ne00 / ggml_blck_size(src0->type)) * ggml_type_size(src0->type), __func__);
++    }
++
+     const int64_t ne10 = src1->ne[0];
+     GGML_ASSERT(ne10 % QK8_1 == 0);
+ 
+-- 
+2.56.1
+
