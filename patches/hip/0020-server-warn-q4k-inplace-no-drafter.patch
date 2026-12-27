@@ -1,0 +1,33 @@
+From a3c83b8ad32f226e63063ecd27f26008e342bcf6 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:29:30 -0800
+Subject: [PATCH] server: warn when GGML_HIP_GLIMMER_Q4K_INPLACE=1 is set
+ without a drafter
+
+---
+ tools/server/server-context.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794b1..3368b6d8d 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1496,6 +1496,15 @@ private:
+             load_progress_callback(1.0f, &load_progress_spec);
+         }
+ 
++        if (ctx_dft == nullptr) {
++            const char * env_q4k     = std::getenv("GGML_HIP_GLIMMER_Q4K");
++            const char * env_inplace = std::getenv("GGML_HIP_GLIMMER_Q4K_INPLACE");
++            if (env_q4k != nullptr && std::atoi(env_q4k) == 1 &&
++                    env_inplace != nullptr && std::atoi(env_inplace) == 1) {
++                SRV_WRN("%s", "GGML_HIP_GLIMMER_Q4K_INPLACE=1 is set without a draft model; single-row decode steps rebuild weights on demand (about 6x slower until the packed 1/2-row kernel lands)\n");
++            }
++        }
++
+         if (has_mmproj) {
+             if (!is_resume) {
+                 mtmd_helper_log_set(common_log_default_callback, nullptr);
+-- 
+2.56.1
+

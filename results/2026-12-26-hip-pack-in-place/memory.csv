@@ -1,0 +1,12 @@
+phase,off_gtt_gib,on_gtt_gib,saved_gib,note
+baseline_idle,0.167,0.167,0.000,"VRAM steady ~0.556 GiB both arms"
+after_load_mmproj,18.880,18.880,0.000,"Target + drafter + mmproj before first-request pack"
+peak_first_request_pack,33.392,20.340,13.052,"Head packed first (+0.57 GiB transient above steady)"
+steady_after_first_request,33.392,19.769,13.623,"Identical greedy answer"
+after_image_request,33.432,19.950,13.482,"64x64 red square; 752.5 vs 751.3 ms; identical answer"
+idle_sleep,0.384,0.384,0.000,"--sleep-idle-seconds 6; clean sleep"
+peak_wake,33.426,20.385,13.041,"Identical wake answer; 38/113 drafts accepted"
+steady_after_wake,33.426,19.803,13.623,"inplace_total=564 (282 x 2 across sleep/wake)"
+after_unload,0.167,0.167,0.000,"Zero memory leak"
+reload_peak_no_mmproj,31.584,18.532,13.052,"Fresh server reload without mmproj"
+reload_steady_no_mmproj,31.584,18.218,13.366,"Identical answer; 26/49 drafts accepted"

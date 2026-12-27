@@ -16,3 +16,6 @@ f15210a2205ad1da9bec1ad059186b0e4d7939b55abcd0e46bace80476a81461  0013-hip-graph
 574f0a31b77e674da2620bd81d28d2cdbfe2381199702c243219507ad27820da  0016-tests-fattn-gqa16.patch
 9cbcf120f6d5567f417a23e29782f6a1454a8b619b2fd27bec652e84e2714da0  0017-hip-step-column-groups.patch
 b8a8a64bf310e67d7af4a012fae6abc98d3ec3cc037a28256151cd4e23e546f6  0018-tests-step-column-groups.patch
+6b92abc02961f723cfd604b4a9a9ddb6dba73343ac292601e4452871a9bf7eb9  0019-hip-q4k-pack-in-place.patch
+cb9d9e5df4aab62d21f58388c8b020607c360b8c0499ae89c17fba5752a783c2  0020-server-warn-q4k-inplace-no-drafter.patch
+c6996f47da29dd14add8567b2d70bdab776be44e626aa32874ebca30263d7a67  0021-tests-hip-q4k-pack-in-place.patch

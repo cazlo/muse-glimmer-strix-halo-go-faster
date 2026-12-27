@@ -1,0 +1,1001 @@
+From 9e605a0eee4762f2aefc921efe289e261c90b37f Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:41:57 -0800
+Subject: [PATCH] tests: add in-place Q4_K place diagnostic, rebuild,
+ write, race, and hard-stop tests
+
+---
+ tests/test-glimmer-q4k-wide.cpp | 166 +++++++-
+ tests/test-glimmer-q4k.cpp      | 728 ++++++++++++++++++++++++++++++++
+ 2 files changed, 890 insertions(+), 4 deletions(-)
+
+diff --git a/tests/test-glimmer-q4k-wide.cpp b/tests/test-glimmer-q4k-wide.cpp
+index 2a2dc9131..cd259e59f 100644
+--- a/tests/test-glimmer-q4k-wide.cpp
++++ b/tests/test-glimmer-q4k-wide.cpp
+@@ -40,6 +40,8 @@
+ #include <functional>
+ #include <map>
+ 
++typedef void *   (*place_fn)(ggml_backend_t, const void *, void *, size_t);
++typedef void     (*free_placed_fn)(void *);
+ typedef void     (*wide_fn)(ggml_backend_t, const void *, const ggml_tensor *, ggml_tensor *, int, int, int, int);
+ typedef void     (*wfuse_fn)(ggml_backend_t, const void *, const void *, const ggml_tensor *, ggml_tensor *, int, int);
+ typedef void     (*wfuse_set_fn)(int);
+@@ -48,7 +50,9 @@ typedef uint64_t (*count_fn)(void);
+ typedef void     (*test_hook_fn)(void *);
+ typedef void     (*set_hooks_fn)(test_hook_fn, void *, test_hook_fn, void *);
+ 
+-static wide_fn   hook_wide;
++static place_fn       hook_place;
++static free_placed_fn hook_free_placed;
++static wide_fn        hook_wide;
+ static group0_fn hook_group0;
+ static count_fn  hook_shared;     // may be missing
+ static count_fn  hook_dispatched;
+@@ -63,6 +67,8 @@ static void count_replay(void *) { n_replays++; }
+ static void init_wide() {
+     void * lib = dlopen("libggml-hip.so", RTLD_NOW | RTLD_GLOBAL);
+     hook_wide       = (wide_fn)   dlsym(lib, "ggml_cuda_glimmer_q4k_test_wide");
++    hook_place      = (place_fn)  dlsym(lib, "ggml_cuda_glimmer_q4k_test_place");
++    hook_free_placed = (free_placed_fn) dlsym(lib, "ggml_cuda_glimmer_q4k_test_free_placed");
+     hook_group0     = (group0_fn) dlsym(lib, "ggml_cuda_glimmer_q4k_test_group0");
+     hook_shared     = (count_fn)  dlsym(lib, "ggml_cuda_glimmer_q4k_wide_shared_count");
+     hook_dispatched = (count_fn)  dlsym(lib, "ggml_cuda_glimmer_q4k_dispatched_count");
+@@ -1338,10 +1344,160 @@ static int ftime(env_t & e, int64_t M, int64_t K, int mats, const std::vector<in
+     return bad;
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// Step 1 place diagnostic: packed copy inside one 14 GiB allocation at +128 B, +4 KiB, +64 KiB, +2 MiB offsets
++// against an allocation of its own. Randomized arm order per round, >= 8 rounds, wall-clock and equal-clock (cycles).
++// ---------------------------------------------------------------------------------------------------------------------
++static int place_test(env_t & e, int mats, int repeats, double ms, int64_t buf_mib) {
++    if (!hook_place || !hook_free_placed) { die("libggml-hip.so has no place test hooks"); }
++    struct shape_t { const char * name; int64_t M, K; } shapes[] = {
++        { "gate/up", 19968, 6656 },
++        { "down",     6656, 19968 },
++    };
++    const int col_list[] = { 16, 512 };
++    const variant vw = parse_variant("w128o7");
++    const size_t big_bytes = (size_t) buf_mib * 1024ULL * 1024ULL;
++    tensors_t tbig; tbig.ctx = new_ctx(2);
++    ggml_tensor * big = ggml_new_tensor_1d(tbig.ctx, GGML_TYPE_I8, (int64_t) big_bytes);
++    tbig.alloc(e.backend, true);
++    const uintptr_t big_base = (uintptr_t) big->data;
++    printf("# place diagnostic: mats=%d repeats=%d ms=%.0f big_buf=%zu MiB base=0x%zx (mod2M=%zu)\n",
++        mats, repeats, ms, (size_t) buf_mib, (size_t) big_base, (size_t) (big_base % (2ULL << 20)));
++    printf("shape,cols,arm,round,order_pos,us,MHz,cycles_k\n");
++    fflush(stdout);
++
++    struct arm_spec { const char * name; size_t mod_off; bool is_own; };
++    const arm_spec arms[] = {
++        { "own",  0,       true  },
++        { "+128", 128,     false },
++        { "+4K",  4096,    false },
++        { "+64K", 65536,   false },
++        { "+2M",  0,       false }, // exact 2 MiB aligned inside the 14 GiB buffer
++    };
++    constexpr int narms = 5;
++
++    int stops = 0;
++    for (const auto & sh : shapes) {
++        const int64_t M = sh.M, K = sh.K;
++        const size_t orig_bytes = (size_t) M * (size_t) (K / 256) * BLOCK;
++        // 4 inside arms x mats slots inside big_bytes, each slot 2 MiB aligned
++        const size_t total_slots = (size_t) (narms - 1) * (size_t) mats;
++        const size_t slot_stride = ((big_bytes - (4ULL << 20)) / total_slots) & ~((2ULL << 20) - 1ULL);
++        if (slot_stride < orig_bytes + (2ULL << 20)) { die("big buffer too small for all inside arms"); }
++        // First 2 MiB aligned offset inside big->data
++        const size_t base_2m_pad = ((2ULL << 20) - (big_base % (2ULL << 20))) % (2ULL << 20);
++
++        std::vector<weights_t> own(mats);
++        std::vector<std::vector<void *>> entries(narms, std::vector<void *>(mats, nullptr));
++        for (int i = 0; i < mats; i++) {
++            std::vector<uint8_t> wd; rng_state = 101 + i + (M == 6656 ? 50 : 0);
++            fill_uniform(wd, M * (K / 256), 0);
++            own[i].make(e, wd, M, K, true);
++            entries[0][i] = own[i].entry;
++            for (int a = 1; a < narms; a++) {
++                const size_t slot_idx = (size_t) (a - 1) * (size_t) mats + (size_t) i;
++                const size_t off = base_2m_pad + slot_idx * slot_stride + arms[a].mod_off;
++                entries[a][i] = hook_place(e.backend, own[i].entry, big->data, off);
++            }
++        }
++        for (int N : col_list) {
++            tensors_t tx; tx.ctx = new_ctx(2 * mats + 4);
++            std::vector<ggml_tensor *> xs(mats), ys(mats);
++            for (int i = 0; i < mats; i++) {
++                xs[i] = ggml_new_tensor_2d(tx.ctx, GGML_TYPE_F32, K, N);
++                ys[i] = ggml_new_tensor_2d(tx.ctx, GGML_TYPE_F32, M, N);
++            }
++            tx.alloc(e.backend, false);
++            std::vector<float> x; rng_state = 200 + N; make_x(x, K, N);
++            for (int i = 0; i < mats; i++) { ggml_backend_tensor_set(xs[i], x.data(), 0, x.size() * sizeof(float)); }
++
++            // Bit-exact verification of all inside arms against own
++            for (int i = 0; i < mats; i++) {
++                std::vector<float> y_own(M * N), y_arm(M * N);
++                ggml_backend_tensor_memset(ys[i], 0x7F, 0, ggml_nbytes(ys[i]));
++                if (N <= 16) { hook_mul(e.backend, entries[0][i], own[i].w, xs[i], ys[i], 0); }
++                else         { hook_wide(e.backend, entries[0][i], xs[i], ys[i], vw.nr, vw.rows_first, vw.opt, vw.mode); }
++                ggml_backend_synchronize(e.backend);
++                ggml_backend_tensor_get(ys[i], y_own.data(), 0, y_own.size() * sizeof(float));
++                for (int a = 1; a < narms; a++) {
++                    ggml_backend_tensor_memset(ys[i], 0x7F, 0, ggml_nbytes(ys[i]));
++                    if (N <= 16) { hook_mul(e.backend, entries[a][i], own[i].w, xs[i], ys[i], 0); }
++                    else         { hook_wide(e.backend, entries[a][i], xs[i], ys[i], vw.nr, vw.rows_first, vw.opt, vw.mode); }
++                    ggml_backend_synchronize(e.backend);
++                    ggml_backend_tensor_get(ys[i], y_arm.data(), 0, y_arm.size() * sizeof(float));
++                    const int64_t diff = differing(y_own, y_arm);
++                    if (diff != 0) {
++                        fprintf(stderr, "FAIL bit mismatch %s cols=%d arm=%s mat=%d: %" PRId64 " values differ\n", sh.name, N, arms[a].name, i, diff);
++                        die("place bit mismatch");
++                    }
++                }
++            }
++
++            const double est = std::max(2.0 * M * K * N / 30e12, M * (K / 256.0) * 140 / 230e9) * 1e3 + 0.01;
++            const int products = std::max(mats * 4, std::min(2000, (int) (ms / est)));
++            std::vector<std::vector<double>> us_arm(narms), hz_arm(narms), cyc_arm(narms);
++            rng_state = 0xCAFE0000ULL + (uint64_t) M + (uint64_t) N;
++            for (int r = -1; r <= repeats; r++) { // r = -1, 0: 2 warm-up rounds to settle boost clock before measuring
++                std::vector<int> order = { 0, 1, 2, 3, 4 };
++                for (int k = narms - 1; k > 0; k--) {
++                    const int j = (int) (rng() % (uint64_t) (k + 1));
++                    std::swap(order[k], order[j]);
++                }
++                for (int pos = 0; pos < narms; pos++) {
++                    const int a = order[pos];
++                    ggml_backend_synchronize(e.backend);
++                    clock_sampler cs;
++                    const double t0 = now_us();
++                    for (int i = 0; i < products; i++) {
++                        void * ent = entries[a][i % mats];
++                        if (N <= 16) { hook_mul(e.backend, ent, own[i % mats].w, xs[i % mats], ys[i % mats], 0); }
++                        else         { hook_wide(e.backend, ent, xs[i % mats], ys[i % mats], vw.nr, vw.rows_first, vw.opt, vw.mode); }
++                    }
++                    ggml_backend_synchronize(e.backend);
++                    const double us = (now_us() - t0) / products, f = cs.stop();
++                    const double mhz = f / 1e6;
++                    const double cyc_k = us * mhz / 1000.0; // thousands of shader cycles per product
++                    if (r >= 1) {
++                        us_arm[a].push_back(us);
++                        hz_arm[a].push_back(mhz);
++                        cyc_arm[a].push_back(cyc_k);
++                        printf("%s,%d,%s,%d,%d,%.2f,%.0f,%.2f\n", sh.name, N, arms[a].name, r, pos, us, mhz, cyc_k);
++                        fflush(stdout);
++                    }
++                }
++            }
++            tx.free();
++            const int nmeas = (int) us_arm[0].size();
++            const double m_own_us = median(us_arm[0]), m_own_mhz = median(hz_arm[0]), m_own_cyc = median(cyc_arm[0]);
++            printf("RESULT %s cols=%d arm=own   us=%.2f MHz=%.0f cyc=%.2fk\n", sh.name, N, m_own_us, m_own_mhz, m_own_cyc);
++            for (int a = 1; a < narms; a++) {
++                std::vector<double> r_us, r_cyc;
++                for (int i = 0; i < nmeas; i++) {
++                    r_us.push_back(us_arm[a][i] / us_arm[0][i]);
++                    r_cyc.push_back(cyc_arm[a][i] / cyc_arm[0][i]);
++                }
++                const double mu = median(us_arm[a]), mf = median(hz_arm[a]), mc = median(cyc_arm[a]);
++                const double mru = median(r_us), mrc = median(r_cyc);
++                const bool stop = mru > 1.01;
++                if (a == 1) { stops += stop; }
++                printf("RESULT %s cols=%d arm=%-5s us=%.2f (%+.2f%%) MHz=%.0f cyc=%.2fk (%+.2f%% eq-clk) [%s]\n",
++                    sh.name, N, arms[a].name, mu, (mru - 1.0) * 100.0, mf, mc, (mrc - 1.0) * 100.0, stop ? "STOP" : "PASS");
++            }
++            fflush(stdout);
++        }
++        for (int i = 0; i < mats; i++) {
++            for (int a = 1; a < narms; a++) { hook_free_placed(entries[a][i]); }
++            own[i].free(e);
++        }
++    }
++    tbig.free();
++    return stops > 0 ? 3 : 0;
++}
++
+ int main(int argc, char ** argv) {
+-    if (argc < 2) { die("usage: test-glimmer-q4k-wide cycles|limits|check|bits|graph|scratch|time|fbits|fgraph|ftime|rbits|rgraph [options]"); }
++    if (argc < 2) { die("usage: test-glimmer-q4k-wide cycles|limits|check|bits|graph|scratch|time|place|fbits|fgraph|ftime|rbits|rgraph [options]"); }
+     const std::string cmd = argv[1];
+-    int64_t M = 0, K = 0; int mats = 4, repeats = 3; double ms = 400;
++    int64_t M = 0, K = 0, buf_mib = 14336; int mats = 4, repeats = 3; double ms = 400;
+     std::string gguf, only, out, lim, cols_s = "512", variants, gate, layers_s; double max_us = 0, max_cycles = 0; bool down = false;
+     if (argc % 2 != 0) { die("an option has no value"); }
+     for (int i = 2; i + 1 < argc; i += 2) {
+@@ -1362,6 +1518,7 @@ int main(int argc, char ** argv) {
+         else if (a == "--max-cycles") { max_cycles = atof(v); }
+         else if (a == "--layers")   { layers_s = v; }
+         else if (a == "--down")     { down = atoi(v) == 1; }
++        else if (a == "--buf-mib")  { buf_mib = atoll(v); }
+         else { die("unknown option"); }
+     }
+     env_t e = init(); init_wide();
+@@ -1387,13 +1544,14 @@ int main(int argc, char ** argv) {
+         ggml_backend_free(e.backend);
+         return fails == 0 ? 0 : 1;
+     }
++    else if (cmd == "place")  { fails = place_test(e, mats, repeats, ms, buf_mib); }
+     else if (cmd == "time") {
+         if (M <= 0 || K <= 0) { die("time needs --rows and --k"); }
+         std::vector<int> cols; for (const auto & s : split(cols_s)) { cols.push_back(atoi(s.c_str())); }
+         fails = time_wide(e, M, K, mats, cols, split(variants.empty() ? "s,w128o7,w64o7" : variants), repeats, ms, gate, max_us);
+     } else { die("unknown command"); }
+     ggml_backend_free(e.backend);
+-    if (cmd == "cycles" || cmd == "time") { if (fails == 0) { printf("DONE\n"); } return fails; }
++    if (cmd == "cycles" || cmd == "time" || cmd == "place") { if (fails == 0) { printf("DONE\n"); } return fails; }
+     printf("%s\n", fails == 0 ? "ALL OK" : "FAILURES");
+     return fails == 0 ? 0 : 1;
+ }
+diff --git a/tests/test-glimmer-q4k.cpp b/tests/test-glimmer-q4k.cpp
+index 33817b389..4bb061364 100644
+--- a/tests/test-glimmer-q4k.cpp
++++ b/tests/test-glimmer-q4k.cpp
+@@ -44,10 +44,18 @@ struct test_glimmer_hip_inject_state {
+ using test_hook_fn = void (*)(void *);
+ using set_test_hooks_fn = void (*)(test_hook_fn, void *, test_hook_fn, void *);
+ using dispatched_count_fn = uint64_t (*)(void);
++using bypass_stop1_fn     = void (*)(int);
++using inplace_count_fn    = uint64_t (*)(void);
++using rebuild_count_fn    = uint64_t (*)(void);
++using is_inplace_fn       = int (*)(const ggml_tensor *);
+ 
+ static test_glimmer_hip_inject_state * g_hip_inject      = nullptr;
+ static set_test_hooks_fn               g_set_test_hooks  = nullptr;
+ static dispatched_count_fn             g_dispatched_fn   = nullptr;
++static bypass_stop1_fn                 g_bypass_stop1    = nullptr;
++static inplace_count_fn                g_inplace_count   = nullptr;
++static rebuild_count_fn                g_rebuild_count   = nullptr;
++static is_inplace_fn                   g_is_inplace      = nullptr;
+ static std::string                     g_self_exe;
+ static std::string                     g_backend_dir;
+ static bool                            g_allow_prod_malloc_swallow = false;
+@@ -1536,6 +1544,713 @@ static void run_nonoom_subtest(const std::string & subtest) {
+     ggml_backend_free(backend);
+ }
+ 
++// Test 12: In-place packing, on-demand rebuild (1/2 rows, fused 1-row, refused, row-sliced),
++// host readback/partial-write/cpy/clear, captured graph epoch invalidation, two contexts,
++// Hard Stop 1 (pre-graph), and Hard Stop 2 (bypassing Hard Stop 1 on purpose -> SIGABRT).
++static void run_inplace_abort_subtest(const std::string & subtest) {
++    CHECK(g_bypass_stop1 != nullptr && g_is_inplace != nullptr, "in-place test hooks missing");
++    const int64_t M = 2048, K = 2048;
++    auto blocks = make_uniform_q4k(M, K, 1201);
++    auto x8     = make_activations(K, 8, 1202);
++
++    ggml_backend_t backend = create_rocm_backend();
++    ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
++    ggml_context * wctx = ggml_init(wp);
++    ggml_tensor * W = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    ggml_backend_tensor_set(W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++
++    {
++        ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++        ggml_context * gctx = ggml_init(gp);
++        ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 8);
++        ggml_tensor * Y = ggml_mul_mat(gctx, W, X);
++        ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++        ggml_build_forward_expand(gf, Y);
++        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++        CHECK(ggml_gallocr_alloc_graph(ga, gf), "pack graph alloc failed");
++        ggml_backend_tensor_set(X, x8.data(), 0, x8.size() * sizeof(float));
++        CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "pack graph compute failed");
++        ggml_gallocr_free(ga);
++        ggml_free(gctx);
++    }
++    CHECK(g_is_inplace(W) == 1, "expected W to be packed in place before hard-stop test");
++
++    const bool bypass = (subtest == "stop2-getrows" || subtest == "stop2-mmvq-view");
++    if (bypass) {
++        g_bypass_stop1(1);
++    }
++
++    ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(32, false), nullptr, true };
++    ggml_context * gctx = ggml_init(gp);
++    ggml_cgraph * gf = ggml_new_graph_custom(gctx, 32, false);
++    ggml_tensor * out = nullptr;
++    ggml_tensor * in_t = nullptr;
++
++    if (subtest == "stop1-getrows" || subtest == "stop2-getrows") {
++        in_t = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 4);
++        out  = ggml_get_rows(gctx, W, in_t);
++        ggml_build_forward_expand(gf, out);
++    } else if (subtest == "stop1-view" || subtest == "stop2-mmvq-view") {
++        ggml_tensor * Wv = ggml_view_2d(gctx, W, K, 1024, W->nb[1], 0);
++        in_t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 1);
++        out  = ggml_mul_mat(gctx, Wv, in_t);
++        ggml_build_forward_expand(gf, out);
++    } else {
++        std::fprintf(stderr, "unknown inplace subtest: %s\n", subtest.c_str());
++        std::exit(2);
++    }
++
++    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    CHECK(ggml_gallocr_alloc_graph(ga, gf), "abort graph alloc failed");
++    if (subtest == "stop1-getrows" || subtest == "stop2-getrows") {
++        int32_t idx[4] = { 0, 1, 2, 3 };
++        ggml_backend_tensor_set(in_t, idx, 0, sizeof(idx));
++    } else {
++        auto x1 = make_activations(K, 1, 1203);
++        ggml_backend_tensor_set(in_t, x1.data(), 0, x1.size() * sizeof(float));
++    }
++    (void) ggml_backend_graph_compute(backend, gf);
++    std::fprintf(stderr, "ERROR: hard stop %s DID NOT ABORT!\n", subtest.c_str());
++    std::exit(0);
++}
++
++static void run_child_expect_abort(const std::string & subtest, const std::string & expect_substr) {
++    int pfd[2];
++    CHECK(pipe(pfd) == 0, "pipe failed");
++    pid_t pid = fork();
++    CHECK(pid >= 0, "fork failed");
++    if (pid == 0) {
++        close(pfd[0]);
++        dup2(pfd[1], STDERR_FILENO);
++        close(pfd[1]);
++        std::vector<const char *> args;
++        args.push_back(g_self_exe.c_str());
++        args.push_back("--subtest");
++        args.push_back(subtest.c_str());
++        if (!g_backend_dir.empty()) {
++            args.push_back("--backend-dir");
++            args.push_back(g_backend_dir.c_str());
++        }
++        args.push_back(nullptr);
++        execv(g_self_exe.c_str(), const_cast<char * const *>(args.data()));
++        _exit(127);
++    }
++    close(pfd[1]);
++    std::string err_out;
++    char buf[1024];
++    ssize_t n;
++    while ((n = read(pfd[0], buf, sizeof(buf))) > 0) {
++        err_out.append(buf, static_cast<size_t>(n));
++    }
++    close(pfd[0]);
++    int status = 0;
++    CHECK(waitpid(pid, &status, 0) == pid, "waitpid failed");
++    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
++          "subtest %s did not abort with SIGABRT (status=0x%x, stderr=%s)", subtest.c_str(), status, err_out.c_str());
++    CHECK(err_out.find(expect_substr) != std::string::npos,
++          "subtest %s aborted without expected message '%s' (stderr=%s)", subtest.c_str(), expect_substr.c_str(), err_out.c_str());
++    std::printf("[PASS] hard stop %s aborted cleanly with '%s'\n", subtest.c_str(), expect_substr.c_str());
++}
++
++static void test_inplace_suite() {
++    CHECK(g_inplace_count != nullptr && g_rebuild_count != nullptr && g_is_inplace != nullptr && g_bypass_stop1 != nullptr,
++          "in-place test hooks missing in libggml-hip.so");
++
++    ggml_backend_t backend = create_rocm_backend();
++
++    auto run_stock_mm = [&](const std::vector<block_q4_K> & blocks, int64_t M, int64_t K, const std::vector<float> & x, int64_t N) {
++        simple_mulmat_ctx ref_mm;
++        ref_mm.init(backend, M, K, N, /*weight_usage=*/ false);
++        ggml_backend_tensor_set(ref_mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        auto out = ref_mm.run(backend, x.data(), M, K, N);
++        ref_mm.free_all();
++        return out;
++    };
++
++    // 1. Pack in place, 1/2-row rebuild, host readback, partial write, cpy, clear
++    {
++        const int64_t M = 2048, K = 2048;
++        auto blocks = make_uniform_q4k(M, K, 2001);
++        auto x8  = make_activations(K, 8, 2002);
++        auto x1  = make_activations(K, 1, 2003);
++        auto x2  = make_activations(K, 2, 2004);
++        auto ref1 = run_stock_mm(blocks, M, K, x1, 1);
++        auto ref2 = run_stock_mm(blocks, M, K, x2, 2);
++
++        ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
++        ggml_context * wctx = ggml_init(wp);
++        ggml_tensor * W = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_tensor_set(W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++
++        auto run_mm_on_W = [&](const std::vector<float> & x, int64_t N) {
++            ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            ggml_context * gctx = ggml_init(gp);
++            ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, N);
++            ggml_tensor * Y = ggml_mul_mat(gctx, W, X);
++            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++            ggml_build_forward_expand(gf, Y);
++            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++            CHECK(ggml_gallocr_alloc_graph(ga, gf), "alloc failed");
++            ggml_backend_tensor_set(X, x.data(), 0, x.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "compute failed");
++            std::vector<float> out((size_t) M * N);
++            ggml_backend_tensor_get(Y, out.data(), 0, out.size() * sizeof(float));
++            ggml_gallocr_free(ga);
++            ggml_free(gctx);
++            return out;
++        };
++
++        (void) run_mm_on_W(x8, 8);
++        CHECK(g_is_inplace(W) == 1, "W should be packed in place");
++
++        const uint64_t r0 = g_rebuild_count();
++        auto got1 = run_mm_on_W(x1, 1);
++        auto got2 = run_mm_on_W(x2, 2);
++        CHECK(g_rebuild_count() >= r0 + 2, "expected rebuilds for 1-row and 2-row stock fallback");
++        CHECK(std::memcmp(got1.data(), ref1.data(), ref1.size() * sizeof(float)) == 0, "1-row rebuilt output differs from stock!");
++        CHECK(std::memcmp(got2.data(), ref2.data(), ref2.size() * sizeof(float)) == 0, "2-row rebuilt output differs from stock!");
++        CHECK(g_is_inplace(W) == 1, "W should remain packed in place after scratch rebuild");
++
++        std::vector<block_q4_K> readback(blocks.size());
++        ggml_backend_tensor_get(W, readback.data(), 0, readback.size() * sizeof(block_q4_K));
++        CHECK(std::memcmp(readback.data(), blocks.data(), blocks.size() * sizeof(block_q4_K)) == 0, "host readback byte mismatch!");
++        CHECK(g_is_inplace(W) == 0, "W should be restored after host readback");
++
++        (void) run_mm_on_W(x8, 8);
++        CHECK(g_is_inplace(W) == 1, "W should re-pack in place");
++        const size_t mod_blk = blocks.size() / 2;
++        auto mod_blocks = blocks;
++        mod_blocks[mod_blk].qs[0] ^= 0x55u;
++        mod_blocks[mod_blk].qs[127] ^= 0xAAu;
++        ggml_backend_tensor_set(W, &mod_blocks[mod_blk], mod_blk * sizeof(block_q4_K), sizeof(block_q4_K));
++        std::vector<block_q4_K> after_partial(blocks.size());
++        ggml_backend_tensor_get(W, after_partial.data(), 0, after_partial.size() * sizeof(block_q4_K));
++        CHECK(std::memcmp(after_partial.data(), mod_blocks.data(), mod_blocks.size() * sizeof(block_q4_K)) == 0,
++              "partial write into packed tensor corrupted untouched or modified bytes!");
++
++        // Re-pack, then test 2D write with gaps covering first AND last byte (full_cover=true, stride_tensor > size)
++        // Both sync (ggml_backend_tensor_set_2d) and async (ggml_backend_tensor_set_2d_async) paths!
++        (void) run_mm_on_W(x8, 8);
++        CHECK(g_is_inplace(W) == 1, "W should re-pack before 2D gap write (sync)");
++        {
++            const size_t row_blocks = (size_t) (K / QK_K);
++            const size_t row_bytes  = W->nb[1];
++            const size_t stride_t   = (size_t) (M - 1) * row_bytes; // touches row 0 and row M-1, leaving rows 1..M-2 as a gap!
++            std::vector<block_q4_K> two_rows(2 * row_blocks);
++            for (size_t c = 0; c < row_blocks; ++c) {
++                mod_blocks[c].qs[1] ^= 0x33u;
++                mod_blocks[(size_t)(M - 1) * row_blocks + c].qs[2] ^= 0x55u;
++                two_rows[c]              = mod_blocks[c];
++                two_rows[row_blocks + c] = mod_blocks[(size_t)(M - 1) * row_blocks + c];
++            }
++            ggml_backend_tensor_set_2d(W, two_rows.data(), 0, row_bytes, 2, stride_t, row_bytes);
++            std::vector<block_q4_K> after_2d(blocks.size());
++            ggml_backend_tensor_get(W, after_2d.data(), 0, after_2d.size() * sizeof(block_q4_K));
++            CHECK(std::memcmp(after_2d.data(), mod_blocks.data(), mod_blocks.size() * sizeof(block_q4_K)) == 0,
++                  "sync 2D write with gaps (full span) corrupted untouched gap bytes!");
++
++            // Now re-pack and exercise ggml_backend_tensor_set_2d_async with the same full-span gap!
++            (void) run_mm_on_W(x8, 8);
++            CHECK(g_is_inplace(W) == 1, "W should re-pack before 2D gap write (async)");
++            for (size_t c = 0; c < row_blocks; ++c) {
++                mod_blocks[c].qs[3] ^= 0x77u;
++                mod_blocks[(size_t)(M - 1) * row_blocks + c].qs[4] ^= 0x99u;
++                two_rows[c]              = mod_blocks[c];
++                two_rows[row_blocks + c] = mod_blocks[(size_t)(M - 1) * row_blocks + c];
++            }
++            ggml_backend_tensor_set_2d_async(backend, W, two_rows.data(), 0, row_bytes, 2, stride_t, row_bytes);
++            ggml_backend_synchronize(backend);
++            std::vector<block_q4_K> after_2d_async(blocks.size());
++            ggml_backend_tensor_get(W, after_2d_async.data(), 0, after_2d_async.size() * sizeof(block_q4_K));
++            CHECK(std::memcmp(after_2d_async.data(), mod_blocks.data(), mod_blocks.size() * sizeof(block_q4_K)) == 0,
++                  "async 2D write with gaps (full span) corrupted untouched gap bytes!");
++        }
++
++        (void) run_mm_on_W(x8, 8);
++        CHECK(g_is_inplace(W) == 1, "W should re-pack before cpy");
++        ggml_context * cctx = ggml_init(wp);
++        ggml_tensor * Wdst = ggml_new_tensor_2d(cctx, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, backend);
++        ggml_backend_tensor_copy(W, Wdst);
++        std::vector<block_q4_K> cpy_back(blocks.size());
++        ggml_backend_tensor_get(Wdst, cpy_back.data(), 0, cpy_back.size() * sizeof(block_q4_K));
++        CHECK(std::memcmp(cpy_back.data(), mod_blocks.data(), mod_blocks.size() * sizeof(block_q4_K)) == 0,
++              "cpy_tensor from in-place packed tensor mismatch!");
++        ggml_backend_buffer_free(cbuf);
++        ggml_free(cctx);
++
++        (void) run_mm_on_W(x8, 8);
++        CHECK(g_is_inplace(W) == 1, "W should re-pack before clear");
++        ggml_backend_buffer_clear(wbuf, 0);
++        CHECK(g_is_inplace(W) == 0, "clear should drop in-place entry");
++
++        ggml_backend_buffer_free(wbuf);
++        ggml_free(wctx);
++        std::printf("[PASS] inplace basic pack/rebuild(1,2)/readback/partial-write/cpy/clear\n");
++    }
++
++    // 2. O shape (K=4096, M=6656): doubled unless GGML_HIP_GLIMMER_Q4K_INPLACE_O=1
++    {
++        const int64_t M = 6656, K = 4096;
++        auto blocks = make_uniform_q4k(M, K, 2010);
++        auto x8     = make_activations(K, 8, 2011);
++        simple_mulmat_ctx mm;
++        mm.init(backend, M, K, 8, true);
++        ggml_backend_tensor_set(mm.W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++        (void) mm.run(backend, x8.data(), M, K, 8);
++        const char * env_o = getenv("GGML_HIP_GLIMMER_Q4K_INPLACE_O");
++        const int want_o_inplace = (env_o != nullptr && std::atoi(env_o) == 1) ? 1 : 0;
++        CHECK(g_is_inplace(mm.W) == want_o_inplace, "O tensor in_place=%d expected %d", g_is_inplace(mm.W), want_o_inplace);
++        mm.free_all();
++        std::printf("[PASS] inplace O policy check (in_place=%d)\n", want_o_inplace);
++    }
++
++    // 3. Fused 1-row gate + up + SwiGLU on in-place weights: bit-equal to stock
++    {
++        const int64_t M = 2048, K = 2048;
++        auto b_up   = make_uniform_q4k(M, K, 2020);
++        auto b_gate = make_uniform_q4k(M, K, 2021);
++        auto x8     = make_activations(K, 8, 2022);
++        auto x1     = make_activations(K, 1, 2023);
++
++        auto run_glu = [&](bool weight_usage, bool pack_first) {
++            ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
++            ggml_context * wctx = ggml_init(wp);
++            ggml_tensor * Wu = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++            ggml_tensor * Wg = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++            if (weight_usage) { ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS); }
++            ggml_backend_tensor_set(Wu, b_up.data(),   0, b_up.size()   * sizeof(block_q4_K));
++            ggml_backend_tensor_set(Wg, b_gate.data(), 0, b_gate.size() * sizeof(block_q4_K));
++
++            if (pack_first) {
++                ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++                ggml_context * gctx = ggml_init(gp);
++                ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 8);
++                ggml_tensor * U = ggml_mul_mat(gctx, Wu, X);
++                ggml_tensor * G = ggml_mul_mat(gctx, Wg, X);
++                ggml_tensor * O = ggml_swiglu_split(gctx, G, U);
++                ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++                ggml_build_forward_expand(gf, O);
++                ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++                CHECK(ggml_gallocr_alloc_graph(ga, gf), "pack glu alloc failed");
++                ggml_backend_tensor_set(X, x8.data(), 0, x8.size() * sizeof(float));
++                CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "pack glu compute failed");
++                ggml_gallocr_free(ga);
++                ggml_free(gctx);
++                CHECK(g_is_inplace(Wu) == 1 && g_is_inplace(Wg) == 1, "expected Wu and Wg packed in place");
++            }
++
++            ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            ggml_context * gctx = ggml_init(gp);
++            ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 1);
++            ggml_tensor * U = ggml_mul_mat(gctx, Wu, X);
++            ggml_tensor * G = ggml_mul_mat(gctx, Wg, X);
++            ggml_tensor * O = ggml_swiglu_split(gctx, G, U);
++            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++            ggml_build_forward_expand(gf, O);
++            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++            CHECK(ggml_gallocr_alloc_graph(ga, gf), "1-row glu alloc failed");
++            ggml_backend_tensor_set(X, x1.data(), 0, x1.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "1-row glu compute failed");
++            std::vector<float> out((size_t) M);
++            ggml_backend_tensor_get(O, out.data(), 0, out.size() * sizeof(float));
++            ggml_gallocr_free(ga);
++            ggml_free(gctx);
++            ggml_backend_buffer_free(wbuf);
++            ggml_free(wctx);
++            return out;
++        };
++
++        auto ref_glu = run_glu(false, false);
++        auto got_glu = run_glu(true, true);
++        CHECK(std::memcmp(got_glu.data(), ref_glu.data(), ref_glu.size() * sizeof(float)) == 0,
++              "fused 1-row gate+up+SwiGLU on in-place weights differs from stock!");
++        std::printf("[PASS] inplace fused 1-row gate+up+SwiGLU bit-equal to stock\n");
++    }
++
++    // 4. Captured graph with old pointers: capture 1-row BEFORE packing, pack in place, run 1-row again!
++    {
++        const int64_t M = 2048, K = 2048;
++        auto blocks = make_uniform_q4k(M, K, 2030);
++        auto x1a = make_activations(K, 1, 2031);
++        auto x1b = make_activations(K, 1, 2032);
++        auto x8  = make_activations(K, 8, 2033);
++        auto ref1b = run_stock_mm(blocks, M, K, x1b, 1);
++
++        ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
++        ggml_context * wctx = ggml_init(wp);
++        ggml_tensor * W = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_tensor_set(W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++
++        ggml_init_params gp1 = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++        ggml_context * gctx1 = ggml_init(gp1);
++        ggml_tensor * X1 = ggml_new_tensor_2d(gctx1, GGML_TYPE_F32, K, 1);
++        ggml_tensor * Y1 = ggml_mul_mat(gctx1, W, X1);
++        ggml_cgraph * gf1 = ggml_new_graph_custom(gctx1, 16, false);
++        ggml_build_forward_expand(gf1, Y1);
++        ggml_gallocr_t ga1 = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++        CHECK(ggml_gallocr_alloc_graph(ga1, gf1), "gf1 alloc failed");
++        const bool graphs_enabled = getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr;
++        std::atomic<int> replay_count{0};
++        auto on_replay = [](void * arg) {
++            static_cast<std::atomic<int> *>(arg)->fetch_add(1, std::memory_order_relaxed);
++        };
++        if (g_set_test_hooks) {
++            g_set_test_hooks(nullptr, nullptr, on_replay, &replay_count);
++        }
++
++        for (int r = 0; r < 4; ++r) {
++            ggml_backend_tensor_set(X1, x1a.data(), 0, x1a.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(backend, gf1) == GGML_STATUS_SUCCESS, "gf1 warmup failed");
++        }
++        const int replays_before = replay_count.load(std::memory_order_relaxed);
++        CHECK(g_is_inplace(W) == 0, "1-row graph must not pack W");
++        if (graphs_enabled && g_set_test_hooks) {
++            CHECK(replays_before > 0, "expected >= 1 captured graph replay before packing, got %d", replays_before);
++        }
++
++        {
++            ggml_init_params gp8 = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            ggml_context * gctx8 = ggml_init(gp8);
++            ggml_tensor * X8 = ggml_new_tensor_2d(gctx8, GGML_TYPE_F32, K, 8);
++            ggml_tensor * Y8 = ggml_mul_mat(gctx8, W, X8);
++            ggml_cgraph * gf8 = ggml_new_graph_custom(gctx8, 16, false);
++            ggml_build_forward_expand(gf8, Y8);
++            ggml_gallocr_t ga8 = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++            CHECK(ggml_gallocr_alloc_graph(ga8, gf8), "gf8 alloc failed");
++            ggml_backend_tensor_set(X8, x8.data(), 0, x8.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(backend, gf8) == GGML_STATUS_SUCCESS, "gf8 pack failed");
++            ggml_gallocr_free(ga8);
++            ggml_free(gctx8);
++        }
++        CHECK(g_is_inplace(W) == 1, "W must now be in place");
++
++        replay_count.store(0, std::memory_order_relaxed);
++        for (int r = 0; r < 5; ++r) {
++            auto x1r = make_activations(K, 1, 2034 + r);
++            auto refr = run_stock_mm(blocks, M, K, x1r, 1);
++            ggml_backend_tensor_set(X1, x1r.data(), 0, x1r.size() * sizeof(float));
++            ggml_backend_tensor_memset(Y1, 0x7F, 0, ggml_nbytes(Y1));
++            CHECK(ggml_backend_graph_compute(backend, gf1) == GGML_STATUS_SUCCESS, "gf1 post-pack failed");
++            std::vector<float> got((size_t) M);
++            ggml_backend_tensor_get(Y1, got.data(), 0, got.size() * sizeof(float));
++            CHECK(std::memcmp(got.data(), refr.data(), refr.size() * sizeof(float)) == 0,
++                  "captured 1-row graph after in-place pack gave wrong bits on run %d!", r);
++        }
++        const int replays_after = replay_count.load(std::memory_order_relaxed);
++        if (g_set_test_hooks) {
++            if (graphs_enabled) {
++                CHECK(replays_after > 0, "expected >= 1 captured graph replay after packing, got %d", replays_after);
++            }
++        }
++
++        // Reviewer test #3: read weight back (restoring it to canonical bytes), then run the SAME captured 1-row graph again!
++        std::vector<block_q4_K> rb_cap(blocks.size());
++        ggml_backend_tensor_get(W, rb_cap.data(), 0, rb_cap.size() * sizeof(block_q4_K));
++        CHECK(std::memcmp(rb_cap.data(), blocks.data(), blocks.size() * sizeof(block_q4_K)) == 0, "readback after capture mismatch");
++        CHECK(g_is_inplace(W) == 0, "W must be restored after readback");
++        replay_count.store(0, std::memory_order_relaxed);
++        for (int r = 0; r < 4; ++r) {
++            auto x1r = make_activations(K, 1, 2060 + r);
++            auto refr = run_stock_mm(blocks, M, K, x1r, 1);
++            ggml_backend_tensor_set(X1, x1r.data(), 0, x1r.size() * sizeof(float));
++            ggml_backend_tensor_memset(Y1, 0x7F, 0, ggml_nbytes(Y1));
++            CHECK(ggml_backend_graph_compute(backend, gf1) == GGML_STATUS_SUCCESS, "gf1 post-restore failed");
++            std::vector<float> got((size_t) M);
++            ggml_backend_tensor_get(Y1, got.data(), 0, got.size() * sizeof(float));
++            CHECK(std::memcmp(got.data(), refr.data(), refr.size() * sizeof(float)) == 0,
++                  "captured 1-row graph after restore gave wrong bits on run %d!", r);
++        }
++        const int replays_post_restore = replay_count.load(std::memory_order_relaxed);
++        if (graphs_enabled && g_set_test_hooks) {
++            CHECK(replays_post_restore > 0, "expected >= 1 captured graph replay after restore, got %d", replays_post_restore);
++        }
++        if (g_set_test_hooks) {
++            g_set_test_hooks(nullptr, nullptr, nullptr, nullptr);
++        }
++        ggml_gallocr_free(ga1);
++        ggml_free(gctx1);
++        ggml_backend_buffer_free(wbuf);
++        ggml_free(wctx);
++        std::printf("[PASS] inplace captured graph with old pointers invalidated & recaptured cleanly (replays before=%d after=%d post_restore=%d)\n",
++            replays_before, replays_after, replays_post_restore);
++    }
++
++    // 5. Row-sliced rebuild (> 143 MiB): head-sized shape 202048 x 6656 at 1 and 2 rows, bit-equal to stock
++    {
++        const int64_t M = 202048, K = 6656;
++        auto blocks = make_uniform_q4k(M, K, 2040);
++        auto x8 = make_activations(K, 8, 2041);
++        auto x1 = make_activations(K, 1, 2042);
++        auto x2 = make_activations(K, 2, 2043);
++        auto ref1 = run_stock_mm(blocks, M, K, x1, 1);
++        auto ref2 = run_stock_mm(blocks, M, K, x2, 2);
++
++        ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
++        ggml_context * wctx = ggml_init(wp);
++        ggml_tensor * W = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_tensor_set(W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++
++        auto run_head = [&](const std::vector<float> & x, int64_t N) {
++            ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            ggml_context * gctx = ggml_init(gp);
++            ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, N);
++            ggml_tensor * Y = ggml_mul_mat(gctx, W, X);
++            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++            ggml_build_forward_expand(gf, Y);
++            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++            CHECK(ggml_gallocr_alloc_graph(ga, gf), "head alloc failed");
++            ggml_backend_tensor_set(X, x.data(), 0, x.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "head compute failed");
++            std::vector<float> out((size_t) M * N);
++            ggml_backend_tensor_get(Y, out.data(), 0, out.size() * sizeof(float));
++            ggml_gallocr_free(ga);
++            ggml_free(gctx);
++            return out;
++        };
++
++        (void) run_head(x8, 8);
++        CHECK(g_is_inplace(W) == 1, "head (202048 x 6656 with 64 padding rows) must pack in place");
++        auto got1 = run_head(x1, 1);
++        auto got2 = run_head(x2, 2);
++        CHECK(std::memcmp(got1.data(), ref1.data(), ref1.size() * sizeof(float)) == 0, "sliced head 1-row output differs from stock!");
++        CHECK(std::memcmp(got2.data(), ref2.data(), ref2.size() * sizeof(float)) == 0, "sliced head 2-row output differs from stock!");
++
++        // Reviewer test #5: head with wide kernel forced off (WIDE_SIMULATE_OOM=1) at 33 rows -> row-sliced MMQ fallback!
++        auto x33 = make_activations(K, 33, 2044);
++        auto ref33 = run_stock_mm(blocks, M, K, x33, 33);
++        const uint64_t reb_before_33 = g_rebuild_count ? g_rebuild_count() : 0;
++        setenv("GGML_HIP_GLIMMER_Q4K_WIDE_SIMULATE_OOM", "1", 1);
++        // Use a fresh backend so wide_scratch is nullptr and 33-row head falls back to sliced stock MMQ!
++        ggml_backend_t b_nowide = create_rocm_backend();
++        {
++            ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            ggml_context * gctx = ggml_init(gp);
++            ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 33);
++            ggml_tensor * Y = ggml_mul_mat(gctx, W, X);
++            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++            ggml_build_forward_expand(gf, Y);
++            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(b_nowide));
++            CHECK(ggml_gallocr_alloc_graph(ga, gf), "head 33 alloc failed");
++            ggml_backend_tensor_set(X, x33.data(), 0, x33.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(b_nowide, gf) == GGML_STATUS_SUCCESS, "head 33 compute failed");
++            std::vector<float> got33((size_t) M * 33);
++            ggml_backend_tensor_get(Y, got33.data(), 0, got33.size() * sizeof(float));
++            CHECK(std::memcmp(got33.data(), ref33.data(), ref33.size() * sizeof(float)) == 0,
++                  "sliced head 33-row MMQ fallback output differs from stock!");
++            ggml_gallocr_free(ga);
++            ggml_free(gctx);
++        }
++        ggml_backend_free(b_nowide);
++        unsetenv("GGML_HIP_GLIMMER_Q4K_WIDE_SIMULATE_OOM");
++        if (g_rebuild_count) {
++            CHECK(g_rebuild_count() > reb_before_33, "expected rebuild count to increase for 33-row head MMQ fallback");
++        }
++
++        ggml_backend_buffer_free(wbuf);
++        ggml_free(wctx);
++        std::printf("[PASS] inplace row-sliced head (202048 x 6656, 756 MiB in 143 MiB scratch) bit-equal at 1, 2, and 33 (MMQ) rows\n");
++    }
++
++    // 5b. Reviewer test #4: capture a small 1-row graph on a fresh context (small scratch), let a larger tensor enlarge scratch,
++    //     then re-run the small 1-row graph (must invalidate old capture with freed scratch pointer and give exact bits).
++    {
++        ggml_backend_t b_grow = create_rocm_backend();
++        const int64_t Ms = 2048, Ks = 2048, Mb = 19968, Kb = 6656;
++        auto bs = make_uniform_q4k(Ms, Ks, 2070);
++        auto bb = make_uniform_q4k(Mb, Kb, 2071);
++        auto xs8 = make_activations(Ks, 8, 2072);
++        auto xs1 = make_activations(Ks, 1, 2073);
++        auto xb8 = make_activations(Kb, 8, 2074);
++        auto xb1 = make_activations(Kb, 1, 2075);
++        auto refs1 = run_stock_mm(bs, Ms, Ks, xs1, 1);
++
++        ggml_init_params wp = { ggml_tensor_overhead() * 8, nullptr, true };
++        ggml_context * wctx = ggml_init(wp);
++        ggml_tensor * Ws = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, Ks, Ms);
++        ggml_tensor * Wb = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, Kb, Mb);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, b_grow);
++        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_tensor_set(Ws, bs.data(), 0, bs.size() * sizeof(block_q4_K));
++        ggml_backend_tensor_set(Wb, bb.data(), 0, bb.size() * sizeof(block_q4_K));
++
++        // Pack Ws & Wb
++        {
++            ggml_init_params gp = { ggml_tensor_overhead() * 12 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            ggml_context * gctx = ggml_init(gp);
++            ggml_tensor * Xs = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, Ks, 8);
++            ggml_tensor * Xb = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, Kb, 8);
++            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++            ggml_build_forward_expand(gf, ggml_mul_mat(gctx, Ws, Xs));
++            ggml_build_forward_expand(gf, ggml_mul_mat(gctx, Wb, Xb));
++            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(b_grow));
++            CHECK(ggml_gallocr_alloc_graph(ga, gf), "grow pack alloc failed");
++            ggml_backend_tensor_set(Xs, xs8.data(), 0, xs8.size() * sizeof(float));
++            ggml_backend_tensor_set(Xb, xb8.data(), 0, xb8.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(b_grow, gf) == GGML_STATUS_SUCCESS, "grow pack failed");
++            ggml_gallocr_free(ga);
++            ggml_free(gctx);
++        }
++        // Build & capture small 1-row graph (allocates ~2.3 MiB scratch)
++        ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++        ggml_context * gctx = ggml_init(gp);
++        ggml_tensor * Xs1 = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, Ks, 1);
++        ggml_tensor * Ys1 = ggml_mul_mat(gctx, Ws, Xs1);
++        ggml_cgraph * gfs = ggml_new_graph_custom(gctx, 16, false);
++        ggml_build_forward_expand(gfs, Ys1);
++        ggml_gallocr_t gas = ggml_gallocr_new(ggml_backend_get_default_buffer_type(b_grow));
++        CHECK(ggml_gallocr_alloc_graph(gas, gfs), "small 1-row alloc failed");
++        for (int r = 0; r < 4; ++r) {
++            ggml_backend_tensor_set(Xs1, xs1.data(), 0, xs1.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(b_grow, gfs) == GGML_STATUS_SUCCESS, "small 1-row capture failed");
++        }
++        // Enlarge scratch to 71.3 MiB via Wb 1-row product on same context
++        {
++            ggml_context * gb = ggml_init(gp);
++            ggml_tensor * Xb1 = ggml_new_tensor_2d(gb, GGML_TYPE_F32, Kb, 1);
++            ggml_tensor * Yb1 = ggml_mul_mat(gb, Wb, Xb1);
++            ggml_cgraph * gfb = ggml_new_graph_custom(gb, 16, false);
++            ggml_build_forward_expand(gfb, Yb1);
++            ggml_gallocr_t gab = ggml_gallocr_new(ggml_backend_get_default_buffer_type(b_grow));
++            CHECK(ggml_gallocr_alloc_graph(gab, gfb), "big 1-row alloc failed");
++            ggml_backend_tensor_set(Xb1, xb1.data(), 0, xb1.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(b_grow, gfb) == GGML_STATUS_SUCCESS, "big 1-row enlarge failed");
++            ggml_gallocr_free(gab);
++            ggml_free(gb);
++        }
++        // Re-run small 1-row graph after scratch grew & old scratch was freed!
++        for (int r = 0; r < 3; ++r) {
++            ggml_backend_tensor_set(Xs1, xs1.data(), 0, xs1.size() * sizeof(float));
++            ggml_backend_tensor_memset(Ys1, 0x7F, 0, ggml_nbytes(Ys1));
++            CHECK(ggml_backend_graph_compute(b_grow, gfs) == GGML_STATUS_SUCCESS, "small 1-row post-grow failed");
++            std::vector<float> got((size_t) Ms);
++            ggml_backend_tensor_get(Ys1, got.data(), 0, got.size() * sizeof(float));
++            CHECK(std::memcmp(got.data(), refs1.data(), refs1.size() * sizeof(float)) == 0,
++                  "small 1-row graph after scratch growth gave wrong bits!");
++        }
++        ggml_gallocr_free(gas);
++        ggml_free(gctx);
++        ggml_backend_buffer_free(wbuf);
++        ggml_free(wctx);
++        ggml_backend_free(b_grow);
++        std::printf("[PASS] inplace captured small graph survives rebuild scratch growth\n");
++    }
++
++    // 5c. Reviewer test #6: concurrent host readback thread racing pack & restore (tests Fix 2 read lock)
++    {
++        const int64_t M = 2048, K = 2048;
++        auto blocks = make_uniform_q4k(M, K, 2080);
++        auto x8 = make_activations(K, 8, 2081);
++        ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
++        ggml_context * wctx = ggml_init(wp);
++        ggml_tensor * W = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_tensor_set(W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++
++        ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++        ggml_context * gctx = ggml_init(gp);
++        ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 8);
++        ggml_tensor * Y = ggml_mul_mat(gctx, W, X);
++        ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++        ggml_build_forward_expand(gf, Y);
++        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++        CHECK(ggml_gallocr_alloc_graph(ga, gf), "race alloc failed");
++        ggml_backend_tensor_set(X, x8.data(), 0, x8.size() * sizeof(float));
++
++        std::atomic<bool> stop_reader{false};
++        std::atomic<int>  bad_reads{0};
++        std::atomic<int>  ok_reads{0};
++        std::thread reader([&]() {
++            std::vector<block_q4_K> rb(blocks.size());
++            while (!stop_reader.load(std::memory_order_acquire)) {
++                ggml_backend_tensor_get(W, rb.data(), 0, rb.size() * sizeof(block_q4_K));
++                if (std::memcmp(rb.data(), blocks.data(), blocks.size() * sizeof(block_q4_K)) != 0) {
++                    bad_reads.fetch_add(1, std::memory_order_relaxed);
++                } else {
++                    ok_reads.fetch_add(1, std::memory_order_relaxed);
++                }
++            }
++        });
++        for (int it = 0; it < 20; ++it) {
++            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "race compute failed");
++        }
++        stop_reader.store(true, std::memory_order_release);
++        reader.join();
++        CHECK(bad_reads.load() == 0 && ok_reads.load() > 0, "concurrent read/pack race: bad=%d ok=%d", bad_reads.load(), ok_reads.load());
++        ggml_gallocr_free(ga);
++        ggml_free(gctx);
++        ggml_backend_buffer_free(wbuf);
++        ggml_free(wctx);
++        std::printf("[PASS] inplace concurrent reader vs packer (%d clean reads, 0 bad)\n", ok_reads.load());
++    }
++
++    // 6. Two contexts sharing one weight buffer (packed 8-row + rebuilt 1-row)
++    {
++        const int64_t M = 2048, K = 2048;
++        auto blocks = make_uniform_q4k(M, K, 2050);
++        auto x8 = make_activations(K, 8, 2051);
++        auto x1 = make_activations(K, 1, 2052);
++        auto ref1 = run_stock_mm(blocks, M, K, x1, 1);
++
++        ggml_backend_t backend2 = create_rocm_backend();
++        ggml_init_params wp = { ggml_tensor_overhead() * 4, nullptr, true };
++        ggml_context * wctx = ggml_init(wp);
++        ggml_tensor * W = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, M);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_tensor_set(W, blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
++
++        auto run_ctx = [&](ggml_backend_t b, const std::vector<float> & x, int64_t N) {
++            ggml_init_params gp = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false), nullptr, true };
++            ggml_context * gctx = ggml_init(gp);
++            ggml_tensor * X = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, N);
++            ggml_tensor * Y = ggml_mul_mat(gctx, W, X);
++            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 16, false);
++            ggml_build_forward_expand(gf, Y);
++            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(b));
++            CHECK(ggml_gallocr_alloc_graph(ga, gf), "ctx alloc failed");
++            ggml_backend_tensor_set(X, x.data(), 0, x.size() * sizeof(float));
++            CHECK(ggml_backend_graph_compute(b, gf) == GGML_STATUS_SUCCESS, "ctx compute failed");
++            std::vector<float> out((size_t) M * N);
++            ggml_backend_tensor_get(Y, out.data(), 0, out.size() * sizeof(float));
++            ggml_gallocr_free(ga);
++            ggml_free(gctx);
++            return out;
++        };
++
++        auto y8_a = run_ctx(backend, x8, 8);
++        CHECK(g_is_inplace(W) == 1, "W must be in place");
++        auto y1_b = run_ctx(backend2, x1, 1);
++        auto y8_b = run_ctx(backend2, x8, 8);
++        CHECK(std::memcmp(y1_b.data(), ref1.data(), ref1.size() * sizeof(float)) == 0, "second context 1-row rebuild mismatch!");
++        CHECK(std::memcmp(y8_b.data(), y8_a.data(), y8_a.size() * sizeof(float)) == 0, "second context 8-row packed mismatch!");
++        ggml_backend_buffer_free(wbuf);
++        ggml_free(wctx);
++        ggml_backend_free(backend2);
++        std::printf("[PASS] inplace two contexts sharing weight buffer\n");
++    }
++
++    ggml_backend_free(backend);
++
++    // 7. Hard Stop 1 (pre-graph pass) & Hard Stop 2 (bypassing Hard Stop 1 on purpose!)
++    run_child_expect_abort("stop1-getrows",   "Hard Stop 1");
++    run_child_expect_abort("stop1-view",      "Hard Stop 1");
++    run_child_expect_abort("stop2-getrows",   "Hard Stop 2");
++    run_child_expect_abort("stop2-mmvq-view", "Hard Stop 2");
++
++    std::printf("ALL INPLACE & HARD-STOP TESTS PASSED\n");
++}
++
+ // Test 11: Verify GGML_HIP_GLIMMER_Q4K unset runs stock with zero packing and zero dispatches.
+ static void test_disabled_runs_stock() {
+     const int64_t M = 2048, K = 2048, N = 8;
+@@ -1622,16 +2337,29 @@ int main(int argc, char ** argv) {
+         void * scope = hh != nullptr ? hh : RTLD_DEFAULT;
+         g_set_test_hooks = reinterpret_cast<set_test_hooks_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_set_test_hooks"));
+         g_dispatched_fn  = reinterpret_cast<dispatched_count_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_dispatched_count"));
++        g_bypass_stop1   = reinterpret_cast<bypass_stop1_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_test_bypass_graph_stop"));
++        g_inplace_count  = reinterpret_cast<inplace_count_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_test_inplace_count"));
++        g_rebuild_count  = reinterpret_cast<rebuild_count_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_test_rebuild_count"));
++        g_is_inplace     = reinterpret_cast<is_inplace_fn>(dlsym(scope, "ggml_cuda_glimmer_q4k_test_is_inplace"));
+     }
+ 
+     // Enable stats (including per-shape dispatch counters) before any dispatch runs.
+     setenv("GGML_HIP_GLIMMER_Q4K_STATS", "1", 1);
+ 
+     if (!subtest.empty()) {
++        if (subtest.rfind("stop", 0) == 0) {
++            run_inplace_abort_subtest(subtest);
++            return 0;
++        }
+         run_nonoom_subtest(subtest);
+         return 0;
+     }
+ 
++    if (mode == "inplace") {
++        test_inplace_suite();
++        return 0;
++    }
++
+     if (expect_disabled) {
+         test_disabled_runs_stock();
+         std::printf("ALL DISABLED CHECKS PASSED\n");
+-- 
+2.56.1
+
