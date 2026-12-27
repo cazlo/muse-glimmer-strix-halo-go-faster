@@ -1,0 +1,818 @@
+From d25fe52f5a972c0e5ac8f63eb8c181dc938648c3 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:24:08 -0800
+Subject: [PATCH] kv-cache: add branch batch metadata, split-ubatch mask,
+ and metadata-only pruning
+
+Designed after reading glimmer-turbo's patch (MIT, by NevermindNilas,
+https://github.com/NevermindNilas/glimmer-turbo/tree/d5837e4df34aa265ec292a3c0cb5f7c82d5e4c98).
+Credited to it: freeing the losing cells in place from a log of the
+decoded cells, and the optional check of the positions afterwards. No code was copied.
+---
+ common/common.cpp           |  33 ++++++
+ common/common.h             |   5 +
+ src/llama-batch.cpp         | 101 +++++++++++++++++
+ src/llama-batch.h           |   9 ++
+ src/llama-context.cpp       |  11 ++
+ src/llama-ext.h             |   6 +
+ src/llama-kv-cache-dsv4.cpp |   2 +
+ src/llama-kv-cache-iswa.cpp |   9 ++
+ src/llama-kv-cache-iswa.h   |   1 +
+ src/llama-kv-cache.cpp      | 219 ++++++++++++++++++++++++++++++++++--
+ src/llama-kv-cache.h        |  13 ++-
+ src/llama-memory.h          |   1 +
+ 12 files changed, 402 insertions(+), 8 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index 7fd7cb119..1a7de3307 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2104,6 +2104,14 @@ static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llam
+     }
+ }
+ 
++static void common_context_seq_prune_branch(llama_context * ctx, llama_seq_id seq_id, uint64_t keep_mask) {
++    auto * mem = llama_get_memory(ctx);
++    if (!llama_memory_seq_prune_branch(mem, seq_id, keep_mask)) {
++        GGML_ABORT("%s", string_format("failed to prune branch of sequence %d with keep_mask=0x%016llx\n",
++                seq_id, (unsigned long long) keep_mask).c_str());
++    }
++}
++
+ static void common_context_seq_cp(llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+     auto * mem = llama_get_memory(ctx);
+     llama_memory_seq_cp(mem, seq_id_src, seq_id_dst, p0, p1);
+@@ -2126,6 +2134,13 @@ void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) cons
+     }
+ }
+ 
++void common_memory::seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) const {
++    common_context_seq_prune_branch(ctx_tgt, seq_id, keep_mask);
++    if (ctx_dft) {
++        common_context_seq_prune_branch(ctx_dft, seq_id, keep_mask);
++    }
++}
++
+ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {
+     common_context_seq_cp(ctx_tgt, seq_id_src, seq_id_dst, p0, p1);
+     if (ctx_dft) {
+@@ -2711,6 +2726,21 @@ bool common_batch::set_output(int32_t idx, bool value) {
+     return true;
+ }
+ 
++bool common_batch::set_branch(int32_t idx, int32_t branch_id, uint64_t branch_mask) {
++    if (idx < 0 || idx >= size() || branch_id < 0 || branch_id >= 64) {
++        return false;
++    }
++    if ((branch_mask & (1ull << branch_id)) == 0) {
++        return false;
++    }
++    if (branch_id < 63 && (branch_mask >> (branch_id + 1)) != 0) {
++        return false;
++    }
++    tokens[idx].branch_id   = branch_id;
++    tokens[idx].branch_mask = branch_mask;
++    return true;
++}
++
+ bool common_batch::set_embd(int32_t idx, llama_embd embd) {
+     if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr) {
+         return false;
+@@ -2809,6 +2839,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
+         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
+             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
+         }
++        if (t.branch_id >= 0 && !llama_batch_ext_set_branch(res, idx, t.branch_id, t.branch_mask)) {
++            GGML_ABORT("%s: failed to set the branch of the entry at index %d\n", __func__, i);
++        }
+     }
+ 
+     return res;
+diff --git a/common/common.h b/common/common.h
+index a9b51e511..5dc5e5b3f 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1155,6 +1155,7 @@ struct common_memory {
+ 
+     // aborts execution on failure
+     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
++    void seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) const;
+     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
+     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+ };
+@@ -1177,6 +1178,8 @@ struct common_batch {
+         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
+         int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
+         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
++        int32_t      branch_id = -1; // see llama_batch_ext_set_branch()
++        uint64_t     branch_mask = 0; // see llama_batch_ext_set_branch()
+         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
+         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+     };
+@@ -1211,6 +1214,8 @@ struct common_batch {
+ 
+     bool set_output(int32_t idx, bool value);
+ 
++    bool set_branch(int32_t idx, int32_t branch_id, uint64_t branch_mask);
++
+     // attach a token embedding to the entry at idx, can only be set once per entry
+     bool set_embd(int32_t idx, llama_embd embd);
+ 
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index bc288f79a..a432ec4ae 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -290,6 +290,64 @@ bool llama_batch_allocr::init(
+             attn_scope.resize(n_tok, 0);
+             attn_scope[i] = tok.attn_scope;
+         }
++        if (tok.branch_id >= 0) {
++            if (branch_id.empty()) {
++                branch_id  .resize(n_tok, -1);
++                branch_mask.resize(n_tok,  0);
++            }
++            branch_id  [i] = tok.branch_id;
++            branch_mask[i] = tok.branch_mask;
++        }
++    }
++
++    if (!branch_id.empty()) {
++        int32_t next_branch[LLAMA_MAX_SEQ];
++        bool    has_non_branch[LLAMA_MAX_SEQ];
++        std::fill(next_branch,    next_branch    + LLAMA_MAX_SEQ, 0);
++        std::fill(has_non_branch, has_non_branch + LLAMA_MAX_SEQ, false);
++
++        for (int32_t i = 0; i < n_tok; ++i) {
++            const int32_t bid = branch_id[i];
++            if (bid < 0) {
++                for (int32_t s = 0; s < n_seq_id[i]; ++s) {
++                    const llama_seq_id sid = seq_id[i][s];
++                    if (next_branch[sid] > 0) {
++                        LLAMA_LOG_ERROR("%s: sequence %d mixes branch and non-branch entries\n", __func__, sid);
++                        return false;
++                    }
++                    has_non_branch[sid] = true;
++                }
++                continue;
++            }
++
++            if (bid >= 64) {
++                LLAMA_LOG_ERROR("%s: invalid branch_id[%d] = %d >= 64\n", __func__, i, bid);
++                return false;
++            }
++            if (n_seq_id[i] != 1) {
++                LLAMA_LOG_ERROR("%s: branch entry %d has n_seq_id = %d != 1\n", __func__, i, n_seq_id[i]);
++                return false;
++            }
++            const uint64_t bmask = branch_mask[i];
++            if ((bmask & (1ull << bid)) == 0) {
++                LLAMA_LOG_ERROR("%s: branch_mask[%d] does not include self bit %d\n", __func__, i, bid);
++                return false;
++            }
++            if (bid < 63 && (bmask >> (bid + 1)) != 0) {
++                LLAMA_LOG_ERROR("%s: branch_mask[%d] has bit set above branch_id %d\n", __func__, i, bid);
++                return false;
++            }
++            const llama_seq_id sid = seq_id[i][0];
++            if (has_non_branch[sid]) {
++                LLAMA_LOG_ERROR("%s: sequence %d mixes non-branch and branch entries\n", __func__, sid);
++                return false;
++            }
++            if (bid != next_branch[sid]) {
++                LLAMA_LOG_ERROR("%s: sequence %d expected branch_id %d, got %d\n", __func__, sid, next_branch[sid], bid);
++                return false;
++            }
++            next_branch[sid]++;
++        }
+     }
+ 
+     // a span is one run of entries in one sequence
+@@ -408,6 +466,8 @@ bool llama_batch_allocr::init(
+             /*.span         =*/ span.empty() ? nullptr : span.data(),
+             /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
+             /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
++            /*.branch_id    =*/ branch_id.empty() ? nullptr : branch_id.data(),
++            /*.branch_mask  =*/ branch_mask.empty() ? nullptr : branch_mask.data(),
+             /*.data         =*/ {},
+         };
+ 
+@@ -636,6 +696,8 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t
+         /*.span         =*/ nullptr,
+         /*.span_type    =*/ nullptr,
+         /*.attn_scope   =*/ nullptr,
++        /*.branch_id    =*/ nullptr,
++        /*.branch_mask  =*/ nullptr,
+         /*.data         =*/ std::move(udata),
+     };
+ 
+@@ -984,6 +1046,8 @@ void llama_batch_allocr::clear() {
+     n_spans = 0;
+     span_type   .clear();
+     attn_scope  .clear();
++    branch_id   .clear();
++    branch_mask .clear();
+ 
+     for (auto & cur : seq_pos) {
+         cur.clear();
+@@ -1023,6 +1087,16 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+     const bool has_row   = !embd_row_vec.empty();
+     const bool has_srow  = !state_row_vec.empty();
+ 
++    bool has_branch = false;
++    if (!branch_id.empty()) {
++        for (int32_t idx : idxs) {
++            if (branch_id[idx] >= 0) {
++                has_branch = true;
++                break;
++            }
++        }
++    }
++
+     const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
+     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
+     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
+@@ -1042,6 +1116,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+     udata->span      .resize(span.empty() ? 0 : n_tokens);
+     udata->span_type .resize(span.empty() ? 0 : n_tokens);
+     udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
++    udata->branch_id .resize(has_branch ? n_tokens : 0);
++    udata->branch_mask.resize(has_branch ? n_tokens : 0);
+ 
+     udata->batch_idxs = idxs;
+     udata->seq_id_data.reserve(n_tokens);
+@@ -1087,6 +1163,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         if (!attn_scope.empty()) {
+             udata->attn_scope[i] = attn_scope[idxs[i]];
+         }
++        if (has_branch) {
++            udata->branch_id  [i] = branch_id  [idxs[i]];
++            udata->branch_mask[i] = branch_mask[idxs[i]];
++        }
+ 
+         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
+             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
+@@ -1135,6 +1215,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
+         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
+         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
++        /*.branch_id    =*/ udata->branch_id.empty() ? nullptr : udata->branch_id.data(),
++        /*.branch_mask  =*/ udata->branch_mask.empty() ? nullptr : udata->branch_mask.data(),
+         /*.data         =*/ std::move(udata),
+     };
+ 
+@@ -1556,6 +1638,21 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
+     return true;
+ }
+ 
++bool llama_batch_ext::set_branch(int32_t idx, int32_t branch_id, uint64_t branch_mask) {
++    if (idx < 0 || idx >= (int32_t) tokens.size() || branch_id < 0 || branch_id >= 64) {
++        return false;
++    }
++    if ((branch_mask & (1ull << branch_id)) == 0) {
++        return false;
++    }
++    if (branch_id < 63 && (branch_mask >> (branch_id + 1)) != 0) {
++        return false;
++    }
++    tokens[idx].branch_id   = branch_id;
++    tokens[idx].branch_mask = branch_mask;
++    return true;
++}
++
+ // llama_batch_ext C API
+ 
+ llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
+@@ -1647,6 +1744,10 @@ bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_
+     return batch->set_attn_scope(idx, scope);
+ }
+ 
++bool llama_batch_ext_set_branch(llama_batch_ext * batch, int32_t idx, int32_t branch_id, uint64_t branch_mask) {
++    return batch->set_branch(idx, branch_id, branch_mask);
++}
++
+ // llama_batch_compat
+ 
+ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row) {
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index 0870f88df..c91c56bb5 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -63,6 +63,8 @@ struct llama_ubatch {
+     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
+     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
+     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
++    int32_t      *  branch_id;  // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_branch()
++    uint64_t     *  branch_mask;// [n_tokens], NULL if no entry has one, see llama_batch_ext_set_branch()
+ 
+     struct data_t {
+         std::vector<llama_token>    token;
+@@ -81,6 +83,8 @@ struct llama_ubatch {
+         std::vector<int32_t>        span;
+         std::vector<int32_t>        span_type;
+         std::vector<int32_t>        attn_scope;
++        std::vector<int32_t>        branch_id;
++        std::vector<uint64_t>       branch_mask;
+ 
+         std::vector<llama_seq_id> seq_id_data;
+     };
+@@ -137,6 +141,8 @@ struct llama_batch_ext {
+         bool         output = false; // TODO: have dedicated output flags
+         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
+         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
++        int32_t      branch_id = -1; // see llama_batch_ext_set_branch()
++        uint64_t     branch_mask = 0; // see llama_batch_ext_set_branch()
+         std::unordered_set<llama_seq_id> seq_ids;
+         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
+     };
+@@ -174,6 +180,7 @@ struct llama_batch_ext {
+     bool set_span(int32_t idx, int32_t span);
+     bool set_span_type(int32_t span, int32_t type);
+     bool set_attn_scope(int32_t idx, int32_t scope);
++    bool set_branch(int32_t idx, int32_t branch_id, uint64_t branch_mask);
+ };
+ 
+ // a helper for sanitizing, fulfilling and splitting a batch
+@@ -267,6 +274,8 @@ private:
+     uint32_t                    n_spans = 0;
+     std::vector<int32_t>        span_type;  // empty if no entry has a span
+     std::vector<int32_t>        attn_scope; // empty if no entry has one
++    std::vector<int32_t>        branch_id;  // empty if no entry has one
++    std::vector<uint64_t>       branch_mask;// empty if no entry has one
+ 
+     using pos_set_t = std::set<llama_pos>;
+     using seq_cpl_t = std::vector<bool>;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 10bca9145..8747213e7 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5508,6 +5508,17 @@ bool llama_memory_seq_rm(
+     return mem->seq_rm(seq_id, p0, p1);
+ }
+ 
++bool llama_memory_seq_prune_branch(
++        llama_memory_t mem,
++          llama_seq_id seq_id,
++              uint64_t keep_mask) {
++    if (!mem) {
++        return false;
++    }
++
++    return mem->seq_prune_branch(seq_id, keep_mask);
++}
++
+ void llama_memory_seq_cp(
+         llama_memory_t mem,
+           llama_seq_id seq_id_src,
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 72fd4fdb4..95397b8e2 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -203,6 +203,12 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+ // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
+ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
+ 
++// tree-structured speculative draft row: branch_id in [0, 64), branch_mask bit k set iff node k is ancestor or self
++LLAMA_API bool llama_batch_ext_set_branch(struct llama_batch_ext * batch, int32_t idx, int32_t branch_id, uint64_t branch_mask);
++
++// prune cells of seq_id from the last branch decode whose node bit is not set in keep_mask
++LLAMA_API bool llama_memory_seq_prune_branch(llama_memory_t mem, llama_seq_id seq_id, uint64_t keep_mask);
++
+ // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
+ LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+ 
+diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
+index 69d18b223..7f3ba53f4 100644
+--- a/src/llama-kv-cache-dsv4.cpp
++++ b/src/llama-kv-cache-dsv4.cpp
+@@ -171,6 +171,8 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
+         /*.span         =*/ nullptr,
+         /*.span_type    =*/ nullptr,
+         /*.attn_scope   =*/ nullptr,
++        /*.branch_id    =*/ nullptr,
++        /*.branch_mask  =*/ nullptr,
+         /*.data         =*/ data,
+     };
+ 
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 4b269b9ea..5deb6dda7 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -137,6 +137,15 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+     return res;
+ }
+ 
++bool llama_kv_cache_iswa::seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) {
++    bool res = true;
++
++    res = res & kv_base->seq_prune_branch(seq_id, keep_mask);
++    res = res & kv_swa ->seq_prune_branch(seq_id, keep_mask);
++
++    return res;
++}
++
+ void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 78da8f812..ddd58019d 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -68,6 +68,7 @@ public:
+     void clear(bool data) override;
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
++    bool seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+     void seq_keep(llama_seq_id seq_id)                                                          override;
+     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index e04f9f58f..50e1c7d01 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -427,6 +427,10 @@ void llama_kv_cache::clear(bool data) {
+         v_heads[s] = 0;
+     }
+ 
++    for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
++        branch_cells[s].clear();
++    }
++
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+             ggml_backend_buffer_clear(buf.get(), 0);
+@@ -461,6 +465,14 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+         if (new_head != cells.size() && new_head < head) {
+             head = new_head;
+         }
++
++        auto & bc = branch_cells[seq_id];
++        for (uint32_t cell : bc) {
++            if (!cells.seq_has(cell, seq_id)) {
++                bc.clear();
++                break;
++            }
++        }
+     } else {
+         // match any sequence
+         for (uint32_t s = 0; s < n_stream; ++s) {
+@@ -486,6 +498,76 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+                 head = new_head;
+             }
+         }
++
++        for (uint32_t s = 0; s < seq_to_stream.size(); ++s) {
++            auto & bc = branch_cells[s];
++            if (bc.empty()) {
++                continue;
++            }
++            const auto & cells = v_cells[seq_to_stream[s]];
++            for (uint32_t cell : bc) {
++                if (!cells.seq_has(cell, (llama_seq_id) s)) {
++                    bc.clear();
++                    break;
++                }
++            }
++        }
++    }
++
++    return true;
++}
++
++bool llama_kv_cache::seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) {
++    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
++    if (other) {
++        return true;
++    }
++
++    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
++        return false;
++    }
++
++    auto & bc = branch_cells[seq_id];
++    if (bc.empty() || (bc.size() < 64 && (keep_mask >> bc.size()) != 0)) {
++        return false;
++    }
++
++    auto & cells = v_cells[seq_to_stream[seq_id]];
++    auto & head  = v_heads[seq_to_stream[seq_id]];
++
++    uint32_t new_head = cells.size();
++
++    for (size_t k = 0; k < bc.size(); ++k) {
++        if (!(keep_mask & (1ull << k))) {
++            const uint32_t cell = bc[k];
++            GGML_ASSERT(cell < cells.size());
++            GGML_ASSERT(cells.seq_has(cell, seq_id));
++            if (cells.seq_rm(cell, seq_id)) {
++                new_head = std::min(new_head, cell);
++            }
++        }
++    }
++
++    if (new_head != cells.size() && new_head < head) {
++        head = new_head;
++    }
++
++    bc.clear();
++
++    const char * env_audit = getenv("LLAMA_KV_BRANCH_AUDIT");
++    if (env_audit && strcmp(env_audit, "1") == 0) {
++        const auto & sp = cells.seq_pos_get(seq_id);
++        if (!sp.empty()) {
++            const llama_pos p_min = sp.begin()->first;
++            const llama_pos p_max = sp.rbegin()->first;
++            GGML_ASSERT(p_min >= 0);
++            GGML_ASSERT((int64_t) sp.size() == (int64_t) p_max - p_min + 1);
++            llama_pos expected = p_min;
++            for (const auto & entry : sp) {
++                GGML_ASSERT(entry.first == expected);
++                ++expected;
++            }
++        }
+     }
+ 
+     return true;
+@@ -500,6 +582,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
+     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
+ 
++    branch_cells[seq_id_dst].clear();
++
+     const auto s0 = seq_to_stream[seq_id_src];
+     const auto s1 = seq_to_stream[seq_id_dst];
+ 
+@@ -608,6 +692,12 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+     if (new_head != cells.size() && new_head < head) {
+         head = new_head;
+     }
++
++    for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
++        if ((llama_seq_id) s != seq_id) {
++            branch_cells[s].clear();
++        }
++    }
+ }
+ 
+ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+@@ -658,6 +748,10 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
+     // If we freed up a slot, set head to it so searching can start there.
+     // Otherwise we just start the next search from the beginning.
+     head = new_head != cells.size() ? new_head : 0;
++
++    if (new_head != cells.size()) {
++        branch_cells[seq_id].clear();
++    }
+ }
+ 
+ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+@@ -796,11 +890,42 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
+     // remember the old state of the cells so we can restore it in the end
+     std::vector<state_t> states;
+ 
++    // for split branch decodes on SWA caches, cap eviction at the pre-branch committed position
++    // so ubatch 2+ cannot evict SWA cells still needed if a shallow (depth 0/1) node wins
++    llama_pos swa_pos_max[LLAMA_MAX_SEQ];
++    const llama_pos * swa_pos_max_ptr = nullptr;
++    if (ubatches.size() > 1 && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
++        bool has_branch = false;
++        for (const auto & ub : ubatches) {
++            if (ub.branch_id != nullptr) {
++                has_branch = true;
++                break;
++            }
++        }
++        if (has_branch) {
++            std::fill(swa_pos_max, swa_pos_max + LLAMA_MAX_SEQ, -2);
++            for (const auto & ub : ubatches) {
++                if (!ub.branch_id) {
++                    continue;
++                }
++                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
++                    if (ub.branch_id[i] >= 0) {
++                        const llama_seq_id sid = ub.seq_id[i][0];
++                        if (swa_pos_max[sid] == -2) {
++                            swa_pos_max[sid] = v_cells[seq_to_stream[sid]].seq_pos_max(sid);
++                        }
++                    }
++                }
++            }
++            swa_pos_max_ptr = swa_pos_max;
++        }
++    }
++
+     bool success = true;
+ 
+     for (const auto & ubatch : ubatches) {
+         // only find a suitable slot for the ubatch. don't modify the cells yet
+-        const auto sinfo_new = find_slot(ubatch, false);
++        const auto sinfo_new = find_slot(ubatch, false, swa_pos_max_ptr);
+         if (sinfo_new.empty()) {
+             success = false;
+             break;
+@@ -932,7 +1057,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+     return updated;
+ }
+ 
+-llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
++llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont, const llama_pos * swa_pos_max) const {
+ 
+     if (debug > 0) {
+         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+@@ -1091,9 +1216,12 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+ 
+                     if (!can_use) {
+                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
++                        const llama_pos pos_max_cell = (swa_pos_max && swa_pos_max[seq_id_cell] != -2)
++                                ? swa_pos_max[seq_id_cell]
++                                : cells.seq_pos_max(seq_id_cell);
+ 
+                         // SWA mask
+-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
++                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, pos_max_cell + 1)) {
+                             can_use = true;
+                         }
+                     }
+@@ -1105,10 +1233,14 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+                     can_use = true;
+ 
+                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
+-                        if (seq_set.test(seq_id_cell) &&
+-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+-                            can_use = false;
+-                            break;
++                        if (seq_set.test(seq_id_cell)) {
++                            const llama_pos pos_max_cell = (swa_pos_max && swa_pos_max[seq_id_cell] != -2)
++                                    ? swa_pos_max[seq_id_cell]
++                                    : cells.seq_pos_max(seq_id_cell);
++                            if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, pos_max_cell + 1)) {
++                                can_use = false;
++                                break;
++                            }
+                         }
+                     }
+                 }
+@@ -1241,6 +1373,38 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+     }
+ }
+ 
++void llama_kv_cache::apply_branch_cells(const slot_info & sinfo, const llama_ubatch & ubatch) {
++    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
++    if (other) {
++        return;
++    }
++
++    assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
++
++    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
++        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
++            const uint32_t i = s*sinfo.size() + ii;
++
++            if (ubatch.branch_id && ubatch.branch_id[i] >= 0) {
++                const llama_seq_id seq_id = ubatch.seq_id[i][0];
++                const int32_t      bid    = ubatch.branch_id[i];
++                const uint32_t     cell   = sinfo.idxs[s][ii];
++
++                auto & bc = branch_cells[seq_id];
++                if (bid == 0) {
++                    bc.clear();
++                }
++                GGML_ASSERT((int32_t) bc.size() == bid);
++                bc.push_back(cell);
++            } else {
++                for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
++                    branch_cells[ubatch.seq_id[i][k]].clear();
++                }
++            }
++        }
++    }
++}
++
+ bool llama_kv_cache::get_can_shift() const {
+     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
+     if (model.arch == LLM_ARCH_STEP35) {
+@@ -1986,12 +2150,50 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+         }
+ 
++        if (ubatch->branch_id != nullptr) {
++            GGML_ASSERT(rows == nullptr);
++            GGML_ASSERT(ubatch->branch_mask != nullptr);
++            if (dst->type == GGML_TYPE_F16) {
++                apply_branch_attn_mask<ggml_fp16_t>((ggml_fp16_t *) dst->data, ubatch, n_kv, n_stream, n_tps);
++            } else {
++                apply_branch_attn_mask<float>((float *) dst->data, ubatch, n_kv, n_stream, n_tps);
++            }
++        }
++
+         //const int64_t t_end = ggml_time_us();
+ 
+         //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
+     }
+ }
+ 
++template<typename T>
++void llama_kv_cache::apply_branch_attn_mask(T * data, const llama_ubatch * ubatch, int64_t n_kv, int64_t n_stream_ub, int64_t n_tps) const {
++    const T mask_drop = llama_cast<T>(-INFINITY);
++    const auto * bc_table = other ? other->branch_cells : branch_cells;
++
++    for (int64_t s = 0; s < n_stream_ub; ++s) {
++        for (int64_t ii = 0; ii < n_tps; ++ii) {
++            const int64_t i = s*n_tps + ii;
++            if (ubatch->branch_id[i] < 0) {
++                continue;
++            }
++
++            const llama_seq_id seq_id = ubatch->seq_id[i][0];
++            const uint64_t     mask   = ubatch->branch_mask[i];
++            const auto &       bc     = bc_table[seq_id];
++            const int64_t      idst   = n_kv*i;
++
++            for (size_t k = 0; k < bc.size(); ++k) {
++                if (!(mask & (1ull << k))) {
++                    const uint32_t cell = bc[k];
++                    GGML_ASSERT(cell < (uint32_t) n_kv);
++                    data[idst + cell] = mask_drop;
++                }
++            }
++        }
++    }
++}
++
+ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+     const int64_t n_tokens = ubatch->n_tokens;
+ 
+@@ -2504,6 +2706,8 @@ const slot_info_vec_t *   sinfos_in) {
+     // clear() resets all streams at once, so doing it per stream below would keep only the last one
+     if (seq_id == -1) {
+         clear(true);
++    } else {
++        branch_cells[seq_id].clear();
+     }
+ 
+     for (uint32_t s = 0; s < n_stream; ++s) {
+@@ -3195,6 +3399,7 @@ bool llama_kv_cache_context::apply() {
+     }
+ 
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
++    kv->apply_branch_cells(sinfos[i_cur], ubatches[i_cur]);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+ 
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index fa759f107..c90dfcee1 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -138,6 +138,7 @@ public:
+     void clear(bool data) override;
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
++    bool seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+     void seq_keep(llama_seq_id seq_id)                                                          override;
+     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
+@@ -226,12 +227,16 @@ public:
+ 
+     // find a slot of kv cells that can hold the ubatch
+     // if cont == true, then the slot must be continuous
++    // if swa_pos_max != nullptr, cap SWA eviction horizon for branch sequences at swa_pos_max[seq] + 1
+     // return empty slot_info on failure
+-    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
++    slot_info find_slot(const llama_ubatch & ubatch, bool cont, const llama_pos * swa_pos_max = nullptr) const;
+ 
+     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+ 
++    // record per-sequence cell indices of a branch decode (called only from llama_kv_cache_context::apply)
++    void apply_branch_cells(const slot_info & sinfo, const llama_ubatch & ubatch);
++
+     //
+     // input API
+     //
+@@ -346,6 +351,12 @@ private:
+     // maps from a sequence id to a stream id
+     std::vector<uint32_t> seq_to_stream;
+ 
++    // cell indices of the last branch decode per sequence (indexed by branch_id)
++    std::vector<uint32_t> branch_cells[LLAMA_MAX_SEQ];
++
++    template<typename T>
++    void apply_branch_attn_mask(T * data, const llama_ubatch * ubatch, int64_t n_kv, int64_t n_stream_ub, int64_t n_tps) const;
++
+     // pending stream copies that will be applied during the next update
+     stream_copy_info sc_info;
+ 
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed11..a8ae81064 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -140,6 +140,7 @@ struct llama_memory_i {
+     virtual void clear(bool data) = 0;
+ 
+     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
++    virtual bool seq_prune_branch(llama_seq_id seq_id, uint64_t keep_mask) { GGML_UNUSED(seq_id); GGML_UNUSED(keep_mask); return false; }
+     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
+     virtual void seq_keep(llama_seq_id seq_id) = 0;
+     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
+-- 
+2.56.1
+

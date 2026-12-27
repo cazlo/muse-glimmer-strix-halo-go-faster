@@ -1,0 +1,514 @@
+From cedf49d72e4af46f991d2b56b4ee1e8b53cdd9d7 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:31:46 -0800
+Subject: [PATCH] common: add best-first draft branch builder with deferred
+ draws
+
+Adds common_draft_branch and common_draft_branch_build (plus internal common_draft_branch_build_with_draw for exact-sum verification). Uses a 5-float logistic acceptance and residual-share model with a deferred-draw max-heap so node draw decisions never depend on the realized draw, sorted canonically by (depth, parent, token_id) with 64-bit ancestor masks.
+
+Designed after reading glimmer-turbo's patch (MIT, by NevermindNilas,
+https://github.com/NevermindNilas/glimmer-turbo/tree/d5837e4df34aa265ec292a3c0cb5f7c82d5e4c98).
+Credited to it: a draft tree with a drawn first guess and fixed backups,
+making a draw only when its entry is reached, and scoring backups by the
+chance of a refusal. The model was fitted on our own recording. No code was copied.
+---
+ common/CMakeLists.txt   |   2 +
+ common/draft-branch.cpp | 425 ++++++++++++++++++++++++++++++++++++++++
+ common/draft-branch.h   |  40 ++++
+ 3 files changed, 467 insertions(+)
+ create mode 100644 common/draft-branch.cpp
+ create mode 100644 common/draft-branch.h
+
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index 592758d21..f83d9a0d2 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -78,6 +78,8 @@ add_library(${TARGET}
+     debug.h
+     download.cpp
+     download.h
++    draft-branch.cpp
++    draft-branch.h
+     fit.cpp
+     fit.h
+     file-lock.cpp
+diff --git a/common/draft-branch.cpp b/common/draft-branch.cpp
+new file mode 100644
+index 000000000..d41b0da69
+--- /dev/null
++++ b/common/draft-branch.cpp
+@@ -0,0 +1,425 @@
++#include "draft-branch.h"
++
++#include "ggml.h"
++
++#include <algorithm>
++#include <cmath>
++#include <queue>
++#include <utility>
++
++namespace {
++
++static double sigmoid(double x) {
++    if (x >= 0.0) {
++        const double z = std::exp(-x);
++        return 1.0 / (1.0 + z);
++    }
++    const double z = std::exp(x);
++    return z / (1.0 + z);
++}
++
++static double logit_clipped(double p) {
++    const double c = std::clamp(p, 1e-5, 1.0 - 1e-5);
++    return std::log(c / (1.0 - c));
++}
++
++// Fitted on our draft log: conditional acceptance of a drawn candidate at 1-based depth d
++static double accept_model(int32_t d, double q_k) {
++    return sigmoid(0.400 - 0.478 * std::log((double) d) + 0.486 * logit_clipped(q_k));
++}
++
++// Fitted on our draft log: in-lattice share of rejection residual mass at 1-based depth d
++static double rho_model(int32_t d) {
++    return sigmoid(1.135 - 0.451 * std::log((double) d));
++}
++
++// Draft temperature multiplier at 1-based depth pos, 0 = greedy
++static float spec_draft_temp(const std::vector<common_spec_draft_temp> & table, int32_t pos, float gap) {
++    size_t i = table.size() - 1;
++    while (i > 0 && table[i].pos > pos) {
++        --i;
++    }
++    for (const auto & [below, temp] : table[i].steps) {
++        if (gap < below) {
++            return temp;
++        }
++    }
++    return 0.0f;
++}
++
++struct raw_cand {
++    llama_token token  = LLAMA_TOKEN_NULL;
++    float       score  = 0.0f;
++    int32_t     orig_k = 0;
++};
++
++struct build_node {
++    llama_token token       = LLAMA_TOKEN_NULL;
++    int32_t     parent      = -1;
++    int32_t     depth       = 0;
++    int32_t     pred_k      = 0;
++    double      reach       = 1.0;
++    int32_t     drawn_child = -1;
++    std::vector<llama_token_data> drawn_q;
++};
++
++struct deferred_draw {
++    std::vector<llama_token>      tokens;
++    std::vector<int32_t>          orig_k;
++    std::vector<float>            p_hat;
++    std::vector<llama_token_data> q;
++};
++
++struct heap_entry {
++    double      score    = 0.0;
++    int32_t     parent   = -1;
++    int32_t     depth    = 0;
++    bool        is_draw  = false;
++    int32_t     draw_idx = -1;
++    int32_t     orig_k   = -1;
++    llama_token token    = LLAMA_TOKEN_NULL;
++
++    bool operator<(const heap_entry & o) const {
++        if (score != o.score) {
++            return score < o.score;
++        }
++        if (depth != o.depth) {
++            return depth > o.depth;
++        }
++        if (parent != o.parent) {
++            return parent > o.parent;
++        }
++        if (is_draw != o.is_draw) {
++            return !is_draw && o.is_draw;
++        }
++        return token > o.token;
++    }
++};
++
++} // namespace
++
++bool common_draft_branch_build_with_draw(
++        const float * lattice, size_t stride, int32_t n_depths, int32_t top_k,
++        llama_token id_root, int32_t target_nodes, float req_temp,
++        const std::vector<common_spec_draft_temp> & temp_table,
++        const common_draft_branch_draw_fn & draw_fn, common_draft_branch & out) {
++    out.clear();
++
++    if (!lattice || n_depths <= 0 || top_k <= 0 ||
++        target_nodes <= 1 || target_nodes > common_draft_branch::MAX_NODES ||
++        !std::isfinite(req_temp) ||
++        stride < (size_t) top_k * (size_t) (top_k + 1)) {
++        return false;
++    }
++
++    const bool  allow_draw = (bool) draw_fn && req_temp > 0.0f;
++    const float t_p        = req_temp > 0.0f ? 1.5f * req_temp : 1.5f;
++
++    std::vector<build_node>    nodes;
++    std::vector<deferred_draw> draws;
++    nodes.reserve(target_nodes);
++
++    std::priority_queue<heap_entry> pq;
++
++    std::vector<raw_cand> cands;
++    std::vector<float>    p_hat;
++    std::vector<float>    q_probs;
++    cands.reserve(top_k);
++    p_hat.reserve(top_k);
++    q_probs.reserve(top_k);
++
++    auto open_node = [&](int32_t u) {
++        const int32_t du = nodes[u].depth;
++        if (du >= n_depths) {
++            return;
++        }
++        const int32_t d = du + 1;
++
++        const float * row    = lattice + (size_t) du * stride;
++        const float * scores = row + top_k + (size_t) nodes[u].pred_k * top_k;
++
++        cands.clear();
++        for (int32_t k = 0; k < top_k; ++k) {
++            cands.push_back({ (llama_token) row[k], scores[k], k });
++        }
++
++        // Sort by ascending token ID (highest score first on duplicate token IDs) and deduplicate
++        std::sort(cands.begin(), cands.end(), [](const raw_cand & a, const raw_cand & b) {
++            if (a.token != b.token) {
++                return a.token < b.token;
++            }
++            if (a.score != b.score) {
++                return a.score > b.score;
++            }
++            return a.orig_k < b.orig_k;
++        });
++
++        int32_t m = 0;
++        for (int32_t j = 0; j < top_k; ++j) {
++            if (m == 0 || cands[j].token != cands[m - 1].token) {
++                cands[m++] = cands[j];
++            }
++        }
++        cands.resize(m);
++        if (m == 0) {
++            return;
++        }
++
++        int32_t best = 0;
++        for (int32_t j = 1; j < m; ++j) {
++            if (cands[j].score > cands[best].score) {
++                best = j;
++            }
++        }
++        const float s_max = cands[best].score;
++
++        // Fixed target-mass prior p_hat = softmax(s / T_p)
++        p_hat.resize(m);
++        double sum_p = 0.0;
++        for (int32_t j = 0; j < m; ++j) {
++            const double e = std::exp((double) (cands[j].score - s_max) / (double) t_p);
++            p_hat[j] = (float) e;
++            sum_p += e;
++        }
++        if (sum_p > 0.0) {
++            for (int32_t j = 0; j < m; ++j) {
++                p_hat[j] = (float) ((double) p_hat[j] / sum_p);
++            }
++        } else {
++            std::fill(p_hat.begin(), p_hat.end(), 0.0f);
++            p_hat[best] = 1.0f;
++        }
++
++        // Proposal distribution q (when allow_draw)
++        int32_t n_pos = 0;
++        if (allow_draw && m > 1) {
++            float t_q = req_temp;
++            if (!temp_table.empty()) {
++                float second = -INFINITY;
++                for (int32_t j = 0; j < m; ++j) {
++                    if (j != best) {
++                        second = std::max(second, cands[j].score);
++                    }
++                }
++                t_q = spec_draft_temp(temp_table, d, (s_max - second) / req_temp) * req_temp;
++            }
++
++            q_probs.resize(m);
++            if (t_q > 0.0f && std::isfinite(t_q)) {
++                float sum_q = 0.0f;
++                for (int32_t j = 0; j < m; ++j) {
++                    q_probs[j] = std::exp((cands[j].score - s_max) / t_q);
++                    sum_q += q_probs[j];
++                }
++                if (sum_q > 0.0f && std::isfinite(sum_q)) {
++                    for (int32_t j = 0; j < m; ++j) {
++                        q_probs[j] /= sum_q;
++                        if (q_probs[j] > 0.0f) {
++                            n_pos++;
++                        }
++                    }
++                }
++            }
++        }
++
++        if (!allow_draw || n_pos <= 1) {
++            for (int32_t j = 0; j < m; ++j) {
++                heap_entry he;
++                he.score   = nodes[u].reach * (double) p_hat[j];
++                he.parent  = u;
++                he.depth   = d;
++                he.is_draw = false;
++                he.orig_k  = cands[j].orig_k;
++                he.token   = cands[j].token;
++                pq.push(he);
++            }
++        } else {
++            double expected_accept = 0.0;
++            deferred_draw dd;
++            dd.tokens.reserve(m);
++            dd.orig_k.reserve(m);
++            dd.p_hat.assign(p_hat.begin(), p_hat.end());
++            dd.q.reserve(m);
++            for (int32_t j = 0; j < m; ++j) {
++                dd.tokens.push_back(cands[j].token);
++                dd.orig_k.push_back(cands[j].orig_k);
++                dd.q.push_back({ cands[j].token, cands[j].score, q_probs[j] });
++                if (q_probs[j] > 0.0f) {
++                    expected_accept += (double) q_probs[j] * accept_model(d, (double) q_probs[j]);
++                }
++            }
++            const int32_t draw_idx = (int32_t) draws.size();
++            draws.push_back(std::move(dd));
++
++            heap_entry he;
++            he.score    = nodes[u].reach * expected_accept;
++            he.parent   = u;
++            he.depth    = d;
++            he.is_draw  = true;
++            he.draw_idx = draw_idx;
++            pq.push(he);
++        }
++    };
++
++    // Root node 0
++    {
++        build_node root;
++        root.token  = id_root;
++        root.parent = -1;
++        root.depth  = 0;
++        root.pred_k = 0;
++        root.reach  = 1.0;
++        nodes.push_back(std::move(root));
++    }
++    open_node(0);
++
++    while ((int32_t) nodes.size() < target_nodes && !pq.empty()) {
++        const heap_entry e = pq.top();
++        pq.pop();
++
++        if (!e.is_draw) {
++            const int32_t w = (int32_t) nodes.size();
++            build_node node;
++            node.token  = e.token;
++            node.parent = e.parent;
++            node.depth  = e.depth;
++            node.pred_k = e.orig_k;
++            node.reach  = e.score;
++            nodes.push_back(std::move(node));
++
++            if ((int32_t) nodes.size() < target_nodes) {
++                open_node(w);
++            }
++        } else {
++            deferred_draw dd = std::move(draws[e.draw_idx]);
++            const int32_t c = draw_fn(dd.q);
++            GGML_ASSERT(c >= 0 && c < (int32_t) dd.q.size() && dd.q[c].p > 0.0f);
++
++            const double a_c = accept_model(e.depth, (double) dd.q[c].p);
++            const double parent_reach = nodes[e.parent].reach;
++
++            const int32_t v = (int32_t) nodes.size();
++            build_node child;
++            child.token  = dd.tokens[c];
++            child.parent = e.parent;
++            child.depth  = e.depth;
++            child.pred_k = dd.orig_k[c];
++            child.reach  = parent_reach * a_c;
++            nodes.push_back(std::move(child));
++
++            nodes[e.parent].drawn_child = v;
++            nodes[e.parent].drawn_q     = std::move(dd.q);
++
++            if ((int32_t) nodes.size() < target_nodes) {
++                open_node(v);
++
++                const double resid_mass = parent_reach * (1.0 - a_c) * rho_model(e.depth);
++                const double denom      = std::max(1e-6, 1.0 - (double) dd.p_hat[c]);
++                const int32_t m         = (int32_t) dd.tokens.size();
++                for (int32_t j = 0; j < m; ++j) {
++                    if (j == c) {
++                        continue;
++                    }
++                    heap_entry he;
++                    he.score   = resid_mass * (double) dd.p_hat[j] / denom;
++                    he.parent  = e.parent;
++                    he.depth   = e.depth;
++                    he.is_draw = false;
++                    he.orig_k  = dd.orig_k[j];
++                    he.token   = dd.tokens[j];
++                    pq.push(he);
++                }
++            }
++        }
++    }
++
++    if ((int32_t) nodes.size() < target_nodes) {
++        out.clear();
++        return false;
++    }
++
++    // Sort chosen nodes by ascending (depth, parent, token_id) in final parent indices
++    const int32_t n = (int32_t) nodes.size();
++    int32_t max_d = 0;
++    for (int32_t i = 0; i < n; ++i) {
++        max_d = std::max(max_d, nodes[i].depth);
++    }
++
++    std::vector<std::vector<int32_t>> by_depth(max_d + 1);
++    for (int32_t i = 1; i < n; ++i) {
++        by_depth[nodes[i].depth].push_back(i);
++    }
++
++    std::vector<int32_t> old_to_new(n, -1);
++    std::vector<int32_t> new_to_old;
++    new_to_old.reserve(n);
++    old_to_new[0] = 0;
++    new_to_old.push_back(0);
++
++    for (int32_t d = 1; d <= max_d; ++d) {
++        auto & level = by_depth[d];
++        std::sort(level.begin(), level.end(), [&](int32_t a, int32_t b) {
++            const int32_t pa = old_to_new[nodes[a].parent];
++            const int32_t pb = old_to_new[nodes[b].parent];
++            if (pa != pb) {
++                return pa < pb;
++            }
++            return nodes[a].token < nodes[b].token;
++        });
++        for (int32_t oi : level) {
++            old_to_new[oi] = (int32_t) new_to_old.size();
++            new_to_old.push_back(oi);
++        }
++    }
++
++    out.tokens.resize(n);
++    out.parent.resize(n);
++    out.depth.resize(n);
++    out.anc_mask.resize(n);
++    out.drawn_child.resize(n);
++    out.drawn_q.resize(n);
++
++    for (int32_t ni = 0; ni < n; ++ni) {
++        const int32_t oi = new_to_old[ni];
++        out.tokens[ni]      = nodes[oi].token;
++        out.parent[ni]      = ni == 0 ? -1 : old_to_new[nodes[oi].parent];
++        out.depth[ni]       = nodes[oi].depth;
++        out.anc_mask[ni]    = ni == 0 ? 1ull : (out.anc_mask[out.parent[ni]] | (1ull << ni));
++        out.drawn_child[ni] = nodes[oi].drawn_child < 0 ? -1 : old_to_new[nodes[oi].drawn_child];
++        out.drawn_q[ni]     = std::move(nodes[oi].drawn_q);
++    }
++
++    return true;
++}
++
++bool common_draft_branch_build(
++        const float * lattice, size_t stride, int32_t n_depths, int32_t top_k,
++        llama_token id_root, int32_t target_nodes, float req_temp,
++        const std::vector<common_spec_draft_temp> & temp_table,
++        std::mt19937 * rng, common_draft_branch & out) {
++    if (!rng) {
++        return common_draft_branch_build_with_draw(
++                lattice, stride, n_depths, top_k, id_root, target_nodes, req_temp, temp_table, {}, out);
++    }
++
++    auto draw_fn = [rng](const std::vector<llama_token_data> & q) -> int32_t {
++        int32_t best = 0;
++        for (int32_t k = 1; k < (int32_t) q.size(); ++k) {
++            if (q[k].p > q[best].p) {
++                best = k;
++            }
++        }
++        // q is already sorted by ascending token id
++        double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng);
++        for (int32_t k = 0; k < (int32_t) q.size(); ++k) {
++            u -= (double) q[k].p;
++            if (u < 0.0 && q[k].p > 0.0f) {
++                return k;
++            }
++        }
++        return best;
++    };
++
++    return common_draft_branch_build_with_draw(
++            lattice, stride, n_depths, top_k, id_root, target_nodes, req_temp, temp_table, draw_fn, out);
++}
+diff --git a/common/draft-branch.h b/common/draft-branch.h
+new file mode 100644
+index 000000000..4af475f62
+--- /dev/null
++++ b/common/draft-branch.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++#include "common.h"
++#include "llama.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <random>
++#include <vector>
++
++struct common_draft_branch {
++    static constexpr int32_t MAX_NODES = 64; // fits 64-bit ancestor bitmask
++
++    std::vector<llama_token> tokens;       // [N], tokens[0] = anchor (slot.sampled), tokens[1..N-1] = drafts
++    std::vector<int32_t>     parent;       // [N], parent[0] = -1, 0 <= parent[i] < i
++    std::vector<int32_t>     depth;        // [N], depth[0] = 0, depth[i] = depth[parent[i]] + 1, non-decreasing
++    std::vector<uint64_t>    anc_mask;     // [N], bit k set iff k is ancestor of i or k == i (bit 0 always set)
++    std::vector<int32_t>     drawn_child;  // [N], child node idx if node i has a drawn child, else -1
++    std::vector<std::vector<llama_token_data>> drawn_q; // [N], non-empty iff drawn_child[i] >= 0
++
++    bool empty() const { return tokens.size() <= 1; }
++    void clear() { tokens.clear(); parent.clear(); depth.clear(); anc_mask.clear(); drawn_child.clear(); drawn_q.clear(); }
++};
++
++using common_draft_branch_draw_fn = std::function<int32_t(const std::vector<llama_token_data> & q)>;
++
++bool common_draft_branch_build(
++        const float * lattice, size_t stride, int32_t n_depths, int32_t top_k,
++        llama_token id_root, int32_t target_nodes, float req_temp,
++        const std::vector<common_spec_draft_temp> & temp_table,
++        std::mt19937 * rng, common_draft_branch & out);
++
++// Internal entry point taking a caller-supplied candidate draw callback (returns index in q with q[idx].p > 0).
++// Empty draw_fn builds a fixed-only branch (equivalent to rng == nullptr).
++bool common_draft_branch_build_with_draw(
++        const float * lattice, size_t stride, int32_t n_depths, int32_t top_k,
++        llama_token id_root, int32_t target_nodes, float req_temp,
++        const std::vector<common_spec_draft_temp> & temp_table,
++        const common_draft_branch_draw_fn & draw_fn, common_draft_branch & out);
+-- 
+2.56.1
+

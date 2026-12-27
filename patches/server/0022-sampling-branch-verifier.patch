@@ -1,0 +1,360 @@
+From 5a00aea80c42c3bc4fd81390aa1363b287cd5a27 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:31:46 -0800
+Subject: [PATCH] sampling: factor single-node rejection check and add
+ branch verifier
+
+Factors single-node rejection sampling (grammar masking, p_norm rescaling, residual sampling) into common_sampler_check_draft_node with caller-supplied uniform draws, shared by common_sampler_sample_and_accept_n_rejection and the new common_sampler_verify_branch. Stops immediately on EOG and enforces popcount(keep_mask) == result.size().
+
+Designed after reading glimmer-turbo's patch (MIT, by NevermindNilas,
+https://github.com/NevermindNilas/glimmer-turbo/tree/d5837e4df34aa265ec292a3c0cb5f7c82d5e4c98).
+Credited to it: checking a tree with a drawn first guess and fixed backups. No code was copied.
+---
+ common/sampling.cpp | 252 ++++++++++++++++++++++++++++++++------------
+ common/sampling.h   |  23 ++++
+ 2 files changed, 205 insertions(+), 70 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index c20efc70d..3061461f4 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -738,6 +738,106 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
+     return 0.0f;
+ }
+ 
++static llama_token check_draft_node_impl(
++        struct common_sampler * gsmpl,
++        llama_token id_tgt,
++        llama_token draft_id,
++        const std::vector<llama_token_data> & q,
++        bool grammar_first,
++        const std::function<float()> & next_u,
++        std::vector<llama_token_data> & cand,
++        std::vector<llama_token_data> & residual,
++        bool * accepted) {
++    const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
++
++    const bool masked = !grammar_first && grammar_should_apply(gsmpl);
++    if (masked) {
++        cand.assign(cur_p->data, cur_p->data + cur_p->size);
++        llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
++        llama_sampler_apply(gsmpl->grmr, &arr);
++    }
++
++    // a candidate the grammar rejects carries no probability, whatever the target thinks
++    auto p_raw = [&](size_t k) {
++        return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
++    };
++
++    // masking drops probability mass, so rescale what is left or the residual is over-weighted
++    float p_sum = 0.0f;
++    if (masked) {
++        for (size_t k = 0; k < cur_p->size; ++k) {
++            p_sum += p_raw(k);
++        }
++    }
++
++    const float p_norm = masked && p_sum > 0.0f ? 1.0f/p_sum : 1.0f;
++
++    auto p_of = [&](size_t k) {
++        return p_raw(k)*p_norm;
++    };
++
++    // q_x is never 0 for a token the draft produced, but guard the divide
++    const float q_x = prob_of(q.data(), q.size(), draft_id);
++
++    float p_x = 0.0f;
++    for (size_t k = 0; k < cur_p->size; ++k) {
++        if (cur_p->data[k].id == draft_id) {
++            p_x = p_of(k);
++            break;
++        }
++    }
++
++    if (q_x > 0.0f && (p_x >= q_x || next_u() < p_x / q_x)) {
++        if (accepted) {
++            *accepted = true;
++        }
++        return draft_id;
++    }
++
++    if (accepted) {
++        *accepted = false;
++    }
++
++    // rejected: tokens outside q's support keep all of p
++    residual.clear();
++    float sum = 0.0f;
++    for (size_t k = 0; k < cur_p->size; ++k) {
++        const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
++        if (r > 0.0f) {
++            residual.push_back({ cur_p->data[k].id, 0.0f, r });
++            sum += r;
++        }
++    }
++
++    llama_token id = id_tgt;
++    if (sum > 0.0f) {
++        float u = next_u() * sum;
++        id = residual.back().id;
++        for (const auto & e : residual) {
++            u -= e.p;
++            if (u <= 0.0f) {
++                id = e.id;
++                break;
++            }
++        }
++    }
++
++    return id;
++}
++
++llama_token common_sampler_check_draft_node(
++        struct common_sampler * gsmpl,
++        llama_token id_tgt,
++        llama_token draft_id,
++        const std::vector<llama_token_data> & q,
++        bool grammar_first,
++        const std::function<float()> & next_u,
++        bool * accepted) {
++    std::vector<llama_token_data> cand;
++    std::vector<llama_token_data> residual;
++    return check_draft_node_impl(gsmpl, id_tgt, draft_id, q, grammar_first, next_u, cand, residual, accepted);
++}
++
+ // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
+ // Preserves the target distribution exactly, and accepts more often than matching does when the
+ // draft samples instead of taking its argmax.
+@@ -752,9 +852,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+ 
+     // draws come from the sampler's own stream, so they stay independent of what was drafted
+     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
++    auto next_u = [&]() { return uni(gsmpl->rng); };
+ 
+     std::vector<llama_token_data> residual;
+-
+     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
+ 
+     size_t i = 0;
+@@ -762,95 +862,107 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+         // leaves the target distribution in the candidate array
+         const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+ 
+-        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+-        const auto & q     = draft_q[i];
++        bool accepted = false;
++        const llama_token id = check_draft_node_impl(
++                gsmpl, id_tgt, draft[i], draft_q[i], grammar_first, next_u, cand, residual, &accepted);
+ 
+-        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+-        if (masked) {
+-            cand.assign(cur_p->data, cur_p->data + cur_p->size);
+-            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+-            llama_sampler_apply(gsmpl->grmr, &arr);
+-        }
+-
+-        // a candidate the grammar rejects carries no probability, whatever the target thinks
+-        auto p_raw = [&](size_t k) {
+-            return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
+-        };
++        common_sampler_accept(gsmpl, id, true);
++        result.push_back(id);
+ 
+-        // masking drops probability mass, so rescale what is left or the residual is over-weighted
+-        float p_sum = 0.0f;
+-        if (masked) {
+-            for (size_t k = 0; k < cur_p->size; ++k) {
+-                p_sum += p_raw(k);
++        if (accepted) {
++            // nothing follows an EOG, neither draft tokens nor the token after a fully accepted draft
++            if (llama_vocab_is_eog(vocab, id)) {
++                break;
+             }
++            continue;
+         }
+ 
+-        const float p_norm = masked && p_sum > 0.0f ? 1.0f/p_sum : 1.0f;
++        break;
++    }
+ 
+-        auto p_of = [&](size_t k) {
+-            return p_raw(k)*p_norm;
+-        };
++    if (i == draft.size()) {
++        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+ 
+-        // q_x is never 0 for a token the draft produced, but guard the divide
+-        const float q_x = prob_of(q.data(), q.size(), draft[i]);
++        common_sampler_accept(gsmpl, id, true);
+ 
+-        float p_x = 0.0f;
+-        for (size_t k = 0; k < cur_p->size; ++k) {
+-            if (cur_p->data[k].id == draft[i]) {
+-                p_x = p_of(k);
+-                break;
+-            }
+-        }
++        result.push_back(id);
++    }
+ 
+-        if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+-            common_sampler_accept(gsmpl, draft[i], true);
+-            result.push_back(draft[i]);
++    return result;
++}
+ 
+-            // nothing follows an EOG, neither draft tokens nor the token after a fully accepted draft
+-            if (llama_vocab_is_eog(vocab, draft[i])) {
+-                break;
+-            }
+-            continue;
+-        }
++std::vector<llama_token> common_sampler_verify_branch(
++        struct common_sampler * gsmpl,
++        struct llama_context * ctx,
++        const std::vector<int> & idxs,
++        const common_draft_branch & branch,
++        uint64_t & keep_mask,
++        std::vector<int32_t> & path_nodes,
++        bool grammar_first) {
++    const size_t n_nodes = branch.tokens.size();
++    GGML_ASSERT(n_nodes >= 1 && n_nodes <= (size_t) common_draft_branch::MAX_NODES);
++    GGML_ASSERT(idxs.size()               == n_nodes);
++    GGML_ASSERT(branch.parent.size()      == n_nodes);
++    GGML_ASSERT(branch.depth.size()       == n_nodes);
++    GGML_ASSERT(branch.anc_mask.size()    == n_nodes);
++    GGML_ASSERT(branch.drawn_child.size() == n_nodes);
++    GGML_ASSERT(branch.drawn_q.size()     == n_nodes);
+ 
+-        // rejected: tokens outside q's support keep all of p
+-        residual.clear();
+-        float sum = 0.0f;
+-        for (size_t k = 0; k < cur_p->size; ++k) {
+-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+-            if (r > 0.0f) {
+-                residual.push_back({ cur_p->data[k].id, 0.0f, r });
+-                sum += r;
+-            }
+-        }
++    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+ 
+-        llama_token id = id_tgt;
+-        if (sum > 0.0f) {
+-            float u = uni(gsmpl->rng) * sum;
+-            id = residual.back().id;
+-            for (const auto & e : residual) {
+-                u -= e.p;
+-                if (u <= 0.0f) {
+-                    id = e.id;
+-                    break;
+-                }
+-            }
+-        }
++    keep_mask = 0;
++    path_nodes.clear();
+ 
+-        common_sampler_accept(gsmpl, id, true);
+-        result.push_back(id);
++    std::vector<llama_token> result;
++    result.reserve(n_nodes);
+ 
+-        break;
+-    }
++    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
++    auto next_u = [&]() { return uni(gsmpl->rng); };
+ 
+-    if (i == draft.size()) {
+-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
++    std::vector<llama_token_data> cand;
++    std::vector<llama_token_data> residual;
+ 
+-        common_sampler_accept(gsmpl, id, true);
++    int32_t node = 0;
++    while (true) {
++        keep_mask |= (1ull << node);
++        path_nodes.push_back(node);
++
++        llama_token id;
++        const int32_t dc = branch.drawn_child[node];
++        if (dc >= 0) {
++            GGML_ASSERT(dc > node && dc < (int32_t) n_nodes);
++            GGML_ASSERT(branch.parent[dc] == node);
++            GGML_ASSERT(!branch.drawn_q[node].empty());
++
++            const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[node], grammar_first);
++            id = check_draft_node_impl(
++                    gsmpl, id_tgt, branch.tokens[dc], branch.drawn_q[node], grammar_first, next_u, cand, residual, nullptr);
++        } else {
++            id = common_sampler_sample(gsmpl, ctx, idxs[node], grammar_first);
++        }
+ 
++        common_sampler_accept(gsmpl, id, true);
+         result.push_back(id);
++
++        // nothing follows an EOG, even if the branch has a child matching it
++        if (llama_vocab_is_eog(vocab, id)) {
++            break;
++        }
++
++        int32_t next = -1;
++        for (int32_t c = node + 1; c < (int32_t) n_nodes; ++c) {
++            if (branch.parent[c] == node && branch.tokens[c] == id) {
++                next = c;
++                break;
++            }
++        }
++        if (next < 0) {
++            break;
++        }
++        node = next;
+     }
+ 
++    GGML_ASSERT(__builtin_popcountll(keep_mask) == (int) result.size() && path_nodes.size() == result.size());
+     return result;
+ }
+ 
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27c4..e9014fabf 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -3,7 +3,9 @@
+ #include "llama.h"
+ 
+ #include "common.h"
++#include "draft-branch.h"
+ 
++#include <functional>
+ #include <string>
+ #include <vector>
+ 
+@@ -88,6 +90,27 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
+ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+ 
++// single-node rejection check using the current candidate distribution left in gsmpl by common_sampler_sample;
++// draws uniform random numbers in [0, 1) from next_u
++llama_token common_sampler_check_draft_node(
++        struct common_sampler * gsmpl,
++        llama_token id_tgt,
++        llama_token draft_id,
++        const std::vector<llama_token_data> & q,
++        bool grammar_first,
++        const std::function<float()> & next_u,
++        bool * accepted = nullptr);
++
++// verify a drafted branch tree starting from root 0, using rejection sampling at nodes with a drawn child
++std::vector<llama_token> common_sampler_verify_branch(
++        struct common_sampler * gsmpl,
++        struct llama_context * ctx,
++        const std::vector<int> & idxs,
++        const common_draft_branch & branch,
++        uint64_t & keep_mask,
++        std::vector<int32_t> & path_nodes,
++        bool grammar_first = false);
++
+ // assume idxs == [ 0, 1, 2, ..., draft.size() ]
+ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
+ 
+-- 
+2.56.1
+

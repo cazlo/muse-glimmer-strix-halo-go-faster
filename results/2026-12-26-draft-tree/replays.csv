@@ -1,0 +1,9 @@
+series,agents,ckpt_spacing,setting,runs,run1_s,run2_s,mean_total_s,spread_pct,reading_s,reading_small_s,thinking_s,code_s,target_steps,think_tok_per_step,code_tok_per_step,maxw_ms_per_step,maxw_tok_s,accepted_drafts,tokens_written,tokens_read,note
+final-replay,4,1024,chain,2,154.18,157.25,155.72,2.0,63.46,3.84,46.71,41.37,922.0,3.20,7.65,114.15,174.85,9999.5,12460,33851,"Same 166 HIP code objects and switches, alternating ABBA"
+final-replay,4,1024,fixed_tree,2,147.81,150.35,149.08,1.7,63.27,3.85,41.36,40.31,858.0,3.62,7.84,114.68,184.85,10178.0,12460,33851,"Fixed tree (--spec-draft-branch), alternating ABBA"
+final-replay,1,1024,chain,2,172.64,172.82,172.73,0.1,42.73,1.82,85.88,41.14,1418.0,3.12,11.83,93.95,62.40,6574.0,7948,24265,"Known CKPT_SPACING=1024 +86-token cut-back flag on one request"
+final-replay,1,1024,fixed_tree,2,154.13,154.21,154.17,0.1,42.75,1.82,67.95,40.52,1217.0,3.91,12.08,94.25,73.10,6775.0,7948,24265,"Known CKPT_SPACING=1024 +86-token cut-back flag on one request"
+same-binary-nospacing,4,0,chain,2,159.68,158.88,159.28,0.5,64.28,9.10,45.10,40.47,927.0,3.20,7.69,111.96,179.15,10003.0,12460,33851,"Same binary, --spec-draft-branch off, alternating ABBA"
+same-binary-nospacing,4,0,fixed_tree,2,155.53,152.36,153.94,2.1,65.35,9.23,39.84,39.24,864.0,3.58,7.86,111.95,187.90,10177.0,12460,33851,"Same binary, --spec-draft-branch on, alternating ABBA"
+same-binary-nospacing,1,0,chain,2,174.81,175.07,174.94,0.1,42.34,4.24,85.70,41.44,1438.0,3.055,11.979,94.18,62.35,6576.0,7948,24179,"Same binary, --spec-draft-branch off, alternating ABBA"
+same-binary-nospacing,1,0,fixed_tree,2,156.07,156.28,156.18,0.1,42.44,4.24,67.72,40.61,1235.0,3.868,12.235,94.44,73.15,6779.0,7948,24179,"Same binary, --spec-draft-branch on, alternating ABBA"

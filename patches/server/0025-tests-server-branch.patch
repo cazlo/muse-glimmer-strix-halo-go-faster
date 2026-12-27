@@ -1,0 +1,818 @@
+From 6461177f76e41b597fec79d4f5cc045ec610c1d2 Mon Sep 17 00:00:00 2001
+From: cazlo <cazlo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:56:54 -0800
+Subject: [PATCH] tests: add CPU server integration tests for draft branch
+ trees
+
+---
+ tests/CMakeLists.txt         |   3 +
+ tests/test-server-branch.cpp | 786 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 789 insertions(+)
+ create mode 100644 tests/test-server-branch.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 98c7c42c8..5e5c31e33 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -214,6 +214,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-server-spec-draft.cpp  LABEL behavior)
+     target_include_directories(test-server-spec-draft PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+     target_link_libraries(test-server-spec-draft PRIVATE server-context)
++    llama_build_and_test(test-server-branch.cpp  LABEL behavior)
++    target_include_directories(test-server-branch PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
++    target_link_libraries(test-server-branch PRIVATE server-context)
+     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
+ 
+     if (NOT GGML_BACKEND_DL)
+diff --git a/tests/test-server-branch.cpp b/tests/test-server-branch.cpp
+new file mode 100644
+index 000000000..ccfa1768d
+--- /dev/null
++++ b/tests/test-server-branch.cpp
+@@ -0,0 +1,786 @@
++// CPU server-context integration tests for DFlash2 draft branch trees (--spec-draft-branch):
++// - Startup validation: refuses --kv-unified (even without --spec-draft-n-by-slots), non-dflash,
++//   n_max >= 64, --spec-draft-p-min > 0, and probes actual branch pruning on target & unified drafter.
++// - Small 8-token vocabulary so draft trees frequently accept multi-token paths.
++// - 1-slot turn: greedy parity + exact top-k printed probability token parity vs chain,
++//   probabilistic drawn-first + printed prob tokens, repeat-penalty guard fallback, prefix reuse.
++// - 4-slot concurrent turn: --spec-draft-kv-unified, --spec-draft-n-by-slots, LLAMA_KV_STREAM_GAPS=1.
++// - End-token (EOG) stop during a branch step (0 post-EOG tokens, chain parity).
++// - Slot save and restore after tree decoding (exact continuation parity).
++// - Exception inside post_decode on a partially decoded tree (verifies trim before release + slot recovery).
++// - Second request arriving mid-generation (mixed prompt reader + tree writer batch).
++// All runs execute with LLAMA_KV_BRANCH_AUDIT=1 enabled.
++
++#include "common.h"
++#include "draft-branch.h"
++#include "ggml-cpp.h"
++#include "ggml.h"
++#include "gguf.h"
++#include "llama-cpp.h"
++#include "llama.h"
++#include "server-context.h"
++#include "server-queue.h"
++#include "server-task.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <memory>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t T_N_VOCAB   = 8; // small vocab so draft trees regularly accept multi-token paths
++constexpr uint32_t T_N_EMBD    = 64;
++constexpr uint32_t T_N_HEAD    = 4;
++constexpr uint32_t T_N_HEAD_KV = 2;
++constexpr uint32_t T_N_FF      = 96;
++constexpr uint32_t T_N_LAYER   = 2;
++constexpr uint32_t T_N_SWA     = 64;
++constexpr uint32_t T_N_CTX     = 512;
++
++constexpr uint32_t D_N_LAYER     = 1;
++constexpr uint32_t D_BLOCK_SIZE  = 8;
++constexpr uint32_t D_RANK        = 8;
++constexpr uint32_t D_TOP_K       = 6; // 6 * 7 = 42 <= T_N_EMBD (64); covers 6/8 vocab so long paths accept regularly
++constexpr uint32_t D_CONV_KERNEL = 2;
++constexpr uint32_t D_CONV_GROUP  = 16;
++
++constexpr llama_token TOK_BOS  = 1;
++constexpr llama_token TOK_EOS  = 2;
++constexpr llama_token TOK_MASK = 3;
++
++[[noreturn]] void fail(const std::string & msg) {
++    fprintf(stderr, "FAIL: %s\n", msg.c_str());
++    std::exit(1);
++}
++
++#define CHECK(cond, ...) \
++    do { \
++        if (!(cond)) { \
++            char _buf[512]; \
++            snprintf(_buf, sizeof(_buf), __VA_ARGS__); \
++            fail(std::string(#cond) + " : " + _buf); \
++        } \
++    } while (0)
++
++struct gguf_builder {
++    gguf_context_ptr gctx;
++    std::vector<ggml_context_ptr> ctxs;
++    std::mt19937 rng;
++
++    explicit gguf_builder(uint32_t seed)
++        : gctx(gguf_init_empty()), rng(seed) {}
++
++    void add_u32(const std::string & k, uint32_t v)     { gguf_set_val_u32(gctx.get(), k.c_str(), v); }
++    void add_i32(const std::string & k, int32_t v)      { gguf_set_val_i32(gctx.get(), k.c_str(), v); }
++    void add_f32(const std::string & k, float v)        { gguf_set_val_f32(gctx.get(), k.c_str(), v); }
++    void add_str(const std::string & k, const char * v) { gguf_set_val_str(gctx.get(), k.c_str(), v); }
++
++    void add_u32_arr(const std::string & k, const std::vector<uint32_t> & v) {
++        gguf_set_arr_data(gctx.get(), k.c_str(), GGUF_TYPE_UINT32, v.data(), v.size());
++    }
++    void add_i32_arr(const std::string & k, const std::vector<int32_t> & v) {
++        gguf_set_arr_data(gctx.get(), k.c_str(), GGUF_TYPE_INT32, v.data(), v.size());
++    }
++    void add_f32_arr(const std::string & k, const std::vector<float> & v) {
++        gguf_set_arr_data(gctx.get(), k.c_str(), GGUF_TYPE_FLOAT32, v.data(), v.size());
++    }
++    void add_str_arr(const std::string & k, const std::vector<std::string> & v) {
++        std::vector<const char *> ptrs(v.size());
++        for (size_t i = 0; i < v.size(); ++i) {
++            ptrs[i] = v[i].c_str();
++        }
++        gguf_set_arr_str(gctx.get(), k.c_str(), ptrs.data(), ptrs.size());
++    }
++
++    void add_vocab() {
++        std::vector<std::string> toks(T_N_VOCAB);
++        std::vector<float> scores(T_N_VOCAB, 0.0f);
++        std::vector<int32_t> ttypes(T_N_VOCAB, 1); // LLAMA_TOKEN_TYPE_NORMAL
++        for (uint32_t i = 0; i < T_N_VOCAB; ++i) {
++            toks[i] = "t" + std::to_string(i);
++        }
++        toks[TOK_BOS]  = "<bos>";
++        toks[TOK_EOS]  = "<eos>";
++        toks[TOK_MASK] = "<mask>";
++        ttypes[TOK_BOS]  = 3; // CONTROL
++        ttypes[TOK_EOS]  = 3; // CONTROL
++        ttypes[TOK_MASK] = 3; // CONTROL
++
++        add_str("tokenizer.ggml.model", "llama");
++        add_str_arr("tokenizer.ggml.tokens", toks);
++        add_f32_arr("tokenizer.ggml.scores", scores);
++        add_i32_arr("tokenizer.ggml.token_type", ttypes);
++        add_u32("tokenizer.ggml.bos_token_id", TOK_BOS);
++        add_u32("tokenizer.ggml.eos_token_id", TOK_EOS);
++        add_u32("tokenizer.ggml.mask_token_id", TOK_MASK);
++        gguf_set_val_bool(gctx.get(), "tokenizer.ggml.add_bos_token", false);
++        gguf_set_val_bool(gctx.get(), "tokenizer.ggml.add_eos_token", false);
++    }
++
++    void add_tensor(const std::string & name, const std::vector<int64_t> & ne, bool is_norm = false) {
++        size_t n_elem = 1;
++        for (int64_t d : ne) {
++            n_elem *= (size_t) d;
++        }
++        const size_t mem_sz = ggml_tensor_overhead() + n_elem * sizeof(float) + 1024;
++        ggml_init_params ip = { mem_sz, nullptr, false };
++        ggml_context_ptr ctx(ggml_init(ip));
++        CHECK(ctx != nullptr, "ggml_init failed");
++
++        ggml_tensor * t = nullptr;
++        if (ne.size() == 1) {
++            t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, ne[0]);
++        } else if (ne.size() == 2) {
++            t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne[0], ne[1]);
++        } else if (ne.size() == 3) {
++            t = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        } else {
++            fail("unsupported tensor rank");
++        }
++        ggml_set_name(t, name.c_str());
++
++        float * data = (float *) t->data;
++        if (is_norm) {
++            std::normal_distribution<float> dist(1.0f, 0.05f);
++            for (size_t i = 0; i < n_elem; ++i) {
++                data[i] = dist(rng);
++            }
++        } else {
++            std::normal_distribution<float> dist(0.0f, 0.15f);
++            for (size_t i = 0; i < n_elem; ++i) {
++                data[i] = dist(rng);
++            }
++        }
++
++        gguf_add_tensor(gctx.get(), t);
++        ctxs.push_back(std::move(ctx));
++    }
++
++    void write(const std::string & path) {
++        CHECK(gguf_write_to_file(gctx.get(), path.c_str(), false), "gguf_write_to_file failed: %s", path.c_str());
++    }
++};
++
++static void write_tiny_glimmer_gguf(const std::string & path, uint32_t seed) {
++    gguf_builder b(seed);
++    const std::string a = "muse-glimmer";
++    auto kv = [&](const char * suffix) { return a + "." + suffix; };
++
++    b.add_str("general.architecture", a.c_str());
++    b.add_str("general.name", "tiny-glimmer-test");
++    b.add_u32(kv("vocab_size"),                          T_N_VOCAB);
++    b.add_u32(kv("context_length"),                      T_N_CTX);
++    b.add_u32(kv("embedding_length"),                    T_N_EMBD);
++    b.add_u32(kv("block_count"),                         T_N_LAYER);
++    b.add_u32(kv("feed_forward_length"),                 T_N_FF);
++    b.add_u32(kv("attention.head_count"),                T_N_HEAD);
++    b.add_u32(kv("attention.head_count_kv"),             T_N_HEAD_KV);
++    b.add_f32(kv("attention.layer_norm_rms_epsilon"),    1e-5f);
++    b.add_u32(kv("attention.sliding_window"),            T_N_SWA);
++    b.add_u32_arr(kv("attention.sliding_window_pattern"), { 0u, 1u });
++    b.add_f32(kv("logit_scale"),                         1.0f);
++    b.add_f32(kv("final_logit_softcapping"),             30.0f);
++    b.add_f32(kv("rope.freq_base"),                      10000.0f);
++    b.add_f32(kv("rope.freq_base_swa"),                  10000.0f);
++    b.add_vocab();
++
++    const int64_t head_dim = T_N_EMBD / T_N_HEAD;
++    const int64_t kv_dim   = head_dim * T_N_HEAD_KV;
++
++    b.add_tensor("token_embd.weight",  { T_N_EMBD, T_N_VOCAB });
++    b.add_tensor("output_norm.weight", { T_N_EMBD }, true);
++    b.add_tensor("output.weight",      { T_N_EMBD, T_N_VOCAB });
++
++    for (uint32_t i = 0; i < T_N_LAYER; ++i) {
++        const std::string p = "blk." + std::to_string(i) + ".";
++        b.add_tensor(p + "attn_norm.weight",           { T_N_EMBD }, true);
++        b.add_tensor(p + "post_attention_norm.weight", { T_N_EMBD }, true);
++        b.add_tensor(p + "attn_q.weight",              { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "attn_k.weight",              { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_v.weight",              { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_output.weight",         { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "attn_q_norm.weight",         { head_dim }, true);
++        b.add_tensor(p + "attn_k_norm.weight",         { head_dim }, true);
++        b.add_tensor(p + "attn_gate.weight",           { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "ffn_norm.weight",            { T_N_EMBD }, true);
++        b.add_tensor(p + "post_ffw_norm.weight",       { T_N_EMBD }, true);
++        b.add_tensor(p + "ffn_gate.weight",            { T_N_EMBD, T_N_FF });
++        b.add_tensor(p + "ffn_down.weight",            { T_N_FF, T_N_EMBD });
++        b.add_tensor(p + "ffn_up.weight",              { T_N_EMBD, T_N_FF });
++    }
++
++    b.write(path);
++}
++
++static void write_tiny_dflash2_gguf(const std::string & path, uint32_t seed) {
++    gguf_builder b(seed);
++    const std::string a = "dflash";
++    auto kv = [&](const char * suffix) { return a + "." + suffix; };
++
++    b.add_str("general.architecture", a.c_str());
++    b.add_str("general.name", "tiny-dflash2-test");
++    b.add_u32(kv("vocab_size"),                       T_N_VOCAB);
++    b.add_u32(kv("context_length"),                   T_N_CTX);
++    b.add_u32(kv("embedding_length"),                 T_N_EMBD);
++    b.add_u32(kv("block_count"),                      D_N_LAYER);
++    b.add_u32(kv("feed_forward_length"),              T_N_FF);
++    b.add_u32(kv("attention.head_count"),             T_N_HEAD);
++    b.add_u32(kv("attention.head_count_kv"),          T_N_HEAD_KV);
++    b.add_f32(kv("attention.layer_norm_rms_epsilon"), 1e-5f);
++    b.add_f32(kv("rope.freq_base"),                   10000.0f);
++    b.add_u32(kv("block_size"),                       D_BLOCK_SIZE);
++    b.add_u32(kv("conv_kernel_size"),                 D_CONV_KERNEL);
++    b.add_u32(kv("conv_group_size"),                  D_CONV_GROUP);
++    b.add_u32(kv("selector_rank"),                    D_RANK);
++    b.add_u32(kv("selector_top_k"),                   D_TOP_K);
++    b.add_i32_arr(kv("target_layers"),                { 0, 1 });
++    b.add_vocab();
++
++    const int64_t head_dim = T_N_EMBD / T_N_HEAD;
++    const int64_t kv_dim   = head_dim * T_N_HEAD_KV;
++    const int64_t n_embd_enc = 2 * T_N_EMBD;
++    const int64_t conv_proj  = 2 * D_CONV_KERNEL * (T_N_EMBD / D_CONV_GROUP);
++
++    b.add_tensor("fc.weight",                   { n_embd_enc, T_N_EMBD });
++    b.add_tensor("enc.output_norm.weight",      { T_N_EMBD }, true);
++    b.add_tensor("output_norm.weight",          { T_N_EMBD }, true);
++    b.add_tensor("selector_predecessor.weight", { D_RANK, T_N_VOCAB });
++    b.add_tensor("selector_successor.weight",   { D_RANK, T_N_VOCAB });
++    b.add_tensor("selector_hidden.weight",      { T_N_EMBD, D_RANK });
++
++    for (uint32_t i = 0; i < D_N_LAYER; ++i) {
++        const std::string p = "blk." + std::to_string(i) + ".";
++        b.add_tensor(p + "attn_norm.weight",      { T_N_EMBD }, true);
++        b.add_tensor(p + "attn_q.weight",         { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "attn_k.weight",         { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_v.weight",         { T_N_EMBD, kv_dim });
++        b.add_tensor(p + "attn_output.weight",    { T_N_EMBD, T_N_EMBD });
++        b.add_tensor(p + "ffn_norm.weight",       { T_N_EMBD }, true);
++        b.add_tensor(p + "ffn_gate.weight",       { T_N_EMBD, T_N_FF });
++        b.add_tensor(p + "ffn_down.weight",       { T_N_FF, T_N_EMBD });
++        b.add_tensor(p + "ffn_up.weight",         { T_N_EMBD, T_N_FF });
++        b.add_tensor(p + "attn_conv_base",        { T_N_EMBD, D_CONV_KERNEL, 2 });
++        b.add_tensor(p + "attn_conv_proj.weight", { T_N_EMBD, conv_proj });
++        b.add_tensor(p + "ffn_conv_base",         { T_N_EMBD, D_CONV_KERNEL, 2 });
++        b.add_tensor(p + "ffn_conv_proj.weight",  { T_N_EMBD, conv_proj });
++    }
++
++    b.write(path);
++}
++
++static common_params make_server_params(
++        const std::string & tgt_path,
++        const std::string & dft_path,
++        int32_t n_parallel,
++        bool branch,
++        bool probabilistic,
++        bool kv_unified,
++        bool draft_kv_unified,
++        const std::vector<int32_t> & n_by_slots = {},
++        int32_t n_rows_max = 16,
++        int32_t n_batch = 128,
++        int32_t n_ubatch = 128) {
++    common_params p;
++    p.model.path = tgt_path;
++    p.n_gpu_layers = 0;
++    p.n_parallel = n_parallel;
++    p.n_ctx = n_parallel * (int32_t) T_N_CTX;
++    p.n_batch = n_batch;
++    p.n_ubatch = n_ubatch;
++    p.kv_unified = kv_unified;
++    p.ctx_shift = false;
++    p.cpuparams.n_threads = 2;
++    p.cpuparams_batch.n_threads = 2;
++    p.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
++    p.speculative.draft.mparams.path = dft_path;
++    p.speculative.draft.n_gpu_layers = 0;
++    p.speculative.draft.n_max = D_BLOCK_SIZE - 1;
++    p.speculative.draft.n_min = 0;
++    p.speculative.draft.branch = branch;
++    p.speculative.draft.probabilistic = probabilistic;
++    p.speculative.draft.kv_unified = draft_kv_unified;
++    p.speculative.draft.n_by_slots = n_by_slots;
++    p.speculative.draft.n_rows_max = n_rows_max;
++    p.speculative.draft.cpuparams.n_threads = 2;
++    p.speculative.draft.cpuparams_batch.n_threads = 2;
++    return p;
++}
++
++static server_task make_cmpl_task(
++        int id,
++        const llama_tokens & prompt,
++        int32_t n_predict,
++        float temp,
++        uint32_t seed = 1,
++        bool stream = false,
++        int32_t n_probs = 0,
++        float penalty_repeat = 1.0f,
++        bool forbid_eos = true,
++        int id_slot = -1) {
++    server_task t(SERVER_TASK_TYPE_COMPLETION);
++    t.id = id;
++    t.id_slot = id_slot;
++    t.tokens = server_tokens(prompt, false);
++    t.params.n_predict = n_predict;
++    t.params.stream = stream;
++    t.params.return_tokens = true;
++    t.params.cache_prompt = true;
++    t.params.sampling.temp = temp;
++    t.params.sampling.seed = seed;
++    t.params.sampling.top_k = 40;
++    t.params.sampling.top_p = 0.95f;
++    t.params.sampling.min_p = 0.0f;
++    t.params.sampling.n_probs = n_probs;
++    t.params.sampling.penalty_repeat = penalty_repeat;
++    t.params.sampling.penalty_last_n = penalty_repeat != 1.0f ? 64 : 0;
++    t.params.sampling.ignore_eos = forbid_eos;
++    if (forbid_eos) {
++        t.params.sampling.logit_bias.push_back({ TOK_EOS, -INFINITY });
++    }
++    return t;
++}
++
++struct cmpl_outcome {
++    llama_tokens tokens;
++    server_slot_stats stats;
++    std::vector<completion_token_output> probs_output;
++    stop_type stop = STOP_TYPE_NONE;
++    bool ok = false;
++    std::string err;
++};
++
++static cmpl_outcome run_one_request(server_context & srv, const llama_tokens & prompt, int32_t n_predict,
++        float temp, uint32_t seed = 1, int32_t n_probs = 0, float penalty_repeat = 1.0f,
++        bool forbid_eos = true, int id_slot = -1) {
++    cmpl_outcome out;
++    auto rd = srv.get_response_reader();
++    auto task = make_cmpl_task(rd.get_new_id(), prompt, n_predict, temp, seed, false, n_probs, penalty_repeat, forbid_eos, id_slot);
++    rd.post_task(std::move(task));
++    auto res = rd.next([]() { return false; });
++    if (!res) {
++        out.err = "null result";
++        return out;
++    }
++    if (res->is_error()) {
++        out.err = res->to_json().dump();
++        return out;
++    }
++    auto * fin = dynamic_cast<server_task_result_cmpl_final *>(res.get());
++    CHECK(fin != nullptr, "expected server_task_result_cmpl_final");
++    out.tokens       = fin->tokens;
++    out.stats        = fin->stats;
++    out.probs_output = fin->probs_output;
++    out.stop         = fin->stop;
++    out.ok           = true;
++    return out;
++}
++
++static void check_probs_match(const cmpl_outcome & a, const cmpl_outcome & b, const char * label) {
++    CHECK(a.probs_output.size() == b.probs_output.size(), "%s: probs size mismatch (%zu vs %zu)",
++          label, a.probs_output.size(), b.probs_output.size());
++    CHECK(a.probs_output.size() == a.tokens.size(), "%s: probs size != tokens size", label);
++    for (size_t i = 0; i < a.probs_output.size(); ++i) {
++        CHECK(a.probs_output[i].tok == a.tokens[i], "%s: probs[%zu].tok != tokens[%zu]", label, i, i);
++        CHECK(a.probs_output[i].tok == b.probs_output[i].tok, "%s: probs[%zu].tok mismatch", label, i);
++        CHECK(a.probs_output[i].probs.size() == b.probs_output[i].probs.size(), "%s: top_k size mismatch at %zu", label, i);
++        for (size_t k = 0; k < a.probs_output[i].probs.size(); ++k) {
++            CHECK(a.probs_output[i].probs[k].tok == b.probs_output[i].probs[k].tok,
++                  "%s: top[%zu] token mismatch at pos %zu (%d vs %d)",
++                  label, k, i, a.probs_output[i].probs[k].tok, b.probs_output[i].probs[k].tok);
++            CHECK(std::fabs(a.probs_output[i].probs[k].prob - b.probs_output[i].probs[k].prob) < 1e-4f,
++                  "%s: top[%zu] prob mismatch at pos %zu (%.6f vs %.6f)",
++                  label, k, i, a.probs_output[i].probs[k].prob, b.probs_output[i].probs[k].prob);
++        }
++    }
++}
++
++static void check_probs_self_consistent(const cmpl_outcome & o, int32_t n_probs, const char * label) {
++    CHECK(o.probs_output.size() == o.tokens.size(), "%s: probs size != tokens size", label);
++    for (size_t i = 0; i < o.probs_output.size(); ++i) {
++        CHECK(o.probs_output[i].tok == o.tokens[i], "%s: probs[%zu].tok != tokens[%zu]", label, i, i);
++        CHECK((int32_t) o.probs_output[i].probs.size() == n_probs, "%s: unexpected top_k size at %zu", label, i);
++        for (size_t k = 0; k < o.probs_output[i].probs.size(); ++k) {
++            const auto & p = o.probs_output[i].probs[k];
++            CHECK(p.tok >= 0 && p.tok < (llama_token) T_N_VOCAB, "%s: invalid prob tok %d", label, p.tok);
++            CHECK(std::isfinite(p.prob) && p.prob >= 0.0f && p.prob <= 1.0001f, "%s: invalid prob %.6f", label, p.prob);
++        }
++    }
++}
++
++struct running_server {
++    server_context srv;
++    std::thread th;
++    bool running = false;
++
++    bool start(common_params & params) {
++        if (!srv.load_model(params)) {
++            return false;
++        }
++        th = std::thread([this]() { srv.start_loop(); });
++        running = true;
++        return true;
++    }
++
++    ~running_server() {
++        stop();
++    }
++
++    void stop() {
++        if (running) {
++            srv.terminate();
++            if (th.joinable()) {
++                th.join();
++            }
++            running = false;
++        }
++    }
++};
++
++} // namespace
++
++int main() {
++    setenv("LLAMA_KV_BRANCH_AUDIT", "1", 1);
++    setenv("LLAMA_KV_STREAM_GAPS",  "1", 1);
++
++    ggml_backend_load_all();
++
++    char tmpl[] = "/tmp/test-server-branch-XXXXXX";
++    char * dir_c = mkdtemp(tmpl);
++    CHECK(dir_c != nullptr, "mkdtemp failed");
++    const std::filesystem::path tmp_dir(dir_c);
++    const std::string tgt_path = (tmp_dir / "tiny-glimmer.gguf").string();
++    const std::string dft_path = (tmp_dir / "tiny-dflash2.gguf").string();
++
++    write_tiny_glimmer_gguf(tgt_path, 101);
++    write_tiny_dflash2_gguf(dft_path, 202);
++
++    const llama_tokens prompt_a = { TOK_BOS, 0, 4, 5, 6, 7, 4, 5 };
++    const llama_tokens prompt_b = { TOK_BOS, 4, 5, 6, 7, 0, 4, 6, 7, 5 };
++    const llama_tokens prompt_c = { TOK_BOS, 5, 6, 7, 0, 4, 5, 6, 7, 0, 4, 5, 6, 7, 0, 4 };
++    const llama_tokens prompt_d = { TOK_BOS, 7, 6, 5, 4, 0, 7, 6 };
++
++    uint64_t total_tree_accepted = 0;
++
++    //
++    // Test 1: Startup validation (corrections 7 & 8 + p_min refusal + startup pruning probe)
++    //
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, false, /*kv_unified=*/true, false);
++        server_context srv;
++        CHECK(!srv.load_model(p), "must refuse --spec-draft-branch with --kv-unified");
++    }
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, false, false, false);
++        p.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
++        server_context srv;
++        CHECK(!srv.load_model(p), "must refuse --spec-draft-branch with ngram-simple");
++    }
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, false, false, false);
++        p.speculative.draft.n_max = 64;
++        server_context srv;
++        CHECK(!srv.load_model(p), "must refuse --spec-draft-branch with n_max >= 64");
++    }
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, false, false, false);
++        p.speculative.draft.p_min = 0.1f;
++        server_context srv;
++        CHECK(!srv.load_model(p), "must refuse --spec-draft-branch with --spec-draft-p-min > 0");
++    }
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 4, /*branch=*/true, false, false, /*draft_kv_unified=*/true);
++        running_server rs;
++        CHECK(rs.start(p), "4-slot server with --spec-draft-branch and --spec-draft-kv-unified must pass startup prune probe");
++        rs.stop();
++    }
++    fprintf(stderr, "PASS Test 1: startup validation (--kv-unified, non-dflash, n_max, p_min, prune probe)\n");
++
++    //
++    // Reference greedy outputs (1-slot chain, --no-spec-draft-branch) with printed probs
++    //
++    cmpl_outcome ref_a, ref_b, ref_c, ref_d;
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/false, false, false, false);
++        running_server rs;
++        CHECK(rs.start(p), "1-slot chain server start failed");
++
++        ref_a = run_one_request(rs.srv, prompt_a, 32, 0.0f, 1, /*n_probs=*/3);
++        ref_b = run_one_request(rs.srv, prompt_b, 32, 0.0f, 1, /*n_probs=*/3);
++        ref_c = run_one_request(rs.srv, prompt_c, 28, 0.0f, 1, /*n_probs=*/0);
++        ref_d = run_one_request(rs.srv, prompt_d, 24, 0.0f, 1, /*n_probs=*/0);
++        CHECK(ref_a.ok && ref_b.ok && ref_c.ok && ref_d.ok, "chain reference requests failed");
++        CHECK(ref_a.tokens.size() == 32 && ref_b.tokens.size() == 32 && ref_c.tokens.size() == 28 && ref_d.tokens.size() == 24,
++              "unexpected chain reference lengths");
++    }
++
++    //
++    // Test 2: 1-slot server turn (greedy + printed top-3 token parity, probabilistic, guard fallback, prefix reuse)
++    //
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, /*probabilistic=*/true, false, false);
++        running_server rs;
++        CHECK(rs.start(p), "1-slot branch server start failed");
++
++        auto ra = run_one_request(rs.srv, prompt_a, 32, 0.0f, 1, /*n_probs=*/3);
++        CHECK(ra.ok, "1-slot greedy branch failed: %s", ra.err.c_str());
++        CHECK(ra.stats.n_draft_verif_steps > 0, "expected speculative verification steps");
++        CHECK(ra.tokens == ref_a.tokens, "1-slot greedy branch tokens differ from chain");
++        check_probs_match(ra, ref_a, "1-slot greedy branch vs chain");
++        total_tree_accepted += ra.stats.n_draft_accepted;
++
++        auto rp = run_one_request(rs.srv, prompt_b, 32, 1.0f, /*seed=*/42, /*n_probs=*/3);
++        CHECK(rp.ok, "1-slot probabilistic branch failed: %s", rp.err.c_str());
++        CHECK(rp.tokens.size() == 32, "expected 32 tokens, got %zu", rp.tokens.size());
++        check_probs_self_consistent(rp, 3, "1-slot probabilistic branch");
++        total_tree_accepted += rp.stats.n_draft_accepted;
++
++        auto rg = run_one_request(rs.srv, prompt_b, 24, 1.0f, /*seed=*/7, /*n_probs=*/0, /*penalty_repeat=*/1.15f);
++        CHECK(rg.ok && rg.tokens.size() == 24, "1-slot guard fallback branch failed");
++        total_tree_accepted += rg.stats.n_draft_accepted;
++
++        auto ra2 = run_one_request(rs.srv, prompt_a, 32, 0.0f, 1, /*n_probs=*/3);
++        CHECK(ra2.ok && ra2.tokens == ref_a.tokens, "1-slot prefix reuse parity failed");
++        check_probs_match(ra2, ref_a, "1-slot prefix reuse vs chain");
++        total_tree_accepted += ra2.stats.n_draft_accepted;
++    }
++    fprintf(stderr, "PASS Test 2: 1-slot turn (greedy + top-3 prob token parity, probabilistic, guards, prefix reuse)\n");
++
++    //
++    // Test 3: 4-slot concurrent turn (--spec-draft-kv-unified, n_by_slots 7,3,3,3, rows_max 16, stream gaps, audit)
++    //
++    {
++        common_params p = make_server_params(
++                tgt_path, dft_path, 4, /*branch=*/true, /*probabilistic=*/true,
++                /*kv_unified=*/false, /*draft_kv_unified=*/true,
++                /*n_by_slots=*/{ 7, 3, 3, 3 }, /*n_rows_max=*/16);
++        running_server rs;
++        CHECK(rs.start(p), "4-slot branch server start failed");
++
++        cmpl_outcome o0, o1, o2, o3;
++        std::thread t0([&]() { o0 = run_one_request(rs.srv, prompt_a, 32, 0.0f, 1, 3); });
++        std::thread t1([&]() { o1 = run_one_request(rs.srv, prompt_b, 32, 0.0f, 1, 3); });
++        std::thread t2([&]() { o2 = run_one_request(rs.srv, prompt_c, 28, 1.0f, 11, 3); });
++        std::thread t3([&]() { o3 = run_one_request(rs.srv, prompt_d, 24, 1.0f, 22, 0, 1.1f); });
++        t0.join(); t1.join(); t2.join(); t3.join();
++
++        CHECK(o0.ok && o0.tokens == ref_a.tokens, "4-slot req 0 greedy mismatch");
++        check_probs_match(o0, ref_a, "4-slot req 0 vs chain");
++        CHECK(o1.ok && o1.tokens == ref_b.tokens, "4-slot req 1 greedy mismatch");
++        check_probs_match(o1, ref_b, "4-slot req 1 vs chain");
++        CHECK(o2.ok && o2.tokens.size() == 28, "4-slot req 2 probabilistic failed");
++        check_probs_self_consistent(o2, 3, "4-slot req 2 probabilistic");
++        CHECK(o3.ok && o3.tokens.size() == 24, "4-slot req 3 guard fallback failed");
++        total_tree_accepted += o0.stats.n_draft_accepted + o1.stats.n_draft_accepted +
++                               o2.stats.n_draft_accepted + o3.stats.n_draft_accepted;
++    }
++    fprintf(stderr, "PASS Test 3: 4-slot concurrent turn (unified drafter, gaps, top-3 prob tokens verified)\n");
++
++    //
++    // Test 4: End-token (EOG) stop during a branch step (0 post-EOG tokens, exact parity with chain)
++    //
++    {
++        // Reference EOG stop on chain (temp=1.0, seed=3, allow TOK_EOS so it hits TOK_EOS naturally on 8-token vocab)
++        cmpl_outcome ref_eog;
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/false, false, false, false);
++            running_server rs;
++            CHECK(rs.start(p), "EOG chain ref server start failed");
++            ref_eog = run_one_request(rs.srv, prompt_a, 64, 1.0f, /*seed=*/3, /*n_probs=*/0, 1.0f, /*forbid_eos=*/false);
++            CHECK(ref_eog.ok && ref_eog.stop == STOP_TYPE_EOS,
++                  "expected chain EOG stop, got ok=%d stop=%d len=%zu", ref_eog.ok, (int) ref_eog.stop, ref_eog.tokens.size());
++        }
++        // Fixed tree (same target RNG stream -> identical EOG stop & tokens) + probabilistic drawn tree EOG stop
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, /*probabilistic=*/false, false, false);
++            running_server rs;
++            CHECK(rs.start(p), "EOG fixed branch server start failed");
++            auto br_eog = run_one_request(rs.srv, prompt_a, 64, 1.0f, /*seed=*/3, /*n_probs=*/0, 1.0f, /*forbid_eos=*/false);
++            CHECK(br_eog.ok && br_eog.stop == STOP_TYPE_EOS, "fixed branch did not stop on EOG");
++            CHECK(br_eog.tokens == ref_eog.tokens, "fixed branch EOG tokens differ from chain");
++            CHECK(!br_eog.tokens.empty() && br_eog.tokens.back() == TOK_EOS, "last token must be TOK_EOS");
++            for (size_t i = 0; i + 1 < br_eog.tokens.size(); ++i) {
++                CHECK(br_eog.tokens[i] != TOK_EOS, "post-EOG token emitted at index %zu", i + 1);
++            }
++            // Follow-up greedy request on the same slot after EOG stop
++            auto after = run_one_request(rs.srv, prompt_b, 32, 0.0f);
++            CHECK(after.ok && after.tokens == ref_b.tokens, "post-EOG slot reuse failed");
++        }
++        {
++            common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, /*probabilistic=*/true, false, false);
++            running_server rs;
++            CHECK(rs.start(p), "EOG drawn branch server start failed");
++            auto dr_eog = run_one_request(rs.srv, prompt_a, 64, 1.0f, /*seed=*/3, /*n_probs=*/0, 1.0f, /*forbid_eos=*/false);
++            CHECK(dr_eog.ok && dr_eog.stop == STOP_TYPE_EOS, "drawn branch did not stop on EOG");
++            CHECK(!dr_eog.tokens.empty() && dr_eog.tokens.back() == TOK_EOS, "drawn branch last token must be TOK_EOS");
++            for (size_t i = 0; i + 1 < dr_eog.tokens.size(); ++i) {
++                CHECK(dr_eog.tokens[i] != TOK_EOS, "drawn branch emitted post-EOG token");
++            }
++            total_tree_accepted += dr_eog.stats.n_draft_accepted;
++        }
++    }
++    fprintf(stderr, "PASS Test 4: end-token (EOG) stop on fixed and drawn trees (0 post-EOG tokens, audit clean)\n");
++
++    //
++    // Test 5: Slot save and restore after tree decoding (exact continuation parity)
++    //
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, false, false, false);
++        p.slot_save_path = tmp_dir.string() + "/";
++        running_server rs;
++        CHECK(rs.start(p), "save/restore server start failed");
++
++        // Generate first 16 tokens with trees on slot 0
++        auto part1 = run_one_request(rs.srv, prompt_a, 16, 0.0f, 1, 0, 1.0f, true, /*id_slot=*/0);
++        CHECK(part1.ok && part1.tokens.size() == 16, "part1 failed");
++        CHECK(std::equal(part1.tokens.begin(), part1.tokens.end(), ref_a.tokens.begin()), "part1 mismatch");
++        total_tree_accepted += part1.stats.n_draft_accepted;
++
++        // Save slot 0 state
++        {
++            auto rd = rs.srv.get_response_reader();
++            server_task st(SERVER_TASK_TYPE_SLOT_SAVE);
++            st.id = rd.get_new_id();
++            st.slot_action.id_slot  = 0;
++            st.slot_action.filename = "slot0.bin";
++            st.slot_action.filepath = (tmp_dir / "slot0.bin").string();
++            rd.post_task(std::move(st));
++            auto r = rd.next([]() { return false; });
++            CHECK(r && !r->is_error(), "SLOT_SAVE failed");
++        }
++
++        // Overwrite slot 0 with a different prompt + tree decoding
++        auto clobber = run_one_request(rs.srv, prompt_d, 24, 0.0f, 1, 0, 1.0f, true, /*id_slot=*/0);
++        CHECK(clobber.ok && clobber.tokens == ref_d.tokens, "clobber request failed");
++
++        // Restore slot 0 state
++        {
++            auto rd = rs.srv.get_response_reader();
++            server_task rt(SERVER_TASK_TYPE_SLOT_RESTORE);
++            rt.id = rd.get_new_id();
++            rt.slot_action.id_slot  = 0;
++            rt.slot_action.filename = "slot0.bin";
++            rt.slot_action.filepath = (tmp_dir / "slot0.bin").string();
++            rd.post_task(std::move(rt));
++            auto r = rd.next([]() { return false; });
++            CHECK(r && !r->is_error(), "SLOT_RESTORE failed");
++        }
++
++        // Continue from prompt_a + part1.tokens -> must match ref_a[16..31] using restored KV cache
++        llama_tokens cont_prompt = prompt_a;
++        cont_prompt.insert(cont_prompt.end(), part1.tokens.begin(), part1.tokens.end());
++        auto part2 = run_one_request(rs.srv, cont_prompt, 16, 0.0f, 1, 0, 1.0f, true, /*id_slot=*/0);
++        CHECK(part2.ok && part2.tokens.size() == 16, "part2 after restore failed");
++        CHECK(std::equal(part2.tokens.begin(), part2.tokens.end(), ref_a.tokens.begin() + 16),
++              "restored continuation tokens differ from uninterrupted generation");
++        total_tree_accepted += part2.stats.n_draft_accepted;
++    }
++    fprintf(stderr, "PASS Test 5: slot save and restore after tree decoding (exact continuation parity)\n");
++
++    //
++    // Test 6: Exception inside common_sampler_verify_branch on an unpruned tree (trim before release + recovery)
++    // Grammar "root ::= \"t4\" \"t5\" \"ZZZ\"": valid at init; prefill samples t4, then a tree step decodes
++    // 8 nodes, accepts t5, and throws std::runtime_error("Unexpected empty grammar stack...") before pruning.
++    // iterate()'s catch block must trim losing tree nodes via seq_rm(id, pos_next(), -1) before release().
++    //
++    {
++        common_params p = make_server_params(tgt_path, dft_path, 1, /*branch=*/true, false, false, false);
++        running_server rs;
++        CHECK(rs.start(p), "exception test server start failed");
++
++        cmpl_outcome err_out;
++        {
++            auto rd = rs.srv.get_response_reader();
++            auto task = make_cmpl_task(rd.get_new_id(), prompt_a, 16, 0.0f, 1, false, 0, 1.0f, /*forbid_eos=*/false, /*id_slot=*/0);
++            task.params.sampling.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= \"t4\" \"t5\" \"ZZZ\"");
++            rd.post_task(std::move(task));
++            auto res = rd.next([]() { return false; });
++            CHECK(res != nullptr, "expected error response from grammar exception");
++            err_out.ok = !res->is_error();
++            if (res->is_error()) {
++                err_out.err = res->to_json().dump();
++            }
++        }
++        CHECK(!err_out.ok && err_out.err.find("Unexpected empty grammar stack") != std::string::npos,
++              "expected grammar exception during branch verification, got ok=%d err=%s", err_out.ok, err_out.err.c_str());
++
++        // Slot 0 must have trimmed the unpruned tree cleanly and reuse prompt_a prefix with exact greedy parity
++        auto recover = run_one_request(rs.srv, prompt_a, 32, 0.0f, 1, 3, 1.0f, true, /*id_slot=*/0);
++        CHECK(recover.ok && recover.tokens == ref_a.tokens, "slot 0 recovery after post_decode exception failed");
++        check_probs_match(recover, ref_a, "post-exception slot 0 recovery vs chain");
++        total_tree_accepted += recover.stats.n_draft_accepted;
++    }
++    fprintf(stderr, "PASS Test 6: exception during branch verification trims unpruned tree before release + slot recovers cleanly\n");
++
++    //
++    // Test 7: Second request arriving mid-generation (mixed prompt reader + tree writer batch)
++    //
++    {
++        common_params p = make_server_params(
++                tgt_path, dft_path, 4, /*branch=*/true, /*probabilistic=*/true,
++                /*kv_unified=*/false, /*draft_kv_unified=*/true,
++                /*n_by_slots=*/{ 7, 3, 3, 3 }, /*n_rows_max=*/16);
++        running_server rs;
++        CHECK(rs.start(p), "arriving request test server start failed");
++
++        std::atomic<bool> req1_streaming{ false };
++        llama_tokens stream_tokens;
++        cmpl_outcome req2_out;
++
++        std::thread t1([&]() {
++            auto rd = rs.srv.get_response_reader();
++            auto task = make_cmpl_task(rd.get_new_id(), prompt_a, 32, 0.0f, 1, /*stream=*/true);
++            rd.post_task(std::move(task));
++            while (rd.has_next()) {
++                auto r = rd.next([]() { return false; });
++                CHECK(r != nullptr && !r->is_error(), "streaming req 1 failed");
++                if (auto * part = dynamic_cast<server_task_result_cmpl_partial *>(r.get())) {
++                    stream_tokens.insert(stream_tokens.end(), part->tokens.begin(), part->tokens.end());
++                    if (stream_tokens.size() >= 4) {
++                        req1_streaming.store(true);
++                    }
++                } else if (auto * fin = dynamic_cast<server_task_result_cmpl_final *>(r.get())) {
++                    (void) fin;
++                    break;
++                }
++            }
++        });
++
++        std::thread t2([&]() {
++            while (!req1_streaming.load()) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            }
++            req2_out = run_one_request(rs.srv, prompt_c, 28, 0.0f);
++        });
++
++        t1.join();
++        t2.join();
++
++        CHECK(stream_tokens == ref_a.tokens, "req 1 tokens mismatched when req 2 arrived mid-generation");
++        CHECK(req2_out.ok && req2_out.tokens == ref_c.tokens, "arriving req 2 tokens mismatched");
++    }
++    fprintf(stderr, "PASS Test 7: second request arriving mid-generation (mixed reader + tree writer)\n");
++
++    CHECK(total_tree_accepted >= 40, "expected >= 40 accepted tree drafts on 8-token vocab, got %llu",
++          (unsigned long long) total_tree_accepted);
++    fprintf(stderr, "PASS acceptance volume: %llu tree draft tokens accepted across tests\n",
++            (unsigned long long) total_tree_accepted);
++
++    std::error_code ec;
++    std::filesystem::remove_all(tmp_dir, ec);
++
++    fprintf(stderr, "ALL SERVER BRANCH TESTS PASSED\n");
++    return 0;
++}
