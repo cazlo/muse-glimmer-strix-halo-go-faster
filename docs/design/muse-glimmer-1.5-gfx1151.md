@@ -77,7 +77,7 @@ Up to 1,500 output tokens. Ranges are repeats. A full draft of N is verified in 
 
 ### Other texts
 
-The [README](../../README.md#settings-for-stock-llamacpp) has the table for five prompts at 3, 5, 6 and 7 drafts. In these single runs seven drafts lead on code and reasoning; over 21 prompts with finished answers, six were faster on every code and reasoning prompt. On the three prose prompts seven are level with three or slightly worse. Several prose runs and all reasoning runs reached their token limit before the answer began.
+The [stock llama.cpp settings page](../stock-llamacpp.md) has the table for five prompts at 3, 5, 6 and 7 drafts. In these single runs seven drafts lead on code and reasoning; over 21 prompts with finished answers, six were faster on every code and reasoning prompt. On the three prose prompts seven are level with three or slightly worse. Several prose runs and all reasoning runs reached their token limit before the answer began.
 
 ### Earlier baseline
 

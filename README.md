@@ -1,96 +1,107 @@
 # muse-glimmer-strix-halo-go-faster
 
-Work towards running Meta's Muse Glimmer 1.5 30B faster on AMD Strix Halo and Gorgon Halo (`gfx1151`) in llama.cpp's `llama-server`, with [Lemonade](https://github.com/lemonade-sdk/lemonade) as the first supported way to use it.
+**Patches that make Meta's Muse Glimmer 1.5 30B faster in llama.cpp's `llama-server` on AMD Strix Halo (Radeon 8060S) and Gorgon Halo (Radeon 8065S), on Linux.** They add HIP kernels and better drafting to llama.cpp b13489. Meta's GGUF files are used unchanged.
 
-**Status, 2026-12-26: prototypes for Vulkan and HIP, not a release.** [Vulkan patches](patches/vulkan/README.md) for llama.cpp b13489 make long drafts cheap to verify. Measured on one Gorgon Halo, mostly with short prompts; on other GPUs they are untested.
+- **Time saved:** four coding agents working at once finish four small tasks in **10 minutes**, instead of 24 with stock Vulkan or 18 with stock HIP. One agent needs **15 minutes** for them, instead of 25 with stock Vulkan.
+- **Writing code:** **132 tok/s** with one agent, **254 tok/s** in total with four.
+- **Status:** a prototype. There is no ready-made build yet, but you can [build it yourself](#build-it-yourself) with one script.
 
-- **Step time:** 16 rows take 107 ms instead of 268 on a short prompt, and 112 to 115 ms instead of 277 behind a prompt of 2K tokens. Our target of 110 ms at 2K is just missed. At 30K they take 125 to 128 ms.
-- **Speed:** 16% more tok/s at 11 drafts on 12 new prompts (95% interval 12 to 24%), against stock at 6 or 7 drafts, whichever was faster for the prompt. With the 9 prompts we had chosen the draft lengths on it is 14% (9 to 21%).
-- **Not reached:** the 25% we had aimed for on code. At 15 drafts it was 17% on 6 new prompts (3 to 27%), and 18% with the 3 older ones (7 to 32%). Prose varies widely, and some replies got slower, among them both prose answers behind long prompts.
-- **Correctness:** one failure on limits fixed beforehand, and a pass in a follow-up on new prose. [Both are recorded](docs/design/muse-glimmer-1.5-gfx1151.md#8-numerics-and-correctness).
+| | Stock Vulkan, 4 agents | Stock HIP, 4 agents | This build, 4 agents | Stock Vulkan, 1 agent | This build, 1 agent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Writing code, tok/s | 79 | 119 | **254** | 63 | **132** |
+| Thinking, tok/s | 38 | 57 | **127** | 30 | **49** |
+| Reading, tok/s | 340 | 390 | **510** | 370 | **570** |
+| Minutes for all four tasks | 24 | 18 | **10** | 25 | **15** |
+| Longest pause while another agent's prompt is read, s | 18 | 16 | **3.5** | - | - |
+| Peak GPU memory, GiB | 28 | 26 | 27 | 28 | 27 |
 
-All figures, failed runs included, are in the [results](results/2026-12-25-vulkan-prototype/README.md). To try it, [build it](packaging/vulkan/README.md), set `GGML_VK_Q4K_WIDE16=1` and draft 11 tokens. A HIP path is the second track. Stock HIP is [measured](results/2026-12-25-hip-baseline/README.md): on code it is about 6% slower than the prototype. A [small HIP patch](patches/hip/README.md) shortened its steps by 16% on three code prompts, with the same output. That is a [quick sample](results/2026-12-25-hip-small-patch/README.md) from one session, one pass per prompt, and a full test is open. A [HIP kernel with converted weights](patches/hip/README.md#the-uniform-kernel-0002-to-0005) took 85.5 ms for 16 rows, against 96.8 with the small patch and 115.6 stock, and needs 15 GB more memory. One correctness limit fixed beforehand failed at 3 rows, and a registered follow-up on new code passed. These too are [quick samples](results/2026-12-25-hip-uniform-q4k/README.md), not a full test. For reading prompts there are two more HIP prototypes, both off by default and measured on [one evening](results/2026-12-25-hip-prompt-reading/README.md). A [wide kernel](patches/hip/README.md#the-wide-kernel-0006-to-0008) on the converted weights read 2K tokens at 591 tok/s instead of 461 (6 reads) and 60K at 471 instead of 399 (1 read); its mean KL is slightly above stock's. A [fusion](patches/hip/README.md#the-fusion-fuse-glu) of stock's gate and up products saved 2.6% at 2K with the same output. The two gains do not add up. A [fusion inside the wide kernel](patches/hip/README.md#fusion-inside-the-wide-kernel-0009-to-0014) reads 3 to 4% faster still, with the same logits as without it ([results](results/2026-12-26-hip-wide-fusion/README.md), few reads). An experimental [server patch](patches/server/README.md) drafts for several slots in one pass, off by default: 13% more tok/s at 4 slots with 7 drafts and short code prompts, in [two passes](results/2026-12-25-draft-kv-unified/README.md). On HIP a slot's drafts can then depend on another slot's prompt, so isolation between requests is not established. Use this experiment only for trusted concurrent work. Seven drafts is the best-supported starting point in two passes per setting on one machine. We claim no gain at fifteen drafts with long contexts. Speed builds of the patch included two disabled test patches. Sustained throughput remains untested. Two more [server patches](patches/server/README.md), also off by default, fit the draft length to the number of busy slots and keep a step together when an idle slot lies between busy ones ([results](results/2026-12-25-server-slots/README.md)).
+- **Runs:** means of ten per setting, five seed sets on each of two machines (Ryzen AI Max+ 395 and PRO 495). `Q4_K` weights with Meta's draft model, opencode, thinking `high`, temperature 1.0. [All 50 runs](results/2026-12-27-stock-comparison/README.md).
+- **Minutes saved, 95% interval:** 13.7 (12.1 to 15.3) against stock Vulkan and 8.1 (6.6 to 9.7) against stock HIP with four agents; 10.5 (9.5 to 11.5) against stock Vulkan with one.
+- **With four agents, tok/s are totals,** taken while all four write and none reads. Divide by 4 for one agent. Reading runs from the request to the first token, for prompts above 64 new tokens; with four agents it includes waiting for the others.
+- **Drafts per step:** stock guesses a plain chain of 6 tokens, the value we use daily. This build guesses a tree of up to 15 for one writer, or 7 each for two to four. For stock HIP with four agents we compared only 3 and 6. One agent on stock HIP was not run, so the one-agent gain is not against the best stock setting.
+- **Your work may gain less:** these are four small coding tasks, and we chose this build's draft settings on the same four.
 
-**The HIP parts together,** [build and command](patches/README.md): on a Radeon 8060S, four coding agents at once carried out four finished plans in 14.5 and 13.2 minutes, with all hidden tests passed. With 7 drafts instead of 3 for four busy slots it was 12.3, and with 7 for three and four 10.6, in one run each; the last one also had the shortest thinking. With the kernels for 3 to 16 rows and one drafter pass for all slots alone it was 17.6, also in one run. **These are few runs, and chance in the length of the thinking alone moved a run by more than a minute.** What does not depend on it: reading took 20 to 23% less time per token. There is no run with stock kernels to compare with. [All runs](results/2026-12-26-planned-tasks/README.md). The HIP kernels do on the [Radeon 8060S](results/2026-12-25-radeon-8060s/README.md) what they do on the 8065S.
+More tables, for both GPUs and for short and long prompts: [performance](docs/performance.md).
 
-It is for people with a Ryzen AI Max+ 395 (Radeon 8060S) or Ryzen AI Max+ PRO 495 (Radeon 8065S) on Linux who run this model with its DFlash-2 drafter, one request at a time, and want an ordinary llama.cpp server with vision and tool calls.
+## Highlights
 
-## Settings for stock llama.cpp
+Each change was measured on its own, most on one machine with few runs. The gains do not add up.
 
-llama.cpp drafts at most 3 tokens per step by default [[7]](docs/references.md#r7). Longer drafts helped code and reasoning here, but not all prose:
+| Change | What it does | Gain |
+| --- | --- | --- |
+| [Packed kernel](patches/hip/README.md#the-uniform-kernel-0002-to-0005) | Checks long drafts faster | 16-row step in 85.5 instead of 115.6 ms (two runs) |
+| [Reading kernel](patches/hip/README.md#fusion-inside-the-wide-kernel-0009-to-0014) | Reads prompts in batches of up to 512 tokens | 616 instead of 461 tok/s at 2K tokens (6 reads) |
+| [Draft trees](patches/server/README.md#draft-branch-trees-0019-to-0025) | Adds backup guesses beside the first one | Thinking: +30% tokens per step with one agent, +12% with four; code +1 to +2% |
+| [Drafts by busy agents](patches/server/README.md#draft-length-by-busy-slots-0002) | Lets four writers draft 7 tokens each, not 3 | Code: 197 instead of 125 tok/s with four agents (few runs) |
+| [Packing in place](patches/hip/README.md#packing-weights-in-place-0019-to-0021) | Keeps one copy of the weights, not two | 13.6 GiB less than our earlier builds |
+| [Grouped attention](patches/hip/README.md#grouped-attention-0015-to-0016) and [column groups](patches/hip/README.md#column-groups-0017-to-0018) | Read the KV cache less often; split wide steps | Four-agent step at 40K tokens: 13% and 4% shorter |
+| [Cheaper turns](patches/server/README.md#cheaper-turns-and-safe-restore-0016-to-0018) | Saves the state less often between requests | About 3% less total time with four agents |
 
-| tok/s at `--spec-draft-n-max` | 3 | 5 | 6 | 7 |
-| --- | ---: | ---: | ---: | ---: |
-| Code | 41.7 | 53.2 | 57.1 | 62.1 |
-| Reasoning | 36.7 | 40.9 | 42.4 | 48.6 |
-| Prose 1 | 27.2 | 33.9 | 32.9 | 24.4 |
-| Prose 2 | 27.2 | 25.7 | 26.3 | 26.2 |
-| Prose 3 | 23.3 | 25.2 | 24.6 | 22.9 |
+## Build it yourself
 
-Single runs on one Gorgon Halo (Radeon 8065S), llama.cpp b13489 Vulkan, temperature 0 [[1]](docs/references.md#r1). Differences of a few percent mean nothing. All four reasoning runs and several prose runs reached their token limit before the answer began. These are exploratory settings; a tested recommendation is part of [milestone 1](docs/roadmap.md#m1-measurement).
+You need:
 
-- **Use 6.** A later series of [21 prompts](results/2026-12-25-vulkan-prototype/speed-by-prompt.md) with finished answers decides between 6 and 7: 6 was faster on all 9 code prompts, all 4 reasoning prompts and both JSON prompts, by 0.4 to 13%. That overrules the table above, where 7 leads on code and reasoning.
-- **Prose is open:** 7 was faster on 4 of 6 prose prompts, by up to 74%, and slower on the other two.
-- **Not above 7:** from 8 drafts on, each step takes 2.7 times as long, and code falls to 22 to 33 tok/s. With b13508, which contains a change aimed at this [[13]](docs/references.md#r13), it was about 2 times and 33 to 46 tok/s, so [7 was still faster](docs/design/muse-glimmer-1.5-gfx1151.md#b13508).
+- Linux 6.18.4 or newer, with access to `/dev/kfd` and `/dev/dri/renderD*`
+- `git` and rootless `podman`; ROCm comes with the build container
+- the target and draft files (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, `dflash-...`) from [Meta's repository](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF); put both into the cloned folder before you run the last command
 
-With plain `llama-server`, from the folder that holds the two files from [Meta's GGUF repository](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF):
+An open AMD report describes GPU hangs on this chip. **Read the [note](packaging/hip/README.md) before you start the server.**
+
+> **Official builds are pending, probably on GitHub's container registry (GHCR). Until then, build it yourself:**
 
 ```bash
-llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  --model-draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  --spec-type draft-dflash --spec-draft-n-max 6 \
-  --ctx-size 16384 --parallel 1 --cache-ram 0 --jinja \
-  --host 127.0.0.1 --port 18080
+git clone https://github.com/cazlo/muse-glimmer-strix-halo-go-faster && cd muse-glimmer-strix-halo-go-faster
+sed -i '/^@@ -18,6 +18,7 @@$/,+7d' patches/server/0013-speculative-draft-temp-table.patch
+args=(); for p in patches/hip/00{01..14}-*.patch \
+  patches/server/00{01..06}-*.patch patches/server/00{08..18}-*.patch \
+  patches/hip/00{15..18}-*.patch patches/server/00{19..25}-*.patch \
+  patches/hip/00{19..21}-*.patch; do args+=(--patch "$p"); done
+packaging/hip/build.sh --out out/hip --jobs 12 "${args[@]}"
+
+GGML_HIP_GLIMMER_Q4K=1 GGML_HIP_GLIMMER_Q4K_INPLACE=1 GGML_HIP_FEW_WIDE=1 \
+GGML_HIP_GLIMMER_Q4K_WIDE=1 GGML_HIP_GLIMMER_Q4K_WIDE_FUSE=1 \
+GGML_HIP_GLIMMER_Q4K_WIDE_FUSE_ROUND=1 GGML_HIP_FATTN_GQA16=1 \
+GGML_HIP_GLIMMER_STEP_GROUPS=1 GGML_HIP_GLIMMER_Q4K_WIDE_O=1 \
+LLAMA_KV_STREAM_GAPS=1 LLAMA_SERVER_TOK_CACHE=1 LLAMA_SERVER_FULL_PIECES=1 \
+LLAMA_SERVER_LAZY_SAMPLER_COPY=1 LLAMA_STATE_JOIN_READS=1 \
+LLAMA_SERVER_CKPT_SPACING=1024 LLAMA_SAMPLER_FAST_TOPK=1 \
+out/hip/llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --model-draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash \
+  --spec-draft-n-max 15 --spec-draft-n-by-slots 15,7,7,7 --spec-draft-rows-max 32 \
+  --spec-draft-kv-unified --spec-draft-branch --spec-draft-sampling probabilistic \
+  --parallel 4 --no-kv-unified --no-cache-idle-slots --ctx-size 524288 -b 512 -ub 512 \
+  --jinja --host 127.0.0.1 --port 18080
 ```
 
-These are the settings of the measurement, with the 6 drafts we recommend. For daily use drop `--cache-ram 0`, raise `--ctx-size`, and add `--mmproj` with Meta's projector file for images.
+The build took about 4 minutes with 12 jobs on Gorgon Halo; the first one also makes the container image. The kernels are on when the log shows these lines, the last one with the first prompt:
 
-With Lemonade (**untested**), for a single load. The model must be in your version's list; v2026.52.0 does not have it [[46]](docs/references.md#r46).
+- `draft length with 1 to 4 slots in a step: 15, 7, 7, 7 (at most 32 rows)`
+- `speculative draft branch trees enabled`
+- `GGML_HIP_GLIMMER_Q4K_WIDE_FUSE: first fused gate/up/SwiGLU`
 
-```bash
-lemonade load Muse-Glimmer-1.5-30B-GGUF --llamacpp vulkan \
-  --llamacpp-args "--spec-draft-n-max 6"
-```
+Good to know:
 
-## What already exists
+- **One command for one to four agents,** with 131,072 tokens of context each. Our runs used temperature 1.0, top-p 0.95 and top-k 64. At temperature 0 the tree uses fixed guesses only.
+- **Images:** add `--mmproj` with Meta's vision file. Our runs had it loaded, and the 27 GiB include it.
+- **Without a draft model,** leave out `GGML_HIP_GLIMMER_Q4K_INPLACE=1`. With it, writing is 6.1 times slower than stock HIP (2.36 against 14.37 tok/s).
+- **For trusted users only:** with `--spec-draft-kv-unified`, one request can influence the drafts of another. Leave it out if that matters; it costs speed.
 
-Several projects already run this model with their own `gfx1151` kernels. If you want speed today, try them first. **These are their published numbers, not ours.** Prompts, weights, power limits and output lengths differ, so the rows cannot be ranked against each other or against the table above.
+What each switch does: [patches and switches](patches/README.md).
 
-| Project | Their tok/s, one user, with drafter | Hardware | Licence |
-| --- | --- | --- | --- |
-| [Muse Glimmer extension for Gufo](https://github.com/franzmoca/muse-glimmer-gufo-extension) | 78.8 code, 82.6 maths, 25.5 prose; 15.4 without drafter; reads prompts at 793 [[17]](docs/references.md#r17) | Ryzen AI Max+ 395 | MIT |
-| [libosmos](https://github.com/mrsirg97-rgb/libosmos) | 95.3 in a coding session, 60.8 in a 2K-prompt test; 14.6 without drafter; reads prompts at 662 [[22]](docs/references.md#r22) | Ryzen AI Max+ 395 | MIT |
-| [libstrix](https://github.com/asf0/libstrix) | 44.6; reads prompts at 912 [[23]](docs/references.md#r23) | Strix Halo | GPL-3.0 |
-| [Loom package](https://huggingface.co/loom-fun/Muse-Glimmer-1.5-30B-UD-Q4_K_XL-loom), installs through Lemonade | 44.0 short prompt, 42.2 at 32K; reads prompts at 578 to 616; no image input [[25]](docs/references.md#r25) | Strix Halo at 85 W | Package MIT, runtime Apache-2.0 with LLVM exceptions |
-| [hipEngine](https://github.com/shisa-ai/hipEngine) | 36.8; 14.0 without drafter [[26]](docs/references.md#r26) | `gfx1151` | AGPL-3.0 |
-| [muse-inference](https://github.com/meta-models/muse-inference) (Meta) | 31 to 55 when drafting 15 [[27]](docs/references.md#r27) | Ryzen AI Max+ 395 | Apache-2.0 |
+## Known limits
 
-Lemonade also offers two llama.cpp forks tuned for this chip, `llamacpp:halobox` (ROCm) and `llamacpp:nathanw` (Vulkan) [[28]](docs/references.md#r28) [[29]](docs/references.md#r29); we found no published figures from them for this model. [glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) (MIT) is a llama.cpp patch with the same aim for NVIDIA cards [[21]](docs/references.md#r21).
+- **Prototype** for llama.cpp b13489, tested on one machine of each kind. Not a release.
+- **Quality:** every setting, stock included, passed all its tasks (200 of 200, with 2,000 hidden tests). So these tasks cannot show a small quality difference. Replies can differ from stock's.
+- **Accuracy at 60K tokens:** grouped attention misses our limit there (mean KL 7.96e-4 at 8 rows, limit 4.2e-4). It passed at 130K. Two older, smaller misses are [on record](docs/performance.md#accuracy-and-recorded-misses).
+- **Packing in place costs a little time:** 0.7 to 1.9% in short replays, above our limit of 0.5%. The first answer after loading is slower too.
 
-## What this project adds
+## More
 
-Fast HIP kernels for this model on `gfx1151` are not new. What we found missing:
-
-- **Measurements on Gorgon Halo**, comparing stock Vulkan and stock HIP with the same prompts on the same machine. Running the other engines above is outside the scope of this project's measurements; we use their published numbers (marked as reported, with their hardware) and read their MIT source.
-- **Fast checking of long drafts on Vulkan**, without a ROCm install. The prototype does this. Upstream is working on it too; b13508 was faster here than b13489, but not enough.
-- **The speed inside `llama-server`**, from Meta's own GGUF files, with vision, tool calls and other models still working.
-
-Changes that help more than this one model go upstream.
-
-## Planned use
-
-A Linux `llama-server` build as a GitHub release asset, for Vulkan first and then for HIP. If an unchanged upstream build passes our tests, we link that build with our test record and settings instead. You unpack it and point Lemonade at the folder, or start it directly. A container image and a Lemonade backend may follow. The goal is that you need no converted weights and no boot parameters. See [architecture](docs/architecture.md#delivery).
-
-## Documents
-
-- [Design](docs/design/muse-glimmer-1.5-gfx1151.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md)
-- Results with prompts and data: [Vulkan prototype](results/2026-12-25-vulkan-prototype/README.md), [stock HIP](results/2026-12-25-hip-baseline/README.md), [small HIP patch, quick sample](results/2026-12-25-hip-small-patch/README.md), [uniform HIP kernel and power modes, quick samples](results/2026-12-25-hip-uniform-q4k/README.md), [one drafter pass for all slots, quick samples](results/2026-12-25-draft-kv-unified/README.md), [faster prompt reading on HIP](results/2026-12-25-hip-prompt-reading/README.md), [fusion inside the wide HIP kernel](results/2026-12-26-hip-wide-fusion/README.md), [drafts by busy slots and slot gaps](results/2026-12-25-server-slots/README.md), [a Radeon 8060S](results/2026-12-25-radeon-8060s/README.md), [four planned tasks with real agents](results/2026-12-26-planned-tasks/README.md), [draft length on stock Vulkan](results/2026-12-24-draft-length/README.md)
-- Patches for [Vulkan](patches/vulkan/README.md), [HIP](patches/hip/README.md) and the [server](patches/server/README.md), and [how the HIP parts work together](patches/README.md), build scripts for [Vulkan](packaging/vulkan/README.md) and [HIP](packaging/hip/README.md), [benchmark scripts](bench/README.md), [correctness harness](reference/README.md)
-- [References and credits](docs/references.md), [corrections to the initial research](docs/corrections.md)
-- [Rules for coding agents](AGENTS.md)
-
-These documents were drafted and audited with AI models; the [credits](docs/references.md#credits) say which.
+- **Results:** [performance and accuracy](docs/performance.md), [50 runs against stock](results/2026-12-27-stock-comparison/README.md), [all results](results/)
+- **Without our patches:** [settings for stock llama.cpp](docs/stock-llamacpp.md), [other projects that run this model fast on this chip](docs/other-engines.md)
+- **Background:** [history and Vulkan prototype](docs/history-and-vulkan.md), [design](docs/design/muse-glimmer-1.5-gfx1151.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), [references](docs/references.md), [corrections](docs/corrections.md)
+- **For developers:** [patches](patches/README.md), [HIP build](packaging/hip/README.md), [benchmark scripts](bench/README.md), [correctness checks](reference/README.md), [rules for coding agents](AGENTS.md)
 
 ## Licence
 
-[MIT](LICENSE) for this repository. The patches and parts of `reference/` contain code from llama.cpp, also [MIT](LICENSES/llama.cpp.txt). Model weights are not included; they are Apache-2.0 and come with Meta's usage policy [[4]](docs/references.md#r4). Not affiliated with AMD, Meta, Lemonade or llama.cpp.
+[MIT](LICENSE). The patches contain code from llama.cpp, also [MIT](LICENSES/llama.cpp.txt). Model weights are not included; they are Apache-2.0 and come with Meta's usage policy [[4]](docs/references.md#r4). Not affiliated with AMD, Meta, Lemonade or llama.cpp. Written and checked with AI models ([credits](docs/references.md#credits)).
