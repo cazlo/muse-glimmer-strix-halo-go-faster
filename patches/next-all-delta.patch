@@ -956,7 +956,7 @@ index 7c0c53c47..9a5712c5b 100644
          return;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a08f17170..bd66e2718 100644
+index a08f17170..602cbce6f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -35,6 +35,7 @@
@@ -1050,7 +1050,37 @@ index a08f17170..bd66e2718 100644
          return;
      }
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-@@ -6990,8 +7005,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4300,7 +4315,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ 
+ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
+                                                 const ggml_tensor * view,
+-                                                const ggml_tensor * set_rows) {
++                                                const ggml_tensor * set_rows,
++                                                const bool allow_q8_0 = false) {
+ 
+     if (rope->op != GGML_OP_ROPE || view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS) {
+         return false;
+@@ -4310,7 +4326,9 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
+         return false;
+     }
+ 
+-    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) {
++    const bool q8_0_ok = allow_q8_0 && set_rows->type == GGML_TYPE_Q8_0 &&
++                         rope->ne[0] % QK8_0 == 0 && rope->ne[0] <= 256;
++    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && !q8_0_ok) {
+         return false;
+     }
+ 
+@@ -5548,7 +5566,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+ 
+         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
+             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
+-            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
++            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows, /*allow_q8_0=*/true)) {
+             int out_nodes[] = { node_idx + 4 };
+             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+         }
+@@ -6990,8 +7008,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
      if (node->op == GGML_OP_MUL_MAT && node->src[2] == nullptr && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
              node->view_src == nullptr &&
              ggml_cuda_mmb_q4k_tile_packed(node->src[0]) &&
@@ -1061,7 +1091,7 @@ index a08f17170..bd66e2718 100644
              node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
              ggml_get_op_params_i32(node, 1) != GGML_HINT_EXACT_BATCH) {
          const ggml_tensor * y = node->src[1];
-@@ -7009,7 +7025,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -7009,7 +7028,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
              if (t->op != GGML_OP_MUL_MAT || t->src[2] != nullptr || t->src[1] != y ||
                      t->view_src != nullptr ||
                      (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
@@ -1072,7 +1102,7 @@ index a08f17170..bd66e2718 100644
                      ggml_get_op_params_i32(t, 1) == GGML_HINT_EXACT_BATCH) {
                  break;
              }
-@@ -7022,7 +7040,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -7022,7 +7043,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          while (j_next < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j_next])) {
              j_next++;
          }
@@ -1081,7 +1111,7 @@ index a08f17170..bd66e2718 100644
              for (int m = 0; m < nseg; ++m) {
                  if (cgraph->nodes[j_next]->src[0] == dsts[m] || cgraph->nodes[j_next]->src[1] == dsts[m]) {
                      nseg = 0;
-@@ -7054,9 +7072,98 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -7054,9 +7075,98 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
              return j_end - i;
          }
      }
@@ -1130,12 +1160,12 @@ index a08f17170..bd66e2718 100644
      if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
              ggml_node_has_n_uses(cgraph, i, 1)) {
          const ggml_tensor * mul = cgraph->nodes[i + 1];
-+        // Prefill (N64 in (32, 1024]) on RDNA3.5: if every consumer of RMS_NORM -> MUL is a tile-repacked Q4_K
++        // Prefill & DFlash2 verify (N64 in [8, 1024]) on RDNA3.5: if every consumer of RMS_NORM -> MUL is a tile-repacked Q4_K
 +        // MUL_MAT, fuse RMS_NORM + MUL + colscale F16 conversion into one kernel and cache q4k_xh/q4k_sc for all
 +        // downstream projections (Q/K/V/gate or FFN gate/up), eliminating the FP32 intermediate round-trip.
 +        if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
 +                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && (mul->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-+                node->src[0] != nullptr && ggml_nrows(node->src[0]) > 32 && ggml_nrows(node->src[0]) <= 1024) {
++                node->src[0] != nullptr && ggml_nrows(node->src[0]) >= 8 && ggml_nrows(node->src[0]) <= 1024) {
 +            const ggml_tensor * w = (mul->src[0] == node) ? mul->src[1] : (mul->src[1] == node ? mul->src[0] : nullptr);
 +            if (w != nullptr) {
 +                int n_q4k_consumers = 0;
@@ -1180,7 +1210,7 @@ index a08f17170..bd66e2718 100644
          int j = i + 2;
          while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
              j++;
-@@ -7680,6 +7787,72 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -7680,6 +7790,72 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          return bias_node->src[1];
      };
  
@@ -1253,7 +1283,7 @@ index a08f17170..bd66e2718 100644
      // gate + glu + up, with optional scale/bias on both lanes.
      for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
          const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
-@@ -7980,6 +8153,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -7980,6 +8156,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
                  break;
              }
  
@@ -1270,17 +1300,40 @@ index a08f17170..bd66e2718 100644
              if (op == GGML_OP_MUL_MAT && (ggml_cuda_mmb_q4k_tile_packed(gate->src[0]) || ggml_cuda_mmb_q4k_tile_packed(up->src[0]))) {
                  const int64_t nrows = ggml_nrows(src1);
                  if ((nrows <= 2 || nrows > 32) &&
-@@ -8604,8 +8787,55 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -8604,8 +8790,78 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          }
      }
  
++    // Wave 3A: When LLAMA_IU4_ATTN=1, fuse SIGMOID(q_gate) -> MUL(attn_out) -> MUL_MAT(o_proj)
++    // directly into IU4's FWHT-256 + INT4 quantizer (eliminates FP32 attn_gated DRAM round-trip).
++    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 2 < cgraph->n_nodes) {
++        const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL_MAT };
++        const int out_nodes3[1] = { i + 2 };
++        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, out_nodes3, 1) &&
++                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes3, 1)) {
++            const ggml_tensor * sig = cgraph->nodes[i];
++            const ggml_tensor * mul = cgraph->nodes[i + 1];
++            ggml_tensor       * mm  = cgraph->nodes[i + 2];
++            const ggml_tensor * attn_out = (mul->src[0] == sig) ? mul->src[1] : (mul->src[1] == sig ? mul->src[0] : nullptr);
++            const ggml_tensor * sig_in   = sig->src[0];
++            if (attn_out && sig_in && mm->src[1] == mul && mm->src[2] == nullptr &&
++                    attn_out->type == GGML_TYPE_F32 && sig_in->type == GGML_TYPE_F32 &&
++                    ggml_is_contiguous(attn_out) && ggml_is_contiguous(sig_in) &&
++                    ggml_are_same_shape(attn_out, sig_in) &&
++                    ggml_cuda_mmq_iu4_should_use(*cuda_ctx, mm->src[0], mul, mm)) {
++                ggml_cuda_mul_mat_q_iu4_sigmoid_mul(*cuda_ctx, mm->src[0], attn_out, sig_in, mm);
++                return 2;
++            }
++        }
++    }
++
 +    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID })) {
-+        // Prefill (N64 in (32, 1024]) on RDNA3.5: if every consumer of SIGMOID -> MUL is a tile-repacked Q4_K
++        // Prefill & DFlash2 verify (N64 in [8, 1024]) on RDNA3.5: if every consumer of SIGMOID -> MUL is a tile-repacked Q4_K
 +        // MUL_MAT (e.g. Glimmer attn_out * sigmoid(gate) -> o_proj), fuse into colscale F16 cache directly.
 +        const ggml_tensor * mul = cgraph->nodes[i + 1];
 +        if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
 +                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && (mul->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-+                node->src[0] != nullptr && ggml_nrows(node->src[0]) > 32 && ggml_nrows(node->src[0]) <= 1024) {
++                node->src[0] != nullptr && ggml_nrows(node->src[0]) >= 8 && ggml_nrows(node->src[0]) <= 1024) {
 +            int n_q4k_consumers = 0;
 +            int last_consumer = -1;
 +            bool all_q4k_tile = true;
@@ -1328,7 +1381,7 @@ index a08f17170..bd66e2718 100644
          ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
          return 1;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 9875aab79..f00a09802 100644
+index 9875aab79..206ce57f9 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -1816,6 +1816,18 @@ struct ggml_cuda_mmb_context {
@@ -1946,7 +1999,7 @@ index 9875aab79..f00a09802 100644
      cudaStream_t stream = ctx.stream();
 -    constexpr int64_t N_CHUNK = 512;
 +    constexpr int64_t N_CHUNK = 1024;
-+    if (N64 > 32 && N64 <= N_CHUNK && src1 != nullptr) {
++    if (N64 >= 8 && N64 <= N_CHUNK && src1 != nullptr) {
 +        ggml_cuda_mmb_context & st = mmb_state(ctx);
 +        if (st.q4k_xh_for == src1 && st.q4k_xh_for_data == src1->data &&
 +                st.q4k_xh_K == K && st.q4k_xh_N == N64 && st.q4k_xh_stream == ctx.curr_stream_no &&
@@ -1977,7 +2030,7 @@ index 9875aab79..f00a09802 100644
      }
      CUDA_CHECK(cudaGetLastError());
  }
-@@ -6079,9 +6656,12 @@ static void q4k_tile_launch_lds_chunk(const uint8_t * W, const _Float16 * xh, co
+@@ -6079,15 +6656,37 @@ static void q4k_tile_launch_lds_chunk(const uint8_t * W, const _Float16 * xh, co
          const size_t n4 = ((size_t) M * nc + 3) / 4;
          mmb_q4k_tile_sk_reduce_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, stream>>>(pbuf, sc, dc, M, nc, SK);
      } else if (wide) {
@@ -1993,33 +2046,48 @@ index 9875aab79..f00a09802 100644
      } else {
          if (nc <= 16) mmb_q4k_tile_lds_kernel<8, 1, 0, true, false><<<dim3(1, M / 256), 256, 0, stream>>>(W, W, xh, sc, dc, M, K, nc);
          else          mmb_q4k_tile_lds_kernel<8, 2, 0, true, false><<<dim3(1, M / 256), 256, 0, stream>>>(W, W, xh, sc, dc, M, K, nc);
-@@ -6112,7 +6692,45 @@ void ggml_cuda_mmb_q4k_tile_mul_mat(ggml_backend_cuda_context & ctx, const ggml_
+     }
+ }
+ 
++static bool q4k_tile_ensure_xh_cache(ggml_cuda_mmb_context & st, const size_t need_xh, const size_t need_sc, const bool capturing) {
++    if (capturing) {
++        return need_xh <= st.q4k_xh_cap && need_sc <= st.q4k_sc_cap && st.q4k_xh != nullptr && st.q4k_sc != nullptr;
++    }
++    if (need_xh > st.q4k_xh_cap) {
++        const size_t alloc_xh = std::max(need_xh, (size_t) 32 * 6656);
++        if (st.q4k_xh) st.q4k_xh_retired.push_back(st.q4k_xh);
++        CUDA_CHECK(cudaMalloc((void **) &st.q4k_xh, alloc_xh * sizeof(_Float16)));
++        st.q4k_xh_cap = alloc_xh;
++    }
++    if (need_sc > st.q4k_sc_cap) {
++        const size_t alloc_sc = std::max(need_sc, (size_t) 1024);
++        if (st.q4k_sc) st.q4k_xh_retired.push_back(st.q4k_sc);
++        CUDA_CHECK(cudaMalloc((void **) &st.q4k_sc, alloc_sc * sizeof(float)));
++        st.q4k_sc_cap = alloc_sc;
++    }
++    return true;
++}
++
+ void ggml_cuda_mmb_q4k_tile_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_ASSERT(ggml_cuda_mmb_q4k_tile_packed(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst));
+@@ -6112,7 +6711,44 @@ void ggml_cuda_mmb_q4k_tile_mul_mat(ggml_backend_cuda_context & ctx, const ggml_
          return;
      }
  
 -    constexpr int64_t N_CHUNK = 512;
 +    constexpr int64_t N_CHUNK = 1024;
-+    if (N64 > 32 && N64 <= N_CHUNK) {
++    if (N64 >= 8 && N64 <= N_CHUNK) {
 +        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
 +        const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
-+        if (!capturing) {
-+            ggml_cuda_mmb_context & st = mmb_state(ctx);
-+            const size_t need_xh = (size_t) N64 * K;
-+            const size_t need_sc = (size_t) N64;
-+            bool hit = (st.q4k_xh_for == src1 && st.q4k_xh_for_data == src1->data &&
-+                        st.q4k_xh_K == K && st.q4k_xh_N == N64 && st.q4k_xh_stream == ctx.curr_stream_no &&
-+                        st.q4k_xh != nullptr && st.q4k_sc != nullptr);
++        ggml_cuda_mmb_context & st = mmb_state(ctx);
++        const size_t need_xh = (size_t) N64 * K;
++        const size_t need_sc = (size_t) N64;
++        bool hit = (st.q4k_xh_for == src1 && st.q4k_xh_for_data == src1->data &&
++                    st.q4k_xh_K == K && st.q4k_xh_N == N64 && st.q4k_xh_stream == ctx.curr_stream_no &&
++                    st.q4k_xh != nullptr && st.q4k_sc != nullptr);
++        if (hit || q4k_tile_ensure_xh_cache(st, need_xh, need_sc, capturing)) {
 +            if (!hit) {
-+                if (need_xh > st.q4k_xh_cap) {
-+                    if (st.q4k_xh) st.q4k_xh_retired.push_back(st.q4k_xh);
-+                    CUDA_CHECK(cudaMalloc((void **) &st.q4k_xh, need_xh * sizeof(_Float16)));
-+                    st.q4k_xh_cap = need_xh;
-+                }
-+                if (need_sc > st.q4k_sc_cap) {
-+                    if (st.q4k_sc) st.q4k_xh_retired.push_back(st.q4k_sc);
-+                    CUDA_CHECK(cudaMalloc((void **) &st.q4k_sc, need_sc * sizeof(float)));
-+                    st.q4k_sc_cap = need_sc;
-+                }
 +                mmb_q4k_tile_cvt_f16_colscale_kernel<<<(int) N64, 256, 0, stream>>>(Xf, st.q4k_xh, st.q4k_sc, K, (int) N64);
 +                st.q4k_xh_for = src1;
 +                st.q4k_xh_for_data = src1->data;
@@ -2031,7 +2099,16 @@ index 9875aab79..f00a09802 100644
 +                st.q4k_xh_for = nullptr;
 +                st.q4k_xh_for_data = nullptr;
 +            }
-+            q4k_tile_launch_lds_chunk(W, st.q4k_xh, st.q4k_sc, nullptr, D, M, K, (int) N64, 1, true, stream);
++            const int SK = q4k_tile_pick_sk(M, K, N64);
++            if (N64 <= 32) {
++                g_q4k_tile_few_row_stats[2].store((uint64_t) SK, std::memory_order_relaxed);
++                g_q4k_tile_few_row_stats[3].fetch_add((uint64_t) SK, std::memory_order_relaxed);
++            }
++            ggml_cuda_pool_alloc<float> pbuf(ctx.pool());
++            if (SK > 1) {
++                pbuf.alloc((size_t) SK * M * N64);
++            }
++            q4k_tile_launch_lds_chunk(W, st.q4k_xh, st.q4k_sc, pbuf.get(), D, M, K, (int) N64, SK, N64 > 32, stream);
 +            CUDA_CHECK(cudaGetLastError());
 +            return;
 +        }
@@ -2040,7 +2117,7 @@ index 9875aab79..f00a09802 100644
      const int max_nc = (int) std::min<int64_t>(N_CHUNK, N64);
      ggml_cuda_pool_alloc<_Float16> xh_buf(ctx.pool(), (size_t) max_nc * K);
      ggml_cuda_pool_alloc<float> sc_buf(ctx.pool(), (size_t) max_nc);
-@@ -6155,7 +6773,7 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const
+@@ -6155,7 +6791,7 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const
      GGML_ASSERT(nseg >= 1 && nseg <= 4 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1));
      const int K = (int) src1->ne[0];
      const int64_t N64 = ggml_nrows(src1);
@@ -2049,10 +2126,13 @@ index 9875aab79..f00a09802 100644
      int total_M = 0;
      for (int s = 0; s < nseg; ++s) {
          GGML_ASSERT(ggml_cuda_mmb_q4k_tile_packed(src0s[s]) && src0s[s]->ne[0] == K && src0s[s]->ne[1] % 256 == 0 && src0s[s]->ne[1] <= Q4K_TILE_MAX_M);
-@@ -6164,6 +6782,55 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const
+@@ -6164,9 +6800,78 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const
      }
      const bool dsts_disjoint = q4k_tile_dsts_disjoint(dsts, nseg);
      cudaStream_t stream = ctx.stream();
+-    ggml_cuda_pool_alloc<_Float16> xh_buf(ctx.pool(), (size_t) N64 * K);
+-    ggml_cuda_pool_alloc<float> sc_buf(ctx.pool(), (size_t) N64);
+-    mmb_q4k_tile_cvt_f16_colscale_kernel<<<(int) N64, 256, 0, stream>>>((const float *) src1->data, xh_buf.get(), sc_buf.get(), K, (int) N64);
 +
 +    // Prefill path (N64 > 32): share a single f16 colscale conversion across all nseg projections and
 +    // launch a single NW=8 TN=4 grouped WMMA kernel when total_M < 10240 (e.g. Q+K+V+gate = 8704 rows),
@@ -2102,10 +2182,72 @@ index 9875aab79..f00a09802 100644
 +        return;
 +    }
 +
-     ggml_cuda_pool_alloc<_Float16> xh_buf(ctx.pool(), (size_t) N64 * K);
-     ggml_cuda_pool_alloc<float> sc_buf(ctx.pool(), (size_t) N64);
-     mmb_q4k_tile_cvt_f16_colscale_kernel<<<(int) N64, 256, 0, stream>>>((const float *) src1->data, xh_buf.get(), sc_buf.get(), K, (int) N64);
-@@ -6292,8 +6959,99 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_glu(ggml_backend_cuda_context & ctx, const g
++    ggml_cuda_mmb_context & st = mmb_state(ctx);
++    const bool xh_hit = (N64 >= 8 && st.q4k_xh_for == src1 && st.q4k_xh_for_data == src1->data &&
++                         st.q4k_xh_K == K && st.q4k_xh_N == N64 && st.q4k_xh_stream == ctx.curr_stream_no &&
++                         st.q4k_xh != nullptr && st.q4k_sc != nullptr);
++    ggml_cuda_pool_alloc<_Float16> xh_buf(ctx.pool());
++    ggml_cuda_pool_alloc<float> sc_buf(ctx.pool());
++    const _Float16 * xh_ptr = st.q4k_xh;
++    const float    * sc_ptr = st.q4k_sc;
++    if (!xh_hit) {
++        xh_buf.alloc((size_t) N64 * K);
++        sc_buf.alloc((size_t) N64);
++        mmb_q4k_tile_cvt_f16_colscale_kernel<<<(int) N64, 256, 0, stream>>>((const float *) src1->data, xh_buf.get(), sc_buf.get(), K, (int) N64);
++        xh_ptr = xh_buf.get();
++        sc_ptr = sc_buf.get();
++    } else {
++        for (int s = 0; s < nseg; ++s) {
++            if (dsts[s] == src1 || dsts[s]->data == st.q4k_xh_for_data) {
++                st.q4k_xh_for = nullptr;
++                st.q4k_xh_for_data = nullptr;
++                break;
++            }
++        }
++    }
+ 
+     if (N64 <= 2) {
+         g_q4k_tile_dispatches[1].fetch_add(1, std::memory_order_relaxed);
+@@ -6194,9 +6899,9 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const
+             args.tile_end[s] = total_tiles;
+         }
+         if (N64 == 1) {
+-            mmb_q4k_tile_gemv_group_kernel<8, 1><<<total_tiles, 256, 0, stream>>>(args, xh_buf.get(), sc_buf.get(), K);
++            mmb_q4k_tile_gemv_group_kernel<8, 1><<<total_tiles, 256, 0, stream>>>(args, xh_ptr, sc_ptr, K);
+         } else {
+-            mmb_q4k_tile_gemv_group_kernel<8, 2><<<total_tiles, 256, 0, stream>>>(args, xh_buf.get(), sc_buf.get(), K);
++            mmb_q4k_tile_gemv_group_kernel<8, 2><<<total_tiles, 256, 0, stream>>>(args, xh_ptr, sc_ptr, K);
+         }
+         CUDA_CHECK(cudaGetLastError());
+         return;
+@@ -6233,12 +6938,12 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const
+         g_q4k_tile_few_row_stats[2].store((uint64_t) SK, std::memory_order_relaxed);
+         g_q4k_tile_few_row_stats[3].fetch_add((uint64_t) SK, std::memory_order_relaxed);
+         if (SK > 1) {
+-            if (N64 <= 16) mmb_q4k_tile_lds_group_kernel<1, true><<<dim3(1, blk_end, SK), 256, 0, stream>>>(args, xh_buf.get(), sc_buf.get(), pbuf.get(), K, (int) N64, SK);
+-            else           mmb_q4k_tile_lds_group_kernel<2, true><<<dim3(1, blk_end, SK), 256, 0, stream>>>(args, xh_buf.get(), sc_buf.get(), pbuf.get(), K, (int) N64, SK);
+-            mmb_q4k_tile_sk_reduce_group_kernel<<<(unsigned) ((n4_end + 255) / 256), 256, 0, stream>>>(args, pbuf.get(), sc_buf.get(), (int) N64, SK);
++            if (N64 <= 16) mmb_q4k_tile_lds_group_kernel<1, true><<<dim3(1, blk_end, SK), 256, 0, stream>>>(args, xh_ptr, sc_ptr, pbuf.get(), K, (int) N64, SK);
++            else           mmb_q4k_tile_lds_group_kernel<2, true><<<dim3(1, blk_end, SK), 256, 0, stream>>>(args, xh_ptr, sc_ptr, pbuf.get(), K, (int) N64, SK);
++            mmb_q4k_tile_sk_reduce_group_kernel<<<(unsigned) ((n4_end + 255) / 256), 256, 0, stream>>>(args, pbuf.get(), sc_ptr, (int) N64, SK);
+         } else {
+-            if (N64 <= 16) mmb_q4k_tile_lds_group_kernel<1, false><<<dim3(1, blk_end), 256, 0, stream>>>(args, xh_buf.get(), sc_buf.get(), nullptr, K, (int) N64, 1);
+-            else           mmb_q4k_tile_lds_group_kernel<2, false><<<dim3(1, blk_end), 256, 0, stream>>>(args, xh_buf.get(), sc_buf.get(), nullptr, K, (int) N64, 1);
++            if (N64 <= 16) mmb_q4k_tile_lds_group_kernel<1, false><<<dim3(1, blk_end), 256, 0, stream>>>(args, xh_ptr, sc_ptr, nullptr, K, (int) N64, 1);
++            else           mmb_q4k_tile_lds_group_kernel<2, false><<<dim3(1, blk_end), 256, 0, stream>>>(args, xh_ptr, sc_ptr, nullptr, K, (int) N64, 1);
+         }
+         CUDA_CHECK(cudaGetLastError());
+         return;
+@@ -6261,7 +6966,7 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const
+     for (int s = 0; s < nseg; ++s) {
+         g_q4k_tile_few_row_stats[2].store((uint64_t) sks[s], std::memory_order_relaxed);
+         g_q4k_tile_few_row_stats[3].fetch_add((uint64_t) sks[s], std::memory_order_relaxed);
+-        q4k_tile_launch_lds_chunk((const uint8_t *) src0s[s]->data, xh_buf.get(), sc_buf.get(),
++        q4k_tile_launch_lds_chunk((const uint8_t *) src0s[s]->data, xh_ptr, sc_ptr,
+             pbuf.get(), (float *) dsts[s]->data, (int) src0s[s]->ne[1], K, (int) N64, sks[s], false, stream);
+     }
+     CUDA_CHECK(cudaGetLastError());
+@@ -6292,8 +6997,81 @@ void ggml_cuda_mmb_q4k_tile_mul_mat_glu(ggml_backend_cuda_context & ctx, const g
      const float * Xf = (const float *) src1->data;
      float * D = (float *) glu->data;
      if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU) {
@@ -2122,16 +2264,14 @@ index 9875aab79..f00a09802 100644
 +    const ggml_tensor * x = rms_norm->src[0];
 +    const int K = (int) x->ne[0];
 +    const int64_t N64 = ggml_nrows(x);
-+    if (N64 <= 32 || N64 > 1024 || K < 256 || (K % 256) != 0 || K > Q4K_TILE_MAX_K) return false;
++    if (N64 < 8 || N64 > 1024 || K < 256 || (K % 256) != 0 || K > Q4K_TILE_MAX_K) return false;
 +    if (x->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) return false;
 +    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(weight) || !ggml_is_contiguous(mul)) return false;
 +    if (!ggml_are_same_shape(x, mul) || weight->ne[0] != K || ggml_nelements(weight) != K) return false;
 +
 +    cudaStream_t stream = ctx.stream();
 +    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-+        return false;
-     }
++    const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
 +
 +    float eps = 0.0f;
 +    memcpy(&eps, rms_norm->op_params, sizeof(float));
@@ -2139,15 +2279,8 @@ index 9875aab79..f00a09802 100644
 +    ggml_cuda_mmb_context & st = mmb_state(ctx);
 +    const size_t need_xh = (size_t) N64 * K;
 +    const size_t need_sc = (size_t) N64;
-+    if (need_xh > st.q4k_xh_cap) {
-+        if (st.q4k_xh) st.q4k_xh_retired.push_back(st.q4k_xh);
-+        CUDA_CHECK(cudaMalloc((void **) &st.q4k_xh, need_xh * sizeof(_Float16)));
-+        st.q4k_xh_cap = need_xh;
-+    }
-+    if (need_sc > st.q4k_sc_cap) {
-+        if (st.q4k_sc) st.q4k_xh_retired.push_back(st.q4k_sc);
-+        CUDA_CHECK(cudaMalloc((void **) &st.q4k_sc, need_sc * sizeof(float)));
-+        st.q4k_sc_cap = need_sc;
++    if (!q4k_tile_ensure_xh_cache(st, need_xh, need_sc, capturing)) {
++        return false;
 +    }
 +    mmb_q4k_tile_rms_norm_mul_cvt_f16_kernel<<<(int) N64, 256, 0, stream>>>(
 +        (const float *) x->data, (const float *) weight->data, st.q4k_xh, st.q4k_sc, K, (int) N64, eps);
@@ -2172,30 +2305,21 @@ index 9875aab79..f00a09802 100644
 +    if (!x) return false;
 +    const int K = (int) x->ne[0];
 +    const int64_t N64 = ggml_nrows(x);
-+    if (N64 <= 32 || N64 > 1024 || K < 256 || (K % 256) != 0 || K > Q4K_TILE_MAX_K) return false;
++    if (N64 < 8 || N64 > 1024 || K < 256 || (K % 256) != 0 || K > Q4K_TILE_MAX_K) return false;
 +    if (x->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) return false;
 +    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(g) || !ggml_is_contiguous(mul)) return false;
 +    if (!ggml_are_same_shape(x, g) || !ggml_are_same_shape(x, mul)) return false;
 +
 +    cudaStream_t stream = ctx.stream();
 +    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-+        return false;
-+    }
++    const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
 +
 +    ggml_cuda_mmb_context & st = mmb_state(ctx);
 +    const size_t need_xh = (size_t) N64 * K;
 +    const size_t need_sc = (size_t) N64;
-+    if (need_xh > st.q4k_xh_cap) {
-+        if (st.q4k_xh) st.q4k_xh_retired.push_back(st.q4k_xh);
-+        CUDA_CHECK(cudaMalloc((void **) &st.q4k_xh, need_xh * sizeof(_Float16)));
-+        st.q4k_xh_cap = need_xh;
-+    }
-+    if (need_sc > st.q4k_sc_cap) {
-+        if (st.q4k_sc) st.q4k_xh_retired.push_back(st.q4k_sc);
-+        CUDA_CHECK(cudaMalloc((void **) &st.q4k_sc, need_sc * sizeof(float)));
-+        st.q4k_sc_cap = need_sc;
-+    }
++    if (!q4k_tile_ensure_xh_cache(st, need_xh, need_sc, capturing)) {
++        return false;
+     }
 +    mmb_q4k_tile_sigmoid_mul_cvt_f16_kernel<<<(int) N64, 256, 0, stream>>>(
 +        (const float *) x->data, (const float *) g->data, st.q4k_xh, st.q4k_sc, K, (int) N64);
 +    CUDA_CHECK(cudaGetLastError());
@@ -2629,10 +2753,10 @@ index 205a4eb42..34ff38f58 100644
              if (use_rdna3_5_q5_ling(args)) {
 diff --git a/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cu b/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cu
 new file mode 100644
-index 000000000..4201f88ad
+index 000000000..96090a77b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cu
-@@ -0,0 +1,1480 @@
+@@ -0,0 +1,1973 @@
 +#include "mmq_iu4_gfx1151.cuh"
 +#include "dequantize.cuh"
 +
@@ -2660,6 +2784,8 @@ index 000000000..4201f88ad
 +struct iu4_config {
 +    bool enabled      = false; // Explicit opt-in via LLAMA_IU4_PREFILL=1 (default 0 preserves 0.0000 KLD)
 +    bool attn_enabled = false; // Explicit opt-in via LLAMA_IU4_ATTN=1 (q, attn_gate, o; k/v stay high-precision)
++    bool  migrate_norm  = false; // Wave 3C: opt-in |norm_w|^alpha diagonal migration (default off: FWHT-256 already flattens outliers)
++    float migrate_alpha = 0.0f;  // Opt-in via LLAMA_IU4_MIGRATE_ALPHA=<float>
 +    int  min_m        = 256;
 +    int  group_k      = 256;   // 256 (default, peak speed) or 128 (via LLAMA_IU4_GROUP=128)
 +    bool skip_all     = false;
@@ -2677,6 +2803,13 @@ index 000000000..4201f88ad
 +        }
 +        if (const char * env = std::getenv("LLAMA_IU4_ATTN")) {
 +            c.attn_enabled = (std::atoi(env) != 0);
++        }
++        if (const char * env = std::getenv("LLAMA_IU4_MIGRATE")) {
++            c.migrate_norm = (std::atoi(env) != 0);
++        }
++        if (const char * env = std::getenv("LLAMA_IU4_MIGRATE_ALPHA")) {
++            c.migrate_alpha = std::strtof(env, nullptr);
++            c.migrate_norm  = (c.migrate_alpha != 0.0f);
 +        }
 +        if (const char * env = std::getenv("LLAMA_IU4_VERBOSE")) {
 +            c.verbose = (std::atoi(env) != 0);
@@ -2826,23 +2959,95 @@ index 000000000..4201f88ad
 +    return true;
 +}
 +
++// Parse "blk.<L>.ffn_norm.weight" (norm_kind=0) / "blk.<L>.attn_norm.weight" (norm_kind=1)
++static bool parse_iu4_norm_name(const char * name, int & layer_idx, int & norm_kind) {
++    if (!name || std::strncmp(name, "blk.", 4) != 0) {
++        return false;
++    }
++    const char * p = name + 4;
++    if (!std::isdigit((unsigned char) *p)) {
++        return false;
++    }
++    int layer = 0;
++    while (std::isdigit((unsigned char) *p)) {
++        layer = layer * 10 + (*p - '0');
++        ++p;
++    }
++    if (*p != '.') {
++        return false;
++    }
++    ++p;
++    if (std::strcmp(p, "ffn_norm.weight") == 0) {
++        layer_idx = layer;
++        norm_kind = 0;
++        return true;
++    }
++    if (std::strcmp(p, "attn_norm.weight") == 0) {
++        layer_idx = layer;
++        norm_kind = 1;
++        return true;
++    }
++    return false;
++}
++
++static int iu4_proj_norm_kind(const int proj_kind) {
++    if (proj_kind == 0 || proj_kind == 1) return 0; // ffn_gate, ffn_up -> ffn_norm
++    if (proj_kind == 3 || proj_kind == 4) return 1; // attn_q, attn_gate -> attn_norm
++    return -1; // ffn_down, attn_output -> no input norm migration
++}
++
 +// ============================================================================
 +// Dual-Weight IU4 Buffer Cache (keyed by untouched Q4_K weight base pointer)
++// + Wave 3C |norm_w|^0.5 Diagonal Migration Cache
 +// ============================================================================
++
++struct iu4_norm_entry {
++    int          device    = 0;
++    int64_t      K         = 0;
++    const void * src_ptr   = nullptr;
++    size_t       src_bytes = 0;
++    float      * s         = nullptr; // sqrt(max(|g|, 1e-4))
++    float      * inv_s     = nullptr; // 1 / s
++    float      * g_tilde   = nullptr; // g / s
++};
 +
 +struct iu4_weight_entry {
 +    int       device    = 0;
 +    int       group_k   = 256;
++    int       layer     = -1;
++    int       proj      = -1;
++    bool      migrated  = false;
 +    size_t    src_bytes = 0;
 +    int64_t   K         = 0;
 +    int64_t   N         = 0;
 +    uint8_t * q4_data   = nullptr; // [N/64, K/64, 64, 32B] contiguous BN_TILE=64 tiled signed 4-bit nibbles
 +    half    * scales    = nullptr; // [K/group_k, N] FP16 per-group scales (g_blk-major)
++    float   * inv_s     = nullptr; // borrowed from g_iu4_norms when migrated == true
++    float   * g_tilde   = nullptr; // borrowed from g_iu4_norms when migrated == true
 +};
 +
 +static std::shared_mutex g_iu4_mutex;
 +static std::unordered_map<const void *, iu4_weight_entry> g_iu4_weights;
++static std::unordered_map<int, iu4_norm_entry> g_iu4_norms; // key = (layer << 1) | norm_kind
 +static std::atomic<size_t> g_iu4_count{0};
++
++static void free_iu4_norm_entry(iu4_norm_entry & n) {
++    if (n.s) {
++        ggml_cuda_set_device(n.device);
++        (void) cudaFree(n.s);
++        n.s = nullptr;
++    }
++    if (n.inv_s) {
++        ggml_cuda_set_device(n.device);
++        (void) cudaFree(n.inv_s);
++        n.inv_s = nullptr;
++    }
++    if (n.g_tilde) {
++        ggml_cuda_set_device(n.device);
++        (void) cudaFree(n.g_tilde);
++        n.g_tilde = nullptr;
++    }
++}
 +
 +static void free_iu4_entry(iu4_weight_entry & e) {
 +    if (e.q4_data) {
@@ -2855,6 +3060,9 @@ index 000000000..4201f88ad
 +        (void) cudaFree(e.scales);
 +        e.scales = nullptr;
 +    }
++    e.inv_s = nullptr;
++    e.g_tilde = nullptr;
++    e.migrated = false;
 +}
 +
 +// ============================================================================
@@ -2993,7 +3201,30 @@ index 000000000..4201f88ad
 +}
 +
 +// ============================================================================
-+// Kernel 1: On-Load Q4_K -> FWHT-256 -> MSE-Clipped IU4 Dual-Weight Builder
++// Kernel 0: Wave 3C |norm_w|^0.5 Diagonal Migration Prep (s, inv_s, g_tilde)
++// ============================================================================
++
++__global__ __launch_bounds__(256, 4)
++void iu4_prepare_norm_migration_kernel(
++        const float * __restrict__ src_g,
++        float       * __restrict__ dst_s,
++        float       * __restrict__ dst_inv_s,
++        float       * __restrict__ dst_g_tilde,
++        const int K,
++        const float alpha) {
++    const int idx = (int) blockIdx.x * 256 + (int) threadIdx.x;
++    if (idx >= K) {
++        return;
++    }
++    const float g = src_g[idx];
++    const float s = powf(fmaxf(fabsf(g), 1e-4f), alpha);
++    dst_s[idx]       = s;
++    dst_inv_s[idx]   = 1.0f / s;
++    dst_g_tilde[idx] = g / s;
++}
++
++// ============================================================================
++// Kernel 1: On-Load Q4_K -> (Optional |norm_w|^0.5) -> FWHT-256 -> IU4 Builder
 +// One wave32 per (row, k_blk); 4 waves (128 threads) per block.
 +// ============================================================================
 +
@@ -3001,6 +3232,7 @@ index 000000000..4201f88ad
 +__global__ __launch_bounds__(128, 2)
 +void iu4_build_weight_from_q4k_kernel(
 +        const block_q4_K * __restrict__ src_q4k,
++        const float      * __restrict__ mig_s,
 +        uint32_t         * __restrict__ dst_q4,
 +        half             * __restrict__ dst_scales,
 +        const int N,
@@ -3023,9 +3255,14 @@ index 000000000..4201f88ad
 +    __syncwarp();
 +
 +    float reg[8];
++    const float * s_ptr = (mig_s != nullptr) ? (mig_s + k_blk * 256) : nullptr;
 +    #pragma unroll
 +    for (int i = 0; i < 8; ++i) {
-+        reg[i] = smem[wave][i * 32 + lane];
++        float v = smem[wave][i * 32 + lane];
++        if (s_ptr != nullptr) {
++            v *= s_ptr[i * 32 + lane];
++        }
++        reg[i] = v;
 +    }
 +
 +    uint32_t packed = 0u;
@@ -3114,12 +3351,12 @@ index 000000000..4201f88ad
 +// Zero-pads rows M <= m < M_pad so GEMM global loads are 100% branchless.
 +// ============================================================================
 +
-+template <int G, bool fuse_rmsnorm, bool src_f16 = false>
++template <int G, bool fuse_rmsnorm, bool src_f16 = false, bool fuse_sigmoid_mul = false>
 +__global__ __launch_bounds__(128, 4)
 +void iu4_quant_act_fwht256_kernel(
 +        const void  * __restrict__ src_void,
 +        const float * __restrict__ inv_rms,
-+        const float * __restrict__ norm_w,
++        const float * __restrict__ aux_ptr, // norm_w (if fuse_rmsnorm), sig_in (if fuse_sigmoid_mul), or optional inv_s (if migrated)
 +        uint32_t    * __restrict__ dst_q4,
 +        half        * __restrict__ dst_scales,
 +        const int M,
@@ -3166,7 +3403,8 @@ index 000000000..4201f88ad
 +    }
 +
 +    const float r_scale = fuse_rmsnorm ? inv_rms[m] : 1.0f;
-+    const float * nw_ptr = fuse_rmsnorm ? (norm_w + k_blk * 256) : nullptr;
++    const float * vec_ptr = (!fuse_sigmoid_mul && aux_ptr != nullptr) ? (aux_ptr + k_blk * 256) : nullptr;
++    const float * sig_ptr = fuse_sigmoid_mul ? (aux_ptr + (int64_t) m * K + k_blk * 256) : nullptr;
 +
 +    float reg[8];
 +    if constexpr (src_f16) {
@@ -3175,7 +3413,9 @@ index 000000000..4201f88ad
 +        for (int i = 0; i < 8; ++i) {
 +            float v = __half2float(row_ptr[i * 32 + lane]);
 +            if constexpr (fuse_rmsnorm) {
-+                v *= r_scale * nw_ptr[i * 32 + lane];
++                v *= r_scale * vec_ptr[i * 32 + lane];
++            } else if (vec_ptr != nullptr) {
++                v *= vec_ptr[i * 32 + lane];
 +            }
 +            reg[i] = v;
 +        }
@@ -3185,7 +3425,12 @@ index 000000000..4201f88ad
 +        for (int i = 0; i < 8; ++i) {
 +            float v = row_ptr[i * 32 + lane];
 +            if constexpr (fuse_rmsnorm) {
-+                v *= r_scale * nw_ptr[i * 32 + lane];
++                v *= r_scale * vec_ptr[i * 32 + lane];
++            } else if constexpr (fuse_sigmoid_mul) {
++                const float g = sig_ptr[i * 32 + lane];
++                v *= 1.0f / (1.0f + expf(-g));
++            } else if (vec_ptr != nullptr) {
++                v *= vec_ptr[i * 32 + lane];
 +            }
 +            reg[i] = v;
 +        }
@@ -3615,6 +3860,196 @@ index 000000000..4201f88ad
 +    }
 +}
 +
++// ============================================================================
++// Kernel 3c: Dual-Output IU4 WMMA GEMM (Wave 3B: [attn_gate; attn_q] in 1 launch!)
++// Sweeps shared A across B0 (N0 cols -> C0) and B1 (N1 cols -> C1) in ONE pass.
++// Identical inner loop to gemm_kernel (VGPR <= 176, 0 spills, 8 waves/SIMD).
++// ============================================================================
++
++template <int G>
++__global__ __launch_bounds__(256, 8)
++void mmq_iu4_gfx1151_gemm_dual_kernel(
++        const uint4 * __restrict__ A_tiled,
++        const half  * __restrict__ A_scales,
++        const uint4 * __restrict__ B0_tiled,
++        const half  * __restrict__ B0_scales,
++        const uint4 * __restrict__ B1_tiled,
++        const half  * __restrict__ B1_scales,
++        float       * __restrict__ C0,
++        float       * __restrict__ C1,
++        const int M,
++        const int M_pad,
++        const int N0,
++        const int N1,
++        const int K) {
++    static_assert(G == 128 || G == 256, "G must be 128 or 256");
++    constexpr int BM       = 128;
++    constexpr int BN       = 128;
++    constexpr int BK_BYTES = 32;
++    constexpr int PAD      = 16;
++    constexpr int N_SUB    = G / 64;
++
++    __shared__ uint8_t As[2][BM][BK_BYTES + PAD];
++    __shared__ uint8_t Bs[2][BN][BK_BYTES + PAD];
++    __shared__ float   As_scale[BM];
++    __shared__ float   Bs_scale[BN];
++
++    const int tid  = threadIdx.x;
++    const int lane = tid & 31;
++    const int wave = tid >> 5;
++    const int wm   = wave >> 1;
++    const int wn   = wave & 1;
++    const int l16  = lane & 15;
++    const int half_lane = lane >> 4;
++
++    const int num_m      = (int) gridDim.y;
++    const int num_n      = (int) gridDim.x;
++    const int linear     = (int) blockIdx.y * num_n + (int) blockIdx.x;
++    constexpr int GROUP_M = 8;
++    const int group_size = GROUP_M * num_n;
++    const int group_id   = linear / group_size;
++    const int first_m    = group_id * GROUP_M;
++    const int gm         = min(num_m - first_m, GROUP_M);
++    const int rem        = linear - group_id * group_size;
++    const int tile_m     = first_m + (rem % gm);
++    const int tile_n_all = rem / gm;
++
++    const int n_tiles_0  = N0 >> 7;
++    const bool is_b1     = (tile_n_all >= n_tiles_0);
++    const int tile_n     = is_b1 ? (tile_n_all - n_tiles_0) : tile_n_all;
++    const uint4 * B_tiled  = is_b1 ? B1_tiled  : B0_tiled;
++    const half  * B_scales = is_b1 ? B1_scales : B0_scales;
++    float       * C        = is_b1 ? C1        : C0;
++    const int     N        = is_b1 ? N1        : N0;
++
++    const int bm = tile_m * BM;
++    const int bn = tile_n * BN;
++    const int n_steps = K >> 6;
++    const int n_gblks = (G == 256) ? (K >> 8) : (K >> 7);
++
++    const int ld_r = tid >> 1;
++    const int ld_c = (tid & 1) * 16;
++
++    const uint4 * A_p = A_tiled + ((size_t) tile_m * n_steps) * 256 + tid;
++    const int b_sub_tile = tile_n * 2 + (tid >> 7);
++    const int b_tid      = tid & 127;
++    const uint4 * B_p = B_tiled + ((size_t) b_sub_tile * n_steps) * 128 + b_tid;
++
++    float acc_f[2][4][8];
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            #pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                acc_f[i][j][e] = 0.0f;
++            }
++        }
++    }
++
++    *reinterpret_cast<uint4 *>(&As[0][ld_r][ld_c]) = A_p[0];
++    *reinterpret_cast<uint4 *>(&Bs[0][ld_r][ld_c]) = B_p[0];
++    if (tid < BM) {
++        As_scale[tid] = __half2float(A_scales[bm + tid]);
++    }
++    if (tid < BN) {
++        Bs_scale[tid] = __half2float(B_scales[bn + tid]);
++    }
++    __syncthreads();
++
++    #pragma unroll 1
++    for (int g = 0; g < n_gblks; ++g) {
++        int32x8_t acc_i[2][4];
++        #pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                acc_i[i][j] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++            }
++        }
++
++        #pragma unroll
++        for (int sub = 0; sub < N_SUB; ++sub) {
++            const int step_idx  = g * N_SUB + sub;
++            const int cur       = step_idx & 1;
++            const int nxt       = cur ^ 1;
++            const int next_step = step_idx + 1;
++
++            uint4 ra = { 0u, 0u, 0u, 0u };
++            uint4 rb = { 0u, 0u, 0u, 0u };
++            if (next_step < n_steps) {
++                ra = A_p[(size_t) next_step * 256];
++                rb = B_p[(size_t) next_step * 128];
++            }
++
++            #pragma unroll
++            for (int kk = 0; kk < BK_BYTES; kk += 16) {
++                const uint4 a0 = *reinterpret_cast<const uint4 *>(&As[cur][wm * 32 + l16][kk]);
++                const uint4 a1 = *reinterpret_cast<const uint4 *>(&As[cur][wm * 32 + 16 + l16][kk]);
++                const int32x2_t a0_lo = { (int) a0.x, (int) a0.y };
++                const int32x2_t a0_hi = { (int) a0.z, (int) a0.w };
++                const int32x2_t a1_lo = { (int) a1.x, (int) a1.y };
++                const int32x2_t a1_hi = { (int) a1.z, (int) a1.w };
++
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const uint4 bp = *reinterpret_cast<const uint4 *>(&Bs[cur][wn * 64 + j * 16 + l16][kk]);
++                    const int32x2_t b_lo = { (int) bp.x, (int) bp.y };
++                    const int32x2_t b_hi = { (int) bp.z, (int) bp.w };
++                    acc_i[0][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0_lo, true, b_lo, acc_i[0][j], false);
++                    acc_i[1][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1_lo, true, b_lo, acc_i[1][j], false);
++                    acc_i[0][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0_hi, true, b_hi, acc_i[0][j], false);
++                    acc_i[1][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1_hi, true, b_hi, acc_i[1][j], false);
++                }
++            }
++
++            if (next_step < n_steps) {
++                *reinterpret_cast<uint4 *>(&As[nxt][ld_r][ld_c]) = ra;
++                *reinterpret_cast<uint4 *>(&Bs[nxt][ld_r][ld_c]) = rb;
++            }
++
++            if (sub + 1 == N_SUB) {
++                #pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    #pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const float sa = As_scale[wm * 32 + i * 16 + e * 2 + half_lane];
++                        #pragma unroll
++                        for (int j = 0; j < 4; ++j) {
++                            const float sb = Bs_scale[wn * 64 + j * 16 + l16];
++                            acc_f[i][j][e] = fmaf((float) acc_i[i][j][e], sa * sb, acc_f[i][j][e]);
++                        }
++                    }
++                }
++                if (g + 1 < n_gblks) {
++                    __syncthreads();
++                    if (tid < BM) {
++                        As_scale[tid] = __half2float(A_scales[(size_t) (g + 1) * M_pad + (bm + tid)]);
++                    }
++                    if (tid < BN) {
++                        Bs_scale[tid] = __half2float(B_scales[(size_t) (g + 1) * N + (bn + tid)]);
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        #pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int row = bm + wm * 32 + i * 16 + e * 2 + half_lane;
++            if (row < M) {
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    C[(size_t) row * N + (bn + wn * 64 + j * 16 + l16)] = acc_f[i][j][e];
++                }
++            }
++        }
++    }
++}
++
 +#else
 +
 +template <int G>
@@ -3624,6 +4059,10 @@ index 000000000..4201f88ad
 +template <int G, bool out_f16 = false>
 +__global__ void mmq_iu4_gfx1151_fused_glu_kernel(
 +        const uint4 *, const half *, const uint4 *, const half *, const uint4 *, const half *, void *, int, int, int, int) {}
++
++template <int G>
++__global__ void mmq_iu4_gfx1151_gemm_dual_kernel(
++        const uint4 *, const half *, const uint4 *, const half *, const uint4 *, const half *, float *, float *, int, int, int, int, int) {}
 +
 +#endif
 +
@@ -3651,21 +4090,91 @@ index 000000000..4201f88ad
 +    if (!tensor || !tensor->data || size == 0) {
 +        return;
 +    }
++    const iu4_config & cfg = get_iu4_config();
++    if (!cfg.enabled || cfg.skip_all) {
++        return;
++    }
 +    // Always invalidate any existing cached IU4 entry overlapping the written range first.
 +    if (g_iu4_count.load(std::memory_order_acquire) > 0) {
 +        ggml_cuda_mmq_iu4_forget_range((const char *) tensor->data + offset, size);
 +    }
 +
-+    if (!iu4_weight_eligible(device, tensor)) {
-+        return;
-+    }
 +    const size_t total_bytes = ggml_nbytes(tensor);
-+    // Build only when the final chunk (or full tensor) has been uploaded in raw Q4_K layout.
 +    if (offset + size != total_bytes) {
 +        return;
 +    }
 +
-+    const int group_k = get_iu4_config().group_k;
++    // Wave 3C: Capture ffn_norm / attn_norm weights for |norm_w|^0.5 diagonal migration.
++    {
++        int n_layer = -1, n_kind = -1;
++        if (cfg.migrate_norm && tensor->type == GGML_TYPE_F32 && tensor->view_src == nullptr &&
++                tensor->ne[1] == 1 && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
++                tensor->ne[0] >= 256 && (tensor->ne[0] % 256) == 0 &&
++                parse_iu4_norm_name(tensor->name, n_layer, n_kind)) {
++            const int cc = ggml_cuda_info().devices[device].cc;
++            if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++                const int64_t K = tensor->ne[0];
++                ggml_cuda_set_device(device);
++                iu4_norm_entry ne;
++                ne.device    = device;
++                ne.K         = K;
++                ne.src_ptr   = tensor->data;
++                ne.src_bytes = total_bytes;
++                if (cudaMalloc(&ne.s, (size_t) K * sizeof(float)) == cudaSuccess &&
++                        cudaMalloc(&ne.inv_s, (size_t) K * sizeof(float)) == cudaSuccess &&
++                        cudaMalloc(&ne.g_tilde, (size_t) K * sizeof(float)) == cudaSuccess) {
++                    const int grid = (int) ((K + 255) / 256);
++                    iu4_prepare_norm_migration_kernel<<<grid, 256, 0, stream>>>(
++                        (const float *) tensor->data, ne.s, ne.inv_s, ne.g_tilde, (int) K, cfg.migrate_alpha);
++                    CUDA_CHECK(cudaGetLastError());
++
++                    const int nkey = (n_layer << 1) | n_kind;
++                    std::unique_lock<std::shared_mutex> ulock(g_iu4_mutex);
++                    auto nit = g_iu4_norms.find(nkey);
++                    if (nit != g_iu4_norms.end()) {
++                        free_iu4_norm_entry(nit->second);
++                        g_iu4_norms.erase(nit);
++                    }
++                    g_iu4_norms.emplace(nkey, ne);
++
++                    // Rebuild any weights for this (layer, norm_kind) that were uploaded before the norm.
++                    for (auto & kv : g_iu4_weights) {
++                        iu4_weight_entry & we = kv.second;
++                        if (we.device == device && we.layer == n_layer && !we.migrated &&
++                                iu4_proj_norm_kind(we.proj) == n_kind && we.K == K) {
++                            const int n_kblks = (int) (we.K / 256);
++                            const int wgrid = (int) (((int64_t) we.N * n_kblks + 3) / 4);
++                            if (we.group_k == 128) {
++                                iu4_build_weight_from_q4k_kernel<128><<<wgrid, 128, 0, stream>>>(
++                                    (const block_q4_K *) kv.first, ne.s, (uint32_t *) we.q4_data, we.scales, (int) we.N, n_kblks);
++                            } else {
++                                iu4_build_weight_from_q4k_kernel<256><<<wgrid, 128, 0, stream>>>(
++                                    (const block_q4_K *) kv.first, ne.s, (uint32_t *) we.q4_data, we.scales, (int) we.N, n_kblks);
++                            }
++                            CUDA_CHECK(cudaGetLastError());
++                            we.migrated = true;
++                            we.inv_s    = ne.inv_s;
++                            we.g_tilde  = ne.g_tilde;
++                        }
++                    }
++                } else {
++                    (void) cudaGetLastError();
++                    free_iu4_norm_entry(ne);
++                }
++            }
++            return;
++        }
++    }
++
++    if (!iu4_weight_eligible(device, tensor)) {
++        return;
++    }
++
++    int layer = -1, proj = -1;
++    (void) parse_iu4_tensor_name(tensor->name, cfg.attn_enabled, layer, proj);
++    const int norm_kind = cfg.migrate_norm ? iu4_proj_norm_kind(proj) : -1;
++
++    const int group_k = cfg.group_k;
 +    const int64_t K = tensor->ne[0];
 +    const int64_t N = tensor->ne[1];
 +    const int n_kblks = (int) (K / 256);
@@ -3677,6 +4186,8 @@ index 000000000..4201f88ad
 +    iu4_weight_entry entry;
 +    entry.device    = device;
 +    entry.group_k   = group_k;
++    entry.layer     = layer;
++    entry.proj      = proj;
 +    entry.src_bytes = total_bytes;
 +    entry.K         = K;
 +    entry.N         = N;
@@ -3691,14 +4202,26 @@ index 000000000..4201f88ad
 +        return;
 +    }
 +
++    const float * mig_s = nullptr;
++    if (norm_kind >= 0) {
++        std::shared_lock<std::shared_mutex> slock(g_iu4_mutex);
++        auto nit = g_iu4_norms.find((layer << 1) | norm_kind);
++        if (nit != g_iu4_norms.end() && nit->second.device == device && nit->second.K == K) {
++            mig_s          = nit->second.s;
++            entry.migrated = true;
++            entry.inv_s    = nit->second.inv_s;
++            entry.g_tilde  = nit->second.g_tilde;
++        }
++    }
++
 +    const int64_t total_blks = (int64_t) N * n_kblks;
 +    const int grid = (int) ((total_blks + 3) / 4);
 +    if (group_k == 128) {
 +        iu4_build_weight_from_q4k_kernel<128><<<grid, 128, 0, stream>>>(
-+            (const block_q4_K *) tensor->data, (uint32_t *) entry.q4_data, entry.scales, (int) N, n_kblks);
++            (const block_q4_K *) tensor->data, mig_s, (uint32_t *) entry.q4_data, entry.scales, (int) N, n_kblks);
 +    } else {
 +        iu4_build_weight_from_q4k_kernel<256><<<grid, 128, 0, stream>>>(
-+            (const block_q4_K *) tensor->data, (uint32_t *) entry.q4_data, entry.scales, (int) N, n_kblks);
++            (const block_q4_K *) tensor->data, mig_s, (uint32_t *) entry.q4_data, entry.scales, (int) N, n_kblks);
 +    }
 +    CUDA_CHECK(cudaGetLastError());
 +
@@ -3713,14 +4236,14 @@ index 000000000..4201f88ad
 +        g_iu4_count.store(g_iu4_weights.size(), std::memory_order_release);
 +    }
 +
-+    if (get_iu4_config().verbose) {
-+        std::fprintf(stderr, "[iu4] built dual-weight for %s [%lld x %lld] (%.2f MiB)\n",
-+            tensor->name, (long long) K, (long long) N, (q4_bytes + scale_bytes) / (1024.0 * 1024.0));
++    if (cfg.verbose) {
++        std::fprintf(stderr, "[iu4] built dual-weight for %s [%lld x %lld] (%.2f MiB, mig=%d)\n",
++            tensor->name, (long long) K, (long long) N, (q4_bytes + scale_bytes) / (1024.0 * 1024.0), (int) entry.migrated);
 +    }
 +}
 +
 +void ggml_cuda_mmq_iu4_forget_range(const void * base, const size_t size) {
-+    if (!base || size == 0 || g_iu4_count.load(std::memory_order_acquire) == 0) {
++    if (!base || size == 0) {
 +        return;
 +    }
 +    const uintptr_t lo = (uintptr_t) base;
@@ -3733,6 +4256,16 @@ index 000000000..4201f88ad
 +        if (elo < hi && lo < ehi) {
 +            free_iu4_entry(it->second);
 +            it = g_iu4_weights.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    for (auto it = g_iu4_norms.begin(); it != g_iu4_norms.end(); ) {
++        const uintptr_t elo = (uintptr_t) it->second.src_ptr;
++        const uintptr_t ehi = elo + it->second.src_bytes;
++        if (elo < hi && lo < ehi) {
++            free_iu4_norm_entry(it->second);
++            it = g_iu4_norms.erase(it);
 +        } else {
 +            ++it;
 +        }
@@ -3823,23 +4356,75 @@ index 000000000..4201f88ad
 +    ggml_cuda_pool_alloc<uint8_t> act_q4(ctx.pool(), act_q4_bytes);
 +    ggml_cuda_pool_alloc<half>    act_scales(ctx.pool(), act_scale_elems);
 +
-+    // 1. Fused activation FWHT-256 + MSE-clipped INT4 quantize
++    // 1. Fused activation FWHT-256 + MSE-clipped INT4 quantize (with optional Wave 3C inv_s migration)
 +    {
 +        const int64_t total_blks = (int64_t) M_pad * n_kblks;
 +        const int grid = (int) ((total_blks + 3) / 4);
++        const float * inv_s = w_entry.migrated ? w_entry.inv_s : nullptr;
 +        if (group_k == 128) {
-+            iu4_quant_act_fwht256_kernel<128, false><<<grid, 128, 0, stream>>>(
-+                (const float *) src1->data, nullptr, nullptr, (uint32_t *) act_q4.get(), act_scales.get(),
++            iu4_quant_act_fwht256_kernel<128, false, false, false><<<grid, 128, 0, stream>>>(
++                src1->data, nullptr, inv_s, (uint32_t *) act_q4.get(), act_scales.get(),
 +                M, M_pad, K, n_kblks);
 +        } else {
-+            iu4_quant_act_fwht256_kernel<256, false><<<grid, 128, 0, stream>>>(
-+                (const float *) src1->data, nullptr, nullptr, (uint32_t *) act_q4.get(), act_scales.get(),
++            iu4_quant_act_fwht256_kernel<256, false, false, false><<<grid, 128, 0, stream>>>(
++                src1->data, nullptr, inv_s, (uint32_t *) act_q4.get(), act_scales.get(),
 +                M, M_pad, K, n_kblks);
 +        }
 +        CUDA_CHECK(cudaGetLastError());
 +    }
 +
 +    // 2. Double-packed IU4 WMMA GEMM (V7: contiguous tiled A & B, BM=128, BN=128)
++    {
++        dim3 grid(N / 128, M_pad / 128);
++        if (group_k == 128) {
++            mmq_iu4_gfx1151_gemm_kernel<128><<<grid, 256, 0, stream>>>(
++                reinterpret_cast<const uint4 *>(act_q4.get()), act_scales.get(),
++                reinterpret_cast<const uint4 *>(w_entry.q4_data), w_entry.scales,
++                (float *) dst->data, M, M_pad, N, K);
++        } else {
++            mmq_iu4_gfx1151_gemm_kernel<256><<<grid, 256, 0, stream>>>(
++                reinterpret_cast<const uint4 *>(act_q4.get()), act_scales.get(),
++                reinterpret_cast<const uint4 *>(w_entry.q4_data), w_entry.scales,
++                (float *) dst->data, M, M_pad, N, K);
++        }
++        CUDA_CHECK(cudaGetLastError());
++    }
++}
++
++void ggml_cuda_mul_mat_q_iu4_sigmoid_mul(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++        const ggml_tensor * attn_out, const ggml_tensor * sig_in, ggml_tensor * dst) {
++    iu4_weight_entry w_entry;
++    GGML_ASSERT(lookup_iu4_weight(src0->data, w_entry));
++
++    cudaStream_t stream = ctx.stream();
++    const int group_k = w_entry.group_k;
++    const int M       = (int) attn_out->ne[1];
++    const int M_pad   = (int) GGML_PAD(M, 128);
++    const int K       = (int) w_entry.K;
++    const int N       = (int) w_entry.N;
++    const int n_kblks = K / 256;
++    const int n_gblks = K / group_k;
++
++    ggml_cuda_pool_alloc<uint8_t> act_q4(ctx.pool(), (size_t) M_pad * (size_t) (K / 2));
++    ggml_cuda_pool_alloc<half>    act_scales(ctx.pool(), (size_t) n_gblks * (size_t) M_pad);
++
++    // 1. Wave 3A: Fused SIGMOID(sig_in) * attn_out + FWHT-256 + MSE-clipped INT4 quantize
++    {
++        const int grid = (int) (((int64_t) M_pad * n_kblks + 3) / 4);
++        if (group_k == 128) {
++            iu4_quant_act_fwht256_kernel<128, false, false, true><<<grid, 128, 0, stream>>>(
++                attn_out->data, nullptr, (const float *) sig_in->data,
++                (uint32_t *) act_q4.get(), act_scales.get(), M, M_pad, K, n_kblks);
++        } else {
++            iu4_quant_act_fwht256_kernel<256, false, false, true><<<grid, 128, 0, stream>>>(
++                attn_out->data, nullptr, (const float *) sig_in->data,
++                (uint32_t *) act_q4.get(), act_scales.get(), M, M_pad, K, n_kblks);
++        }
++        CUDA_CHECK(cudaGetLastError());
++    }
++
++    // 2. o_proj IU4 WMMA GEMM
 +    {
 +        dim3 grid(N / 128, M_pad / 128);
 +        if (group_k == 128) {
@@ -3882,35 +4467,38 @@ index 000000000..4201f88ad
 +    ggml_cuda_pool_alloc<uint8_t> act_q4(ctx.pool(), act_q4_bytes);
 +    ggml_cuda_pool_alloc<half>    act_scales(ctx.pool(), act_scale_elems);
 +
-+    // 1. Quantize shared FFN input ONCE (with optional fused RMSNorm * norm_w)
++    // 1. Quantize shared FFN input ONCE (with optional fused RMSNorm * g_tilde)
 +    if (norm_w != nullptr) {
 +        ggml_cuda_pool_alloc<float> inv_rms(ctx.pool(), (size_t) M);
 +        iu4_compute_inv_rms_kernel<<<M, 256, 0, stream>>>(
 +            (const float *) src_act->data, inv_rms.get(), M, K, rms_eps);
 +        CUDA_CHECK(cudaGetLastError());
 +
++        const float * eff_norm_w = (g_entry.migrated && u_entry.migrated && g_entry.g_tilde != nullptr)
++            ? g_entry.g_tilde : (const float *) norm_w->data;
 +        const int64_t total_blks = (int64_t) M_pad * n_kblks;
 +        const int grid = (int) ((total_blks + 3) / 4);
 +        if (group_k == 128) {
-+            iu4_quant_act_fwht256_kernel<128, true><<<grid, 128, 0, stream>>>(
-+                (const float *) src_act->data, inv_rms.get(), (const float *) norm_w->data,
++            iu4_quant_act_fwht256_kernel<128, true, false, false><<<grid, 128, 0, stream>>>(
++                src_act->data, inv_rms.get(), eff_norm_w,
 +                (uint32_t *) act_q4.get(), act_scales.get(), M, M_pad, K, n_kblks);
 +        } else {
-+            iu4_quant_act_fwht256_kernel<256, true><<<grid, 128, 0, stream>>>(
-+                (const float *) src_act->data, inv_rms.get(), (const float *) norm_w->data,
++            iu4_quant_act_fwht256_kernel<256, true, false, false><<<grid, 128, 0, stream>>>(
++                src_act->data, inv_rms.get(), eff_norm_w,
 +                (uint32_t *) act_q4.get(), act_scales.get(), M, M_pad, K, n_kblks);
 +        }
 +        CUDA_CHECK(cudaGetLastError());
 +    } else {
++        const float * inv_s = (g_entry.migrated && u_entry.migrated) ? g_entry.inv_s : nullptr;
 +        const int64_t total_blks = (int64_t) M_pad * n_kblks;
 +        const int grid = (int) ((total_blks + 3) / 4);
 +        if (group_k == 128) {
-+            iu4_quant_act_fwht256_kernel<128, false><<<grid, 128, 0, stream>>>(
-+                (const float *) src_act->data, nullptr, nullptr,
++            iu4_quant_act_fwht256_kernel<128, false, false, false><<<grid, 128, 0, stream>>>(
++                src_act->data, nullptr, inv_s,
 +                (uint32_t *) act_q4.get(), act_scales.get(), M, M_pad, K, n_kblks);
 +        } else {
-+            iu4_quant_act_fwht256_kernel<256, false><<<grid, 128, 0, stream>>>(
-+                (const float *) src_act->data, nullptr, nullptr,
++            iu4_quant_act_fwht256_kernel<256, false, false, false><<<grid, 128, 0, stream>>>(
++                src_act->data, nullptr, inv_s,
 +                (uint32_t *) act_q4.get(), act_scales.get(), M, M_pad, K, n_kblks);
 +        }
 +        CUDA_CHECK(cudaGetLastError());
@@ -3955,23 +4543,49 @@ index 000000000..4201f88ad
 +    ggml_cuda_pool_alloc<uint8_t> act_q4(ctx.pool(), act_q4_bytes);
 +    ggml_cuda_pool_alloc<half>    act_scales(ctx.pool(), act_scale_elems);
 +
-+    // 1. Quantize shared activation ONCE across all grouped IU4 projections (e.g. attn_q + attn_gate)
++    // 1. Quantize shared activation ONCE across all grouped IU4 projections (with optional Wave 3C inv_s)
 +    {
++        const float * inv_s = w0.migrated ? w0.inv_s : nullptr;
 +        const int64_t total_blks = (int64_t) M_pad * n_kblks;
 +        const int grid = (int) ((total_blks + 3) / 4);
 +        if (group_k == 128) {
-+            iu4_quant_act_fwht256_kernel<128, false, false><<<grid, 128, 0, stream>>>(
-+                src1->data, nullptr, nullptr, (uint32_t *) act_q4.get(), act_scales.get(),
++            iu4_quant_act_fwht256_kernel<128, false, false, false><<<grid, 128, 0, stream>>>(
++                src1->data, nullptr, inv_s, (uint32_t *) act_q4.get(), act_scales.get(),
 +                M, M_pad, K, n_kblks);
 +        } else {
-+            iu4_quant_act_fwht256_kernel<256, false, false><<<grid, 128, 0, stream>>>(
-+                src1->data, nullptr, nullptr, (uint32_t *) act_q4.get(), act_scales.get(),
++            iu4_quant_act_fwht256_kernel<256, false, false, false><<<grid, 128, 0, stream>>>(
++                src1->data, nullptr, inv_s, (uint32_t *) act_q4.get(), act_scales.get(),
 +                M, M_pad, K, n_kblks);
 +        }
 +        CUDA_CHECK(cudaGetLastError());
 +    }
 +
-+    // 2. Dispatch each projection reusing the same quantized activation buffer
++    // 2. Wave 3B: Single-launch dual-output GEMM when nseg == 2 (e.g. [attn_gate; attn_q])
++    if (nseg == 2) {
++        iu4_weight_entry w1;
++        GGML_ASSERT(lookup_iu4_weight(src0s[1]->data, w1));
++        GGML_ASSERT(w1.group_k == group_k && w1.K == K && w1.inv_s == w0.inv_s);
++        const int N0 = (int) w0.N;
++        const int N1 = (int) w1.N;
++        dim3 grid((N0 + N1) / 128, M_pad / 128);
++        if (group_k == 128) {
++            mmq_iu4_gfx1151_gemm_dual_kernel<128><<<grid, 256, 0, stream>>>(
++                reinterpret_cast<const uint4 *>(act_q4.get()), act_scales.get(),
++                reinterpret_cast<const uint4 *>(w0.q4_data), w0.scales,
++                reinterpret_cast<const uint4 *>(w1.q4_data), w1.scales,
++                (float *) dsts[0]->data, (float *) dsts[1]->data, M, M_pad, N0, N1, K);
++        } else {
++            mmq_iu4_gfx1151_gemm_dual_kernel<256><<<grid, 256, 0, stream>>>(
++                reinterpret_cast<const uint4 *>(act_q4.get()), act_scales.get(),
++                reinterpret_cast<const uint4 *>(w0.q4_data), w0.scales,
++                reinterpret_cast<const uint4 *>(w1.q4_data), w1.scales,
++                (float *) dsts[0]->data, (float *) dsts[1]->data, M, M_pad, N0, N1, K);
++        }
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++
++    // Fallback for nseg != 2
 +    for (int s = 0; s < nseg; ++s) {
 +        iu4_weight_entry w_entry;
 +        GGML_ASSERT(lookup_iu4_weight(src0s[s]->data, w_entry));
@@ -4038,14 +4652,16 @@ index 000000000..4201f88ad
 +            (const float *) rms_src->data, inv_rms.get(), M, K_gu, rms_eps);
 +        CUDA_CHECK(cudaGetLastError());
 +
++        const float * eff_norm_w = (g_entry.migrated && u_entry.migrated && g_entry.g_tilde != nullptr)
++            ? g_entry.g_tilde : (const float *) norm_w->data;
 +        const int grid_q = (int) (((int64_t) M_pad * n_kblks_gu + 3) / 4);
 +        if (group_k == 128) {
-+            iu4_quant_act_fwht256_kernel<128, true, false><<<grid_q, 128, 0, stream>>>(
-+                rms_src->data, inv_rms.get(), (const float *) norm_w->data,
++            iu4_quant_act_fwht256_kernel<128, true, false, false><<<grid_q, 128, 0, stream>>>(
++                rms_src->data, inv_rms.get(), eff_norm_w,
 +                (uint32_t *) act_q4_gu.get(), act_sc_gu.get(), M, M_pad, K_gu, n_kblks_gu);
 +        } else {
-+            iu4_quant_act_fwht256_kernel<256, true, false><<<grid_q, 128, 0, stream>>>(
-+                rms_src->data, inv_rms.get(), (const float *) norm_w->data,
++            iu4_quant_act_fwht256_kernel<256, true, false, false><<<grid_q, 128, 0, stream>>>(
++                rms_src->data, inv_rms.get(), eff_norm_w,
 +                (uint32_t *) act_q4_gu.get(), act_sc_gu.get(), M, M_pad, K_gu, n_kblks_gu);
 +        }
 +        CUDA_CHECK(cudaGetLastError());
@@ -4107,6 +4723,7 @@ index 000000000..4201f88ad
 +bool ggml_cuda_mmq_iu4_should_use(const ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
 +bool ggml_cuda_mmq_iu4_should_use_glu(const ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
 +void ggml_cuda_mul_mat_q_iu4(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {}
++void ggml_cuda_mul_mat_q_iu4_sigmoid_mul(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {}
 +void ggml_cuda_mul_mat_q_iu4_group(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor * const *, ggml_tensor * const *, int) {}
 +void ggml_cuda_mul_mat_q_iu4_glu(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {}
 +void ggml_cuda_mul_mat_q_iu4_rmsnorm_glu(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, float, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {}
@@ -4115,10 +4732,10 @@ index 000000000..4201f88ad
 +#endif
 diff --git a/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cuh b/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cuh
 new file mode 100644
-index 000000000..d429d201a
+index 000000000..2bb4a01b8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cuh
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,42 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -4141,6 +4758,10 @@ index 000000000..d429d201a
 +void ggml_cuda_mul_mat_q_iu4(
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 +
++void ggml_cuda_mul_mat_q_iu4_sigmoid_mul(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++        const ggml_tensor * attn_out, const ggml_tensor * sig_in, ggml_tensor * dst);
++
 +void ggml_cuda_mul_mat_q_iu4_group(
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
 +        const ggml_tensor * const * src0s, ggml_tensor * const * dsts, int nseg);
@@ -4157,16 +4778,224 @@ index 000000000..d429d201a
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * rms_src, const ggml_tensor * norm_w,
 +        float rms_eps, const ggml_tensor * gate_w, const ggml_tensor * up_w,
 +        const ggml_tensor * down_w, ggml_tensor * down_dst);
+diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
+index 1163a988a..0d0376bda 100644
+--- a/ggml/src/ggml-cuda/rope.cu
++++ b/ggml/src/ggml-cuda/rope.cu
+@@ -915,6 +915,103 @@ static void rms_norm_mul_rope_cuda(
+     }
+ }
+ 
++// Fused RMS_NORM + MUL + ROPE + SET_ROWS(Q8_0): each warp of 32 threads owns one exact block_q8_0 (QK8_0=32),
++// computing amax via wave32 shuffle and writing block_q8_0 directly into the KV cache with 0 spills.
++template <int block_size, bool has_ff>
++static __global__ void __launch_bounds__(block_size) rms_norm_mul_rope_set_rows_q8_0_kernel(
++        const float * __restrict__ x, char * __restrict__ dst_bytes,
++        const int ncols, const int nchannels, const int nsamples,
++        const int64_t s01, const int64_t s02, const int64_t s03,
++        const int64_t set_rows_nb1, const int64_t head_bytes,
++        const float eps,
++        const float * __restrict__ mul,
++        const int64_t mul_s01, const int64_t mul_s02, const int64_t mul_s03,
++        const uint3 mul_ncols_packed, const uint3 mul_nrows_packed,
++        const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
++        const int n_dims, const int32_t * __restrict__ pos,
++        const float freq_scale, const float ext_factor, const float attn_factor,
++        const rope_corr_dims corr_dims, const float theta_scale,
++        const float * __restrict__ freq_factors,
++        const int64_t * __restrict__ row_indices,
++        const bool is_neox) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int lane = tid & (WARP_SIZE - 1);
++    const int warp = tid / WARP_SIZE;
++
++    __shared__ float s_sum[block_size / WARP_SIZE];
++
++    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
++        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
++            const float * xc = x + sample*s03 + channel*s02 + row*s01;
++            const uint32_t mul_row     = fastmodulo(row,     mul_nrows_packed);
++            const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
++            const uint32_t mul_sample  = fastmodulo(sample,  mul_nsamples_packed);
++            const float * mulc = mul + mul_sample*mul_s03 + mul_channel*mul_s02 + mul_row*mul_s01;
++
++            const float xi = tid < ncols ? xc[tid] : 0.0f;
++            float sum_sq = xi * xi;
++            sum_sq = warp_reduce_sum(sum_sq);
++            if (lane == 0) {
++                s_sum[warp] = sum_sq;
++            }
++            __syncthreads();
++            if (tid == 0) {
++                float tot = 0.0f;
++#pragma unroll
++                for (int w = 0; w < block_size / WARP_SIZE; ++w) {
++                    tot += s_sum[w];
++                }
++                s_sum[0] = rsqrtf(tot / (float) ncols + eps);
++            }
++            __syncthreads();
++            const float scale = s_sum[0];
++
++            if (tid < ncols) {
++                float val;
++                if (tid >= n_dims) {
++                    val = scale * xi * mulc[fastmodulo(tid, mul_ncols_packed)];
++                } else {
++                    int ix0, ix1, i0;
++                    bool is_second;
++                    if (is_neox) {
++                        const int half_d = n_dims / 2;
++                        is_second = (tid >= half_d);
++                        ix0 = is_second ? (tid - half_d) : tid;
++                        ix1 = ix0 + half_d;
++                        i0 = 2 * ix0;
++                    } else {
++                        is_second = (tid & 1) != 0;
++                        ix0 = tid & ~1;
++                        ix1 = ix0 + 1;
++                        i0 = ix0;
++                    }
++                    const float x0 = scale * xc[ix0] * mulc[fastmodulo(ix0, mul_ncols_packed)];
++                    const float x1 = scale * xc[ix1] * mulc[fastmodulo(ix1, mul_ncols_packed)];
++                    const float theta_base  = pos[channel] * powf(theta_scale, i0 / 2.0f);
++                    const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
++                    float cos_theta, sin_theta;
++                    rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
++                    val = is_second ? (x0 * sin_theta + x1 * cos_theta) : (x0 * cos_theta - x1 * sin_theta);
++                }
++
++                // Wave32 amax reduction over QK8_0=32 elements.
++                const float amax = warp_reduce_max(fabsf(val));
++                const float d = amax / 127.0f;
++                const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
++                const int8_t q = (int8_t) roundf(val * id);
++
++                block_q8_0 * dst_blk = (block_q8_0 *) (dst_bytes + row_indices[channel] * set_rows_nb1 + row * head_bytes) + (tid / QK8_0);
++                if ((tid & (QK8_0 - 1)) == 0) {
++                    dst_blk->d = d;
++                }
++                dst_blk->qs[tid & (QK8_0 - 1)] = q;
++            }
++            __syncthreads();
++        }
++    }
++}
++
+ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+         ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows) {
+     const ggml_tensor * x = rms_norm->src[0];
+@@ -1000,6 +1097,52 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+             freq_factors, row_indices, set_rows_stride, is_neox, stream);
++    } else if (dst_type == GGML_TYPE_Q8_0 && set_rows != nullptr && x->ne[0] % QK8_0 == 0 && x->ne[0] <= 256) {
++        const float theta_scale = powf(freq_base, -2.0f / n_dims);
++        const dim3 grid_dims(x->ne[1], std::min<int64_t>(x->ne[2], UINT16_MAX), std::min<int64_t>(x->ne[3], UINT16_MAX));
++        const uint3 mul_ncols_packed     = init_fastdiv_values(mul_src->ne[0]);
++        const uint3 mul_nrows_packed     = init_fastdiv_values(mul_src->ne[1]);
++        const uint3 mul_nchannels_packed = init_fastdiv_values(mul_src->ne[2]);
++        const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_src->ne[3]);
++        const int64_t head_bytes = (x->ne[0] / QK8_0) * sizeof(block_q8_0);
++        if (x->ne[0] <= 128) {
++            if (freq_factors != nullptr) {
++                rms_norm_mul_rope_set_rows_q8_0_kernel<128, true><<<grid_dims, 128, 0, stream>>>(
++                    (const float *) x->data, (char *) dst_d, x->ne[0], x->ne[2], x->ne[3],
++                    s01, s02, s03, (int64_t) set_rows->nb[1], head_bytes, eps,
++                    (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
++                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
++                    n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
++                    freq_factors, row_indices, is_neox);
++            } else {
++                rms_norm_mul_rope_set_rows_q8_0_kernel<128, false><<<grid_dims, 128, 0, stream>>>(
++                    (const float *) x->data, (char *) dst_d, x->ne[0], x->ne[2], x->ne[3],
++                    s01, s02, s03, (int64_t) set_rows->nb[1], head_bytes, eps,
++                    (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
++                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
++                    n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
++                    freq_factors, row_indices, is_neox);
++            }
++        } else {
++            if (freq_factors != nullptr) {
++                rms_norm_mul_rope_set_rows_q8_0_kernel<256, true><<<grid_dims, 256, 0, stream>>>(
++                    (const float *) x->data, (char *) dst_d, x->ne[0], x->ne[2], x->ne[3],
++                    s01, s02, s03, (int64_t) set_rows->nb[1], head_bytes, eps,
++                    (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
++                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
++                    n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
++                    freq_factors, row_indices, is_neox);
++            } else {
++                rms_norm_mul_rope_set_rows_q8_0_kernel<256, false><<<grid_dims, 256, 0, stream>>>(
++                    (const float *) x->data, (char *) dst_d, x->ne[0], x->ne[2], x->ne[3],
++                    s01, s02, s03, (int64_t) set_rows->nb[1], head_bytes, eps,
++                    (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
++                    mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
++                    n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
++                    freq_factors, row_indices, is_neox);
++            }
++        }
++        CUDA_CHECK(cudaGetLastError());
+     } else {
+         GGML_ABORT("fatal error");
+     }
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 166ca0468..86fd1b743 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
+ #include <stdexcept>
+ 
+ //
+@@ -100,10 +101,20 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+             v_trans, offload, unified, size_base, n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+ 
+-    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
++    // Split KV precision for ISWA: keep short sliding-window layers (MALL-resident) in F16
++    // when Q8_0 KV is requested, so only the long-context global layers are quantized to Q8_0.
++    // Set LLAMA_KV_SWA_QUANT=1 to opt out and quantize SWA layers as well.
++    const char * env_swa_quant = getenv("LLAMA_KV_SWA_QUANT");
++    const bool keep_swa_f16 = !swa_full && (env_swa_quant == nullptr || atoi(env_swa_quant) == 0) &&
++                              (type_k == GGML_TYPE_Q8_0 || type_v == GGML_TYPE_Q8_0);
++    const ggml_type type_k_swa = keep_swa_f16 ? GGML_TYPE_F16 : type_k;
++    const ggml_type type_v_swa = keep_swa_f16 ? GGML_TYPE_F16 : type_v;
++
++    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells (type_k = %s, type_v = %s)\n",
++            __func__, size_swa, ggml_type_name(type_k_swa), ggml_type_name(type_v_swa));
+ 
+     kv_swa = std::make_unique<llama_kv_cache>(
+-            model, no_alloc, hparams, type_k, type_v,
++            model, no_alloc, hparams, type_k_swa, type_v_swa,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+ }
 diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
-index e3f478fe3..2accf87a4 100644
+index e3f478fe3..8363ab015 100644
 --- a/src/models/muse-glimmer.cpp
 +++ b/src/models/muse-glimmer.cpp
-@@ -97,16 +97,15 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+@@ -90,23 +90,23 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+         {
+             ggml_tensor * attn_inp = cur;  // save input for gate computation
+ 
+-            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+-                    n_embd_head, n_head, n_head_kv, il);
+-
+-            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
++            // Place gate immediately before Q so [attn_gate, attn_q] are adjacent for IU4 dual-GEMM
++            // while keeping [attn_gate, attn_q, attn_k, attn_v] contiguous for q4k_tile grouping.
              ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
              cb(gate, "attn_gate_proj", il);
  
 -            // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
 -            // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
++            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
++                    n_embd_head, n_head, n_head_kv, il);
++
 +            // QK-norm + RoPE: keep Q norm->rope and K norm->rope consecutive so the backend
 +            // fuses RMS_NORM + MUL + ROPE (+ VIEW + SET_ROWS for K) without FP32 round-trips.
              Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);

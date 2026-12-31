@@ -19,12 +19,12 @@ Across four phases (Phase 0 roofline & profiling → Phase 1 lossless HIP kernel
 - **Real-world OpenCode DFlash2 forced-output replays (Gorgon Halo, `--spec-draft-branch`)**:
   - **1-Agent (`s15`, `w1-short`)**: **`275.32s` (`master`) → `160.77s` (`ev4`) → `146.36s` (`prefill-p1p2-v3-replay`)** (**1.88×** vs `master`, `-30.7%` reading time vs `ev4`, `69.2 t/s` writing, `0` `>1.0s` pauses).
   - **4-Agent (`t15_7`, `w4-short`)**: **`286.32s` (`master s7`) → `160.48s` (`ev4`) → `135.95s` (`prefill-p1p2-v3-replay`)** (**2.11×** vs `master`, `-29.6%` reading time vs `ev4`, `133.6 t/s` writing, **`0` `>1.0s` pauses** down from `114` on `master` and `39` on `ev4`).
-- **Unified `next-all` (`fakv16` + Norm/Gate fusions + 6-node FP16 FFN + opt-in `LLAMA_IU4_ATTN=1` + native `Q8_0` KV)**:
+- **Unified `next-all-v2` (`fakv16` + Norm/Gate fusions + Wave 3A/3B fused `o_proj` & dual `[attn_gate; attn_q]` IU4 GEMM + opt-in `LLAMA_IU4_ATTN=1` + Wave 4 Split `F16`-SWA / `Q8_0`-Global-13 KV)**:
   - **Lossless (`IU4=0`, `f16` KV)**: `pp2048 = 766.35`, `pp16384 = 711.52`, **`pp32768 = 683.10 t/s` (+17.6% vs `ev4`)**.
   - **IU4 FFN-only (`IU4=1, ATTN=0`)**: **`pp2048 = 1,199.99`**, `pp16384 = 1,093.86`, **`pp32768 = 1,012.92 t/s`** (>1,000 t/s at 32K!).
-  - **IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV, 3/3 100% 64K NIAH, `0.0000` `M=16` decode KLD)**: **`pp512 = 1,347.07`** (+92.0%), **`pp2048 = 1,318.75`** (**+96.6%** vs `ev4`), **`pp8192 = 1,222.60`** (+90.5%), **`pp16384 = 1,165.36`** (**1.80×** Crucible #704), **`pp32768 = 1,094.85 t/s`** (**+88.5%** vs `ev4`), `tg64 = 15.01` (0% reg).
-  - **Native `Q8_0` KV-cache (`-ctk q8_0 -ctv q8_0`, `0.000397` KLD / `99.58%` Top-1)**: **`+23.0%`** DFlash2 decode at 35K context (`40.4 → 49.7 t/s`) + `+4.7%` 35K prefill on Strix Halo.
-  - **OpenCode DFlash2 forced-output replays (`next-all-replay`, bit-identical `out_sha`)**: 1-agent `s15` **`144.91s`** (**1.90×** vs `master`, reading `28.58s` / `-35.4%` vs `ev4`), 4-agent `t15_7` **`135.18s`** (**2.12×** vs `master`, reading `46.17s` / `-33.8%` vs `ev4`, **`0` `>1.0s` pauses**, max `0.813s`).
+  - **IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV, 3/3 100% 64K NIAH, `0.0000` `M=16` decode KLD)**: **`pp512 = 1,347.6`** (+92.0%), **`pp2048 = 1,353.5`** (**+101.8%** vs `ev4`), **`pp8192 = 1,267.5`** (+97.5%), **`pp16384 = 1,217.0`** (**1.88×** Crucible #704), **`pp32768 = 1,139.8 t/s`** (**+96.2%** vs `ev4`), `tg64 = 15.02` (0% reg).
+  - **Split `F16`-SWA / `Q8_0`-Global-13 KV (`-ctk q8_0 -ctv q8_0`, `IU4=1, ATTN=1`)**: `pp512 = 1,345.1`, `pp2048 = 1,337.5` (+4.3% vs all-`Q8_0`), `pp8192 = 1,239.9` (+5.4%), `pp16384 = 1,176.3` (+6.3%), **`pp32768 = 1,079.5 t/s` (+6.1% vs all-`Q8_0` `1,017.1`)**, with **`1.5×–4.5×` lower KLD** (`0.000088` `c2048`, `0.000078` `M=16`) and **`+23.0%`** 35K DFlash2 decode (`40.4 → 49.7 t/s`) on Strix Halo.
+  - **OpenCode DFlash2 forced-output replays (`next-all-replay`, bit-identical `out_sha`, Wave 2A reverted)**: 1-agent `s15` **`144.91s`** (**1.90×** vs `master`, reading `28.58s` / `-35.4%` vs `ev4`), 4-agent `t15_7` **`135.18s`** (**2.12×** vs `master`, reading `46.17s` / `-33.8%` vs `ev4`, **`0` `>1.0s` pauses**, max `0.813s`).
 - **Phase 3 XDNA2 NPU co-prefill (`prefill-p3`, `LLAMA_NPU_COPREFILL=1`)**: bit-exact 32-core AIE2P `W4A4 G=256` kernels (`17.74 TOPS` gate/up, `17.67 TOPS` down) delivered **+7.41%** end-to-end `pp2048` speedup (`870.99 → 935.54 t/s`) on lower-TDP Strix Halo (~94–105 W), but triggered a **~119 W `amd_pmf` power clamp** on high-TDP Gorgon Halo (`auto` DPM: `-221 to -548 MHz` `sclk`, `-5.3%` to `-12.1%`). Forcing `DPM=high` + `platform_profile=performance` recovered `sclk` to `2,974 MHz` (`1,049.63 t/s` `pp2048`, **+1.4%** vs `-ub 2048` GPU-only), while sustained `pp8192` still trailed `-5.5%` (`897.12` vs `949.35 t/s`) due to shared LPDDR5X bandwidth contention.
 
 ---
@@ -160,29 +160,50 @@ XDNA2 kernel & XRT shim build sources: [npu/README.md](../npu/README.md) (`mm_iu
 
 ---
 
-## Unified `next-all` Release (`fakv16` + Norm/Gate Fusions + `IU4_ATTN` + Native `Q8_0` KV)
+## Unified `next-all-v2` Release (`fakv16` + Norm/Gate Fusions + Wave 3A/3B `IU4_ATTN` + Wave 4 Split `F16`/`Q8_0` KV)
 
-Patch: [patches/next-all-delta.patch](../patches/next-all-delta.patch) (relative to `cazlo/strix-llama.cpp` `everything` `4ca07960a`)
+Patch: [patches/next-all-delta.patch](../patches/next-all-delta.patch) (relative to `cazlo/strix-llama.cpp` `everything` `4ca07960a`; Wave 2A `draft-branch.cpp` reverted, `LLAMA_IU4_MIGRATE_ALPHA` defaulted to `0.0`)
 
 ### Key Additions on Top of `prefill-p1p2-v3`
 1. **`fakv16` Long-Context GQA16 Prefill FlashAttention** (`ggml/src/ggml-cuda/fattn.cu`): `gfx1151` GQA16 (`G=16, D=128, NK=32, BT=8`, `F16` + `Q8_0` KV) with single-buffered `17,408 B` XOR-swizzled `V^T` LDS, MALL KV-head-first CTA mapping, and strict `[kv_min, kv_max)` SWA-2048 clamping (`fa_kernel16<false/true>` `VGPR=190/192`, `SPILL=0`, `8 waves/SIMD`; `scan_kv_bounds<8>` `VGPR=22`, `SPILL=0`).
 2. **Lossless Attention Norm/Gate Fusions**:
    - Reordered `Q_norm → Q_rope` and `K_norm → K_rope` in `src/models/muse-glimmer.cpp` so all 52 layers fire `rms_norm_mul_rope` + `rms_norm_mul_rope_set_rows` in prefill & decode.
    - `mmb_q4k_tile_sigmoid_mul_cvt_f16_kernel` (`VGPR=78`, `SPILL=0`) fuses `attn_out * sigmoid(gate)` directly into `q4k_xh / q4k_sc` before `o_proj` (skipped automatically when `LLAMA_IU4_ATTN=1` routes `o_proj` to IU4).
-3. **6-Node FP16 FFN Fusion & Opt-In `LLAMA_IU4_ATTN=1`** (`mmq_iu4_gfx1151.cu`):
+3. **Wave 3A/3B + Opt-In `LLAMA_IU4_ATTN=1`** (`mmq_iu4_gfx1151.cu`):
    - Extends IU4 dispatch (`default 0`, opt-in via `LLAMA_IU4_ATTN=1`) to `q_proj`, `q_gate`, and `o_proj` (`[6656, 4096]`), keeping `k/v` high-precision (`gemm_kernel` `VGPR=172`, `fused_glu_kernel` `VGPR=176`, `SPILL=0`).
-4. **Native `Q8_0` KV-Cache in `gqa16_fa_hip_kernel`** (`fattn-gqa16.cu`): `gqa16_fa_hip_kernel<8/16, true>` (`VGPR=186`, `SPILL=0`, `LDS=10,496 B`) eliminates fallback when `-ctk q8_0 -ctv q8_0` is enabled, boosting 35K-context DFlash2 decode by **`+23.0%`** (`40.4 → 49.7 t/s`) and 35K prefill by `+4.7%` on Strix Halo.
+   - **Wave 3A (`fuse_sigmoid_mul`)**: 3-node fusion `{ SIGMOID(q_gate), MUL(attn_out), MUL_MAT(o_proj) }` inside `iu4_quant_act_fwht256_kernel` (`VGPR=79–80`, `SPILL=0`), eliminating `attn_gated` FP32 DRAM round-trips across all 52 layers.
+   - **Wave 3B (`gemm_dual_kernel`)**: single-launch dual `[attn_gate; attn_q]` IU4 GEMM (`VGPR=172`, `SPILL=0`, `LDS=25,600 B`), cutting 52 launches/ubatch with 1× `act_q4` quantization and L2-swept `A` reuse (`+2.6%–4.4%` end-to-end prefill over `next-all` V1).
+4. **Wave 4 Split `F16` SWA-2048 (39L) / `Q8_0` Global-13 KV + Fused `rms_norm_mul_rope_set_rows_q8_0`** (`llama-kv-cache-iswa.cpp`, `rope.cu`, `fattn-gqa16.cu`):
+   - When `-ctk q8_0 -ctv q8_0` is passed, keeps the 39 MALL-resident SWA-2048 layers in `F16` and quantizes only the 13 Global layers to `Q8_0` (`LLAMA_KV_SWA_QUANT=1` opt-out), paired with wave32 `rms_norm_mul_rope_set_rows_q8_0_kernel` (`VGPR=44–46`, `SPILL=0`) and native `gqa16_fa_hip_kernel<8/16, true>` (`VGPR=186`, `SPILL=0`). Recovers **`+6.1%–6.3%`** at 16K–32K over all-`Q8_0` KV while cutting KLD **`1.5×–4.5×`** (`0.000088` `c2048`, `0.000078` `M=16`) and boosting 35K DFlash2 decode by **`+23.0%`** (`40.4 → 49.7 t/s`) on Strix Halo.
 
-### `next-all` Verification Gates (Strix Halo)
-- **ELF Audit (`llvm-readelf --notes`)**: **PASS (0 spills across all combined kernels)** — `mmq_iu4` `172/176`, `gqa16_fa_hip_kernel` `185/186`, `fa_kernel16` `190/192`, `sigmoid_mul_cvt` `78`; `test-backend-ops -b ROCm0 -o FATTN_GQA16` 100% PASS.
+### `next-all-v2` Verification Gates (Strix Halo)
+- **ELF Audit (`llvm-readelf --notes`)**: **PASS (0 spills across all combined kernels)** — `mmq_iu4` (`gemm`/`gemm_dual`/`fused_glu`) `172/176`, `fuse_sigmoid_mul` `79–80`, `gqa16_fa_hip_kernel` `185/186`, `fa_kernel16` `190/192`, `sigmoid_mul_cvt` `78`, `rms_norm_mul_rope_set_rows_q8_0` `44–46`; `test-backend-ops -b ROCm0 -o FATTN_GQA16` 100% PASS.
 - **KLD & 64K NIAH (`ub=1024` vs `ev4`)**:
 
-| Mode (`next-all`) | `c2048` Mean KLD (8ch) | `c2048` Top-1 | `c4096` Mean KLD (4ch) | `c4096` Top-1 | `M=16` Decode KLD | 64K NIAH Recall |
+| Mode (`next-all-v2`) | `c2048` Mean KLD (8ch) | `c2048` Top-1 | `c4096` Mean KLD (4ch) | `c4096` Top-1 | `M=16` Decode KLD | 64K NIAH Recall |
 |---|---:|---:|---:|---:|---:|---|
 | Default-off (`IU4=0`, `f16` KV) | `0.000070` | `99.85%` | `0.000197` | `99.68%` | **`0.000000`** (`100.00%`) | — |
-| Native `Q8_0` KV (`-ctk q8_0 -ctv q8_0`, `IU4=0`) | `0.000397` | `99.58%` | `0.000379` | `99.58%` | `0.000189` (`99.61%`) | — |
+| All-`Q8_0` KV (`IU4=0`) | `0.000397` | `99.58%` | `0.000379` | `99.58%` | `0.000189` (`99.61%`) | — |
+| **Split `F16`-SWA / `Q8_0`-Global-13 KV (`IU4=0`)** | **`0.000088`** | **`99.84%`** | — | — | **`0.000078`** (`99.80%`) | — |
 | `IU4` FFN-only (`IU4=1, ATTN=0`) | `0.057271` | `93.98%` | `0.023813` | `96.73%` | **`0.000000`** (`100.00%`) | **3/3 (100%)** |
-| **`IU4` FFN+Attn (`IU4=1, ATTN=1`)** | `0.080612` | `92.79%` | `0.035609` | `95.57%` | **`0.000000`** (`100.00%`) | **3/3 (100%)** |
+| **`IU4` FFN+Attn (`IU4=1, ATTN=1`, `alpha=0.0`)** | `0.0820` | `92.55%` | `0.0372` | `95.69%` | **`0.000000`** (`100.00%`) | **3/3 (100%)** |
+
+---
+
+## Dead Ends & Negative Results (Do Not Repeat)
+
+Every rejected or infeasible experiment from Phases 0–4 is documented below with exact measured numbers and root causes so future sprints do not re-tread them:
+
+| Attempt | Measured Result | Root Cause & Verdict |
+|---|---|---|
+| **MALL `-ub 2048` / `2560` Sweep** (`IU4=1 ATTN=1`) | `-ub 2048`: `+1.8%` at `pp2048` (`1,309.9`), but **`-1.7%` (`8K`), `-3.4%` (`16K`), `-4.3%` (`32K`)**; `-ub 2560`: **`-1.0%` to `-3.4%`** everywhere | Exceeds MALL / FlashAttention working-set sweet spot above `1024`; **`-ub 1024` wins monotonically for `pp >= 8192`**. |
+| **`Q4_G64` / `Q2_G64` / `Q3_G64` Cauchy-Schwarz `lm_head` Screen** | `Q4_G64` (`714 MB`) only `5.5%` smaller than `Q4_K` (`756 MB`, `~0.19 ms` max); `Q2`/`Q3` residual norms `||r||_2 = 1.27–3.09` (`25–60%` of `||w||_2 = 5.144`) → `||x||_2·||r||_2 = 50–247 >> ~20` logit spread = **`0%` pruning** | Glimmer's `output.weight` is already `Q4_K` (4.5 bpw, saturated at `210–225 GB/s`), unlike `Q8_0` (8.5 bpw) heads. Mathematically infeasible — skipped. |
+| **`M = 8..32` `mmb` Fused Prep & Cache (Wave 1A)** | `0` spills, `0.000004` KLD, empirically flat **`79.9 → 80.0 ms`** on 52L verify | 52-layer DFlash2 verify is ~92% weight-bandwidth bound (`36.2 ms` `gate+up` + `18.7 ms` `down` + `14.1 ms` attn); activation prep is negligible at `M <= 32`. |
+| **Wave 2A `draft-branch.cpp` Depth Cap** | `depth 6–7` regressed `[THINK]` (`55.2 → 50.6–53.1 t/s`); `n_depths - 1` regressed 4-agent `t15_7` from **`135.18s → 142.95s`** (`writing 130.3 → 120.2 t/s`, `15.05 → 13.89 tok/step`) | Cutting `7 → 6` draft depth on 4-agent slots hurt accepted tokens/step more than insurance branching helped. **Reverted** from `next-all-delta.patch`. |
+| **Wave 3C `|norm_w|^alpha` Diagonal Migration** | `alpha = 0.25` increased KLD (`c4096` `0.0372 → 0.0406`); `alpha = 0.5` regressed PPL (`2.3733 → 2.3981`) | `FWHT-256` already isotropically flattens activation outliers, so migrating norm scale into 4-bit weights only adds weight quantization noise. **Defaulted to `0.0`** (kept opt-in via `LLAMA_IU4_MIGRATE_ALPHA`). |
+| **1-Kernel `fused_glu + FWHT-256` Epilogue** | `V11` (`VGPR=233`): **`9.14 ms`**; `V12b` (`VGPR=192`): **`6.54 ms`** vs compact FP16 6-node **`6.30 ms`** | Register pressure / occupancy drop in the combined GEMM+FWHT kernel outweighs the tiny FP16 round-trip savings. Kept compact 6-node FP16 fusion. |
+| **`amdxdna` NPU Co-Prefill on High-TDP Gorgon Halo** | `auto` DPM: **`-5.3%` to `-12.1%`** (`~119 W` PMF clamp, `-221..-548 MHz` `sclk`); `DPM=high`: recovered `sclk` to `2,974 MHz` (`+1.4%` at `pp2048`, **`-5.5%`** at `pp8192`) vs **`+7.41%`** on lower-TDP Strix Halo (~94–105 W) | Shared package TDP + LPDDR5X bandwidth contention on high-TDP Gorgon Halo; pure-GPU V7 `IU4` wins on Gorgon Halo while NPU helps on lower-TDP Strix Halo or non-competing sidecars. |
+| **`amd_iommu=off` vs `iommu=pt`** | `amd_iommu=off` adds **`+7.9%–8.4%`** on pure-GPU IU4, but hard-disables `amdxdna` (`Running without IOMMU not supported`) | Mutually exclusive on current Linux `amdxdna`: pick `amd_iommu=off` for peak pure-GPU speed, or `iommu=pt` when using `/dev/accel/accel0`. |
 
 ---
 
@@ -205,8 +226,11 @@ Patch: [patches/next-all-delta.patch](../patches/next-all-delta.patch) (relative
 | `prefill-p1p2-v3` (`IU4=1`) | `iommu=pt`, `DPM=high` | `1024` | `1,122.75 ± 1.92` | `1,173.05 ± 2.30` | `1,073.01 ± 1.68` | `1,010.57 ± 0.45` | `918.22 ± 0.81` | `15.01 ± 0.00` |
 | `next-all` Lossless (`IU4=0`, `f16` KV) | `iommu=pt`, `DPM=high` | `1024` | `717.43 ± 7.29` | `766.35 ± 6.86` | `730.41 ± 1.15` | `711.52 ± 0.51` | `683.10 ± 0.56` | `15.02 ± 0.00` |
 | `next-all` IU4 FFN-only (`IU4=1, ATTN=0`) | `iommu=pt`, `DPM=high` | `1024` | `1,164.74 ± 13.96` | `1,199.99 ± 8.96` | `1,130.35 ± 0.29` | `1,093.86 ± 0.15` | `1,012.92 ± 22.96` | `15.02 ± 0.00` |
-| **`next-all` IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV)** | **`iommu=pt`, `DPM=high`** | **`1024`** | **`1,347.07 ± 9.22`** | **`1,318.75 ± 2.82`** | **`1,222.60 ± 5.63`** | **`1,165.36 ± 1.28`** | **`1,094.85 ± 1.07`** | **`15.01 ± 0.01`** |
-| `next-all` IU4 FFN+Attn + `Q8_0` KV | `iommu=pt`, `DPM=high` | `1024` | `1,323.02 ± 7.63` | `1,281.92 ± 2.92` | `1,175.89 ± 4.85` | `1,107.46 ± 1.14` | `1,017.07 ± 1.05` | `14.78 ± 0.01` |
+| `next-all` IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV) | `iommu=pt`, `DPM=high` | `1024` | `1,347.07 ± 9.22` | `1,318.75 ± 2.82` | `1,222.60 ± 5.63` | `1,165.36 ± 1.28` | `1,094.85 ± 1.07` | `15.01 ± 0.01` |
+| `next-all` IU4 FFN+Attn + all-`Q8_0` KV | `iommu=pt`, `DPM=high` | `1024` | `1,323.02 ± 7.63` | `1,281.92 ± 2.92` | `1,175.89 ± 4.85` | `1,107.46 ± 1.14` | `1,017.07 ± 1.05` | `14.78 ± 0.01` |
+| **`next-all-v2` IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV)** | **`iommu=pt`, `DPM=high`** | **`1024`** | **`1,347.6`** | **`1,353.5`** | **`1,267.5`** | **`1,217.0`** | **`1,139.8`** | **`15.02`** |
+| **`next-all-v2` IU4 FFN+Attn + Split `F16`-SWA / `Q8_0`-Global KV** | **`iommu=pt`, `DPM=high`** | **`1024`** | **`1,345.1`** | **`1,337.5`** | **`1,239.9`** | **`1,176.3`** | **`1,079.5`** | **`14.95`** |
+| `next-all-v2` Lossless (`IU4=0`, Split `F16`-SWA / `Q8_0`-Global KV) | `iommu=pt`, `DPM=high` | `1024` | — | `750.8` | — | `697.0` | `618.2` | `14.94` |
 
 ### OpenCode Forced-Output DFlash2 Replays (Gorgon Halo, `--spec-draft-branch`)
 
