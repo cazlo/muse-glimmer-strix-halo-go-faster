@@ -2840,7 +2840,7 @@ index 000000000..161a4aa9a
 +                std::fclose(f);
 +                c.xclbin_dir = "/npu";
 +            } else {
-+                c.xclbin_dir = "/home/drew/glimmer-kernels/strix-port/npu-xclbins";
++                c.xclbin_dir = "./npu-xclbins";
 +            }
 +        }
 +        return c;

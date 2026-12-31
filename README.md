@@ -77,9 +77,9 @@ We built full-K accumulating 32-core AIE2P `W4A4 G=256` XDNA2 kernels (`17.74 TO
 
 - **Default (Lossless Phase 1 V3)**: `LLAMA_IU4_PREFILL=0` and `LLAMA_NPU_COPREFILL=0` by default (`0.0000` KLD). Use `-b 1024 -ub 1024 --no-mmap`.
 - **Opt-In Fast W4A4 Prefill**: set `LLAMA_IU4_PREFILL=1` (optional: `LLAMA_IU4_GROUP=256|128`, `LLAMA_IU4_MIN_M=256`, `LLAMA_IU4_SKIP_LAYERS`, `LLAMA_IU4_SKIP_PROJ`).
-- **Opt-In XDNA2 NPU Co-Prefill**: set `LLAMA_IU4_PREFILL=1 LLAMA_NPU_COPREFILL=1 LLAMA_NPU_XCLBIN_DIR=<dir>` with `-b 2048 -ub 2048` (requires `iommu=pt` and `RLIMIT_MEMLOCK` >= 64 MiB — e.g. `<user> - memlock unlimited` in `/etc/security/limits.d/99-npu-memlock.conf`).
+- **Opt-In XDNA2 NPU Co-Prefill**: set `LLAMA_IU4_PREFILL=1 LLAMA_NPU_COPREFILL=1 LLAMA_NPU_XCLBIN_DIR=<dir>` with `-b 2048 -ub 2048` (requires `iommu=pt` and `RLIMIT_MEMLOCK` >= 64 MiB — e.g. `<user> - memlock unlimited` in `/etc/security/limits.d/99-npu-memlock.conf`). Build the XDNA2 `.xclbin`s and `libglimmer_npu_xdna2.so` from source via [npu/README.md](npu/README.md).
 - **IOMMU & DPM**: `amd_iommu=off` adds +7.9–8.4% on pure-GPU IU4 over `iommu=pt`, but hard-disables `amdxdna`. Pinning `power_dpm_force_performance_level=high` keeps `sclk` at `2996–3000 MHz`.
-- **Delta patches** (against `cazlo/strix-llama.cpp` `everything` `4ca07960a`): [patches/prefill-p1-v3-delta.patch](patches/prefill-p1-v3-delta.patch), [patches/prefill-p2-v7-delta.patch](patches/prefill-p2-v7-delta.patch), [patches/p1p2-fix.patch](patches/p1p2-fix.patch) (required 1-line fix when combining P1 V3 + P2 V7), and [patches/prefill-p1p2p3-delta.patch](patches/prefill-p1p2p3-delta.patch).
+- **Delta patches** (against `cazlo/strix-llama.cpp` `everything` `4ca07960a`): [patches/prefill-p1-v3-delta.patch](patches/prefill-p1-v3-delta.patch), [patches/prefill-p2-v7-delta.patch](patches/prefill-p2-v7-delta.patch), [patches/p1p2-fix.patch](patches/p1p2-fix.patch) (required 1-line fix when combining P1 V3 + P2 V7), [patches/prefill-p3-npu-only.patch](patches/prefill-p3-npu-only.patch) (Phase 3 NPU-only delta), and [patches/prefill-p1p2p3-delta.patch](patches/prefill-p1p2p3-delta.patch) (combined P1+P2+P3).
 
 ## Build it yourself
 

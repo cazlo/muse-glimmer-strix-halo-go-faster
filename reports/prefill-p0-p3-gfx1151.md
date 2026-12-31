@@ -124,7 +124,8 @@ Pure prefill GPU time dropped from **`3,053.4 ms` (`ev4`) → `1,794.62 ms` (`1,
 
 ## Phase 3: XDNA2 NPU Co-Prefill (`prefill-p3`, `b2b2ca162`)
 
-Patch: [patches/prefill-p1p2p3-delta.patch](../patches/prefill-p1p2p3-delta.patch)
+Patches: [patches/prefill-p3-npu-only.patch](../patches/prefill-p3-npu-only.patch) (standalone NPU delta) or [patches/prefill-p1p2p3-delta.patch](../patches/prefill-p1p2p3-delta.patch) (combined P1+P2+P3).  
+XDNA2 kernel & XRT shim build sources: [npu/README.md](../npu/README.md) (`mm_iu4_g256_2048.cc`, `gen_iu4_2048.py`, `glimmer_npu_xdna2.cpp`, `build.sh`).
 
 ### Implementation
 - Compiled full-K accumulating 32-core AIE2P (`8×4`) `W4A4 G=256` XDNA2 kernels via IRON `mlir-aie` + `llvm-aie` (Peano) using hardware `aie::unpack(int4)` + `int16` group accumulators + `bf16` scale tiles:
