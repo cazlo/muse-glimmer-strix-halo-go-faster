@@ -37,6 +37,50 @@ Each change was measured on its own, most on one machine with few runs. The gain
 | [Grouped attention](patches/hip/README.md#grouped-attention-0015-to-0016) and [column groups](patches/hip/README.md#column-groups-0017-to-0018) | Read the KV cache less often; split wide steps | Four-agent step at 40K tokens: 13% and 4% shorter |
 | [Cheaper turns](patches/server/README.md#cheaper-turns-and-safe-restore-0016-to-0018) | Saves the state less often between requests | About 3% less total time with four agents |
 
+## Prefill Optimization (Phases 0–3: Lossless HIP, Opt-In W4A4 `IU4`, and XDNA2 NPU)
+
+On top of the `everything` (`ev4-replay`) integration baseline, Phases 0–3 target cold prompt-processing (prefill) on `gfx1151` while leaving decode (`M < 256`) and DFlash2 branch-tree verification untouched (`0.0000` decode KLD, `0` register spills across all audited kernels). Full technical write-up: [reports/prefill-p0-p3-gfx1151.md](reports/prefill-p0-p3-gfx1151.md).
+
+### `llama-bench` Prefill & Decode (Gorgon Halo, `gfx1151`, ROCm 10.2, `-ngl 99 -fa on -lm none -b 1024 -ub 1024 -r 3`)
+
+| Build | Host Config | `pp512` (t/s) | `pp2048` (t/s) | `pp8192` (t/s) | `pp16384` (t/s) | `pp32768` (t/s) | `tg64` (t/s) | Quality (`c2048` / `c4096`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `ev4-replay` (baseline) | IOMMU ON / `iommu=pt` | 701.72 | 674.84 (`670.85` pt) | 641.79 | — | 580.93 | 15.00 | Reference |
+| `ev4-replay` (baseline) | `amd_iommu=off` | 719.58 | 690.25 | 657.17 | — | 603.09 | 14.89 | Reference |
+| **`prefill-p1-v3`** (Phase 1, lossless) | IOMMU ON | 703.75 | **758.67** (+12.4%) | **714.99** (+11.4%) | — | **640.66** (+10.3%) | 15.01 | **`0.0000` KLD** (`100.0%` Top-1) |
+| `prefill-p1p2-v2` (`IU4=1`) | `amd_iommu=off` | 1,116.41 | 1,141.18 | 1,034.26 | — | 896.30 | 14.89 | `G=256` opt-in (`100%` 64K NIAH) |
+| **`prefill-p1p2-v3`** (P1 V3 + P2 V7, `IU4=1`) | `iommu=pt`, `DPM=high` | **1,122.75** | **1,173.05** (**+74.9%**) | **1,073.01** (**+67.2%**) | **1,010.57** | **918.22** (**+58.1%**) | **15.01** | `G=256` opt-in, `0.0000` `M=16` decode KLD |
+
+- **85.35 TOPS** sustained on IU4 FFN (`fused_glu_kernel` **87.01 TOPS**, `ffn_down` **82.22 TOPS**) — **2.12×** faster than baseline FP16 WMMA FFN (`40.32 TF`), reaching **76.7%** of the `111.3 TOPS` `v_wmma_i32_16x16x16_iu4` hardware ceiling ([bench/wmma_gfx1151_roofline.hip](bench/wmma_gfx1151_roofline.hip)).
+
+### Forced-Output OpenCode DFlash2 Replays (Gorgon Halo, `--spec-draft-branch`)
+
+| Workload | Build | Total | Prompt Reading | Writing (Think / Code) | Step Medians | `>1.0s` Pauses (Max) | Speedup vs `master` |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| **1-Agent (`s15`, `w1-short`)** | `master` (`0d74e79f9`) | 275.32s | 65.09s | 37.95 t/s (19.9 / 74.2) | 152.3 ms | 0 (0.440s) | 1.00× |
+| | `ev4-replay` (`everything`) | 160.77s | 44.24s | 68.7 t/s (39.6 / 119.2) | 98.9 ms | 0 (0.312s) | 1.71× |
+| | **`prefill-p1p2-v3-replay`** (`IU4=1`) | **146.36s** | **30.67s** (-30.7%) | **69.2 t/s** (39.8 / 120.5) | **98.3 ms** | **0 (0.307s)** | **1.88×** |
+| **4-Agent (`t15_7`, `w4-short`)** | `master` (`s7`, `0d74e79f9`) | 286.32s | 114.46s | 65.8 t/s (44.5 / 88.8) | 140.3 / 172.6 / 212.9 / 243.4 ms | 114 (1.745s) | 1.00× |
+| | `ev4-replay` (`everything`) | 160.48s | 69.74s | 127.9 t/s (89.8 / 167.9) | 100.8 / 103.8 / 124.1 / 134.8 ms | 39 (1.167s) | 1.78× |
+| | **`prefill-p1p2-v3-replay`** (`IU4=1`) | **135.95s** | **49.12s** (-29.6%) | **133.6 t/s** (94.7 / 174.1) | **99.2 / 102.3 / 115.5 / 125.2 ms** | **0 (0.838s)** | **2.11×** |
+
+### Phase 3 XDNA2 NPU Co-Prefill Experiment (Mixed Results by TDP Envelope)
+
+We built full-K accumulating 32-core AIE2P `W4A4 G=256` XDNA2 kernels (`17.74 TOPS` gate/up, `17.67 TOPS` down) behind opt-in `LLAMA_NPU_COPREFILL=1` (`split_m=256`, `LLAMA_NPU_MIN_M=1280`, `-b 2048 -ub 2048`) to split prefill batches across iGPU + NPU simultaneously:
+
+- **Lower-TDP Strix Halo (~94–105 W)**: **+7.41% net speedup** on `pp2048` (`870.99 → 935.54 t/s`) and **+7.30%** on `pp8192` (`801.64 → 860.14 t/s`), with `0.0000` decode KLD and `PPL ratio = 0.9978` vs GPU-only IU4.
+- **High-TDP Gorgon Halo (`auto` DPM, `iommu=pt`)**: activating `amdxdna` triggered a **~119 W `amd_pmf` power clamp**, dropping iGPU `sclk` by **221–548 MHz** (`2922–2959 → 2411–2701 MHz`) and regressing prefill (`-5.3%` to `-12.1%` at `-ub 2048`, `-32.8%` at `-ub 1024`).
+- **Gorgon Halo with `DPM=high` + `platform_profile=performance`**: completely recovered iGPU `sclk` to **`2,974 MHz`** (`1,049.63 t/s` `pp2048`, **+1.4%** vs `-ub 2048` GPU-only `1,035.49 t/s`), but sustained `pp8192` still trailed by **-5.5%** (`897.12` vs `949.35 t/s`) due to shared LPDDR5X bandwidth contention and ~10 W lower average GPU power (`126.7 W` vs `136.4 W`).
+- **Takeaway**: Pure-GPU Phase 2 V7 `IU4` (`1,173.05 t/s` `pp2048` / `1,010.57 t/s` `pp16384`) is the clear winner on high-TDP Gorgon Halo, whereas XDNA2 NPU co-prefill shines on lower-TDP Strix Halo (~95–105 W) or non-competing sidecar workloads.
+
+### Prefill Runtime Flags & Host Tuning Notes
+
+- **Default (Lossless Phase 1 V3)**: `LLAMA_IU4_PREFILL=0` and `LLAMA_NPU_COPREFILL=0` by default (`0.0000` KLD). Use `-b 1024 -ub 1024 --no-mmap`.
+- **Opt-In Fast W4A4 Prefill**: set `LLAMA_IU4_PREFILL=1` (optional: `LLAMA_IU4_GROUP=256|128`, `LLAMA_IU4_MIN_M=256`, `LLAMA_IU4_SKIP_LAYERS`, `LLAMA_IU4_SKIP_PROJ`).
+- **Opt-In XDNA2 NPU Co-Prefill**: set `LLAMA_IU4_PREFILL=1 LLAMA_NPU_COPREFILL=1 LLAMA_NPU_XCLBIN_DIR=<dir>` with `-b 2048 -ub 2048` (requires `iommu=pt` and `RLIMIT_MEMLOCK` >= 64 MiB — e.g. `<user> - memlock unlimited` in `/etc/security/limits.d/99-npu-memlock.conf`). Build the XDNA2 `.xclbin`s and `libglimmer_npu_xdna2.so` from source via [npu/README.md](npu/README.md).
+- **IOMMU & DPM**: `amd_iommu=off` adds +7.9–8.4% on pure-GPU IU4 over `iommu=pt`, but hard-disables `amdxdna`. Pinning `power_dpm_force_performance_level=high` keeps `sclk` at `2996–3000 MHz`.
+- **Delta patches** (against `cazlo/strix-llama.cpp` `everything` `4ca07960a`): [patches/prefill-p1-v3-delta.patch](patches/prefill-p1-v3-delta.patch), [patches/prefill-p2-v7-delta.patch](patches/prefill-p2-v7-delta.patch), [patches/p1p2-fix.patch](patches/p1p2-fix.patch) (required 1-line fix when combining P1 V3 + P2 V7), [patches/prefill-p3-npu-only.patch](patches/prefill-p3-npu-only.patch) (Phase 3 NPU-only delta), and [patches/prefill-p1p2p3-delta.patch](patches/prefill-p1p2p3-delta.patch) (combined P1+P2+P3).
+
 ## Build it yourself
 
 You need:
@@ -97,7 +141,7 @@ What each switch does: [patches and switches](patches/README.md).
 
 ## More
 
-- **Results:** [performance and accuracy](docs/performance.md), [50 runs against stock](results/2026-12-27-stock-comparison/README.md), [all results](results/)
+- **Results:** [performance and accuracy](docs/performance.md), [Phase 0–3 prefill report](reports/prefill-p0-p3-gfx1151.md), [50 runs against stock](results/2026-12-27-stock-comparison/README.md), [all results](results/)
 - **Without our patches:** [settings for stock llama.cpp](docs/stock-llamacpp.md), [other projects that run this model fast on this chip](docs/other-engines.md)
 - **Background:** [history and Vulkan prototype](docs/history-and-vulkan.md), [design](docs/design/muse-glimmer-1.5-gfx1151.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), [references](docs/references.md), [corrections](docs/corrections.md)
 - **For developers:** [patches](patches/README.md), [HIP build](packaging/hip/README.md), [benchmark scripts](bench/README.md), [correctness checks](reference/README.md), [rules for coding agents](AGENTS.md)

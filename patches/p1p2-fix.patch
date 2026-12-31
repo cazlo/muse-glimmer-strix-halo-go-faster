@@ -1,0 +1,19 @@
+From b2b2ca162e1d9222ca907ce506fddbc59fb3d3e1 Mon Sep 17 00:00:00 2001
+From: Drew Paettie <cazlo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:19:38 -0800
+Subject: [PATCH] Phase 3 v3: exclude IU4 consumers from P1 V3 rms_norm_mul_cvt
+ so FFN mul->data is not elided
+
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d351c290e..3ea14029e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -7103,6 +7103,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                     if (t->op == GGML_OP_MUL_MAT && t->src[1] == mul && t->src[2] == nullptr &&
+                             t->view_src == nullptr && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                             ggml_cuda_mmb_q4k_tile_packed(t->src[0]) &&
++                            !ggml_cuda_mmq_iu4_should_use(*cuda_ctx, t->src[0], t->src[1], t) &&
+                             t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                             ggml_get_op_params_i32(t, 1) != GGML_HINT_EXACT_BATCH) {
+                         n_q4k_consumers++;

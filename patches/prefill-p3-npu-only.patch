@@ -1,0 +1,909 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 90f57a287..3ea14029e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -89,6 +89,7 @@
+ #include "ggml-cuda/exl3.cuh"
+ #endif
+ #include "ggml-cuda/top-k-mask.cuh"
++#include "ggml-cuda/mmq_npu_xdna2.cuh"
+ #include "ggml.h"
+ 
+ #include <algorithm>
+@@ -4104,6 +4105,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+             }
+         }
+ 
++        if (node->op == GGML_OP_MUL_MAT && node->src[1] &&
++            ggml_cuda_npu_xdna2_graph_needs_sync((int) node->src[1]->ne[1])) {
++            use_cuda_graph = false;
++        }
++
+         if (!use_cuda_graph) {
+             break;
+         }
+@@ -7097,6 +7103,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                     if (t->op == GGML_OP_MUL_MAT && t->src[1] == mul && t->src[2] == nullptr &&
+                             t->view_src == nullptr && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                             ggml_cuda_mmb_q4k_tile_packed(t->src[0]) &&
++                            !ggml_cuda_mmq_iu4_should_use(*cuda_ctx, t->src[0], t->src[1], t) &&
+                             t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                             ggml_get_op_params_i32(t, 1) != GGML_HINT_EXACT_BATCH) {
+                         n_q4k_consumers++;
+diff --git a/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cu b/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cu
+index b9b3c77f4..ca0628a68 100644
+--- a/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cu
++++ b/ggml/src/ggml-cuda/mmq_iu4_gfx1151.cu
+@@ -1,4 +1,5 @@
+ #include "mmq_iu4_gfx1151.cuh"
++#include "mmq_npu_xdna2.cuh"
+ #include "dequantize.cuh"
+ 
+ #include <atomic>
+@@ -811,6 +812,10 @@ void ggml_cuda_mmq_iu4_on_tensor_upload(
+     }
+     CUDA_CHECK(cudaGetLastError());
+ 
++    if (group_k == 256) {
++        ggml_cuda_npu_xdna2_build_weight(tensor->data, total_bytes, entry.q4_data, entry.scales, K, N, stream);
++    }
++
+     {
+         std::unique_lock<std::shared_mutex> ulock(g_iu4_mutex);
+         auto it = g_iu4_weights.find(tensor->data);
+@@ -829,6 +834,7 @@ void ggml_cuda_mmq_iu4_on_tensor_upload(
+ }
+ 
+ void ggml_cuda_mmq_iu4_forget_range(const void * base, const size_t size) {
++    ggml_cuda_npu_xdna2_forget_range(base, size);
+     if (!base || size == 0 || g_iu4_count.load(std::memory_order_acquire) == 0) {
+         return;
+     }
+@@ -949,19 +955,32 @@ void ggml_cuda_mul_mat_q_iu4(
+     }
+ 
+     // 2. Double-packed IU4 WMMA GEMM (BM=128, BN=128, double-buffered LDS)
++    //    Optionally split [M - M_npu, M) onto XDNA2 NPU concurrently when LLAMA_NPU_COPREFILL=1.
++    int M_npu = 0;
++    const bool use_npu = ggml_cuda_npu_xdna2_can_split(M, K, N, group_k, src0->data, nullptr, M_npu);
++    const int M_gpu     = use_npu ? (M - M_npu) : M;
++    const int M_gpu_pad = (int) GGML_PAD(M_gpu, 128);
++
++    if (use_npu) {
++        ggml_cuda_npu_xdna2_launch_async(
++            act_q4.get(), act_scales.get(), M_pad, M_gpu, K, N, src0->data, nullptr, false, stream);
++    }
+     {
+-        dim3 grid(N / 128, M_pad / 128);
++        dim3 grid(N / 128, M_gpu_pad / 128);
+         if (group_k == 128) {
+             mmq_iu4_gfx1151_gemm_kernel<false, 128><<<grid, 256, 0, stream>>>(
+                 act_q4.get(), act_scales.get(), w_entry.q4_data, w_entry.scales,
+-                nullptr, (float *) dst->data, M, M_pad, N, K);
++                nullptr, (float *) dst->data, M_gpu, M_pad, N, K);
+         } else {
+             mmq_iu4_gfx1151_gemm_kernel<false, 256><<<grid, 256, 0, stream>>>(
+                 act_q4.get(), act_scales.get(), w_entry.q4_data, w_entry.scales,
+-                nullptr, (float *) dst->data, M, M_pad, N, K);
++                nullptr, (float *) dst->data, M_gpu, M_pad, N, K);
+         }
+         CUDA_CHECK(cudaGetLastError());
+     }
++    if (use_npu) {
++        ggml_cuda_npu_xdna2_join_and_unpack((float *) dst->data, M_gpu, N, false, stream);
++    }
+ }
+ 
+ static void ggml_cuda_mul_mat_q_iu4_glu_impl(
+@@ -1025,28 +1044,43 @@ static void ggml_cuda_mul_mat_q_iu4_glu_impl(
+     }
+ 
+     // 2. Run gate into tmp_gate, then run up with fused silu(tmp_gate) * up epilogue directly into glu->data
+-    dim3 grid(N / 128, M_pad / 128);
++    //    Optionally split [M - M_npu, M) onto XDNA2 NPU concurrently when LLAMA_NPU_COPREFILL=1.
++    int M_npu = 0;
++    const bool use_npu = ggml_cuda_npu_xdna2_can_split(M, K, N, group_k, gate_w->data, up_w->data, M_npu);
++    const int M_gpu     = use_npu ? (M - M_npu) : M;
++    const int M_gpu_pad = (int) GGML_PAD(M_gpu, 128);
++
++    if (use_npu) {
++        ggml_cuda_npu_xdna2_launch_async(
++            act_q4.get(), act_scales.get(), M_pad, M_gpu, K, N, gate_w->data, up_w->data, true, stream);
++    }
++
++    dim3 grid(N / 128, M_gpu_pad / 128);
+     if (group_k == 128) {
+         mmq_iu4_gfx1151_gemm_kernel<false, 128><<<grid, 256, 0, stream>>>(
+             act_q4.get(), act_scales.get(), g_entry.q4_data, g_entry.scales,
+-            nullptr, tmp_gate.get(), M, M_pad, N, K);
++            nullptr, tmp_gate.get(), M_gpu, M_pad, N, K);
+         CUDA_CHECK(cudaGetLastError());
+ 
+         mmq_iu4_gfx1151_gemm_kernel<true, 128><<<grid, 256, 0, stream>>>(
+             act_q4.get(), act_scales.get(), u_entry.q4_data, u_entry.scales,
+-            tmp_gate.get(), (float *) glu->data, M, M_pad, N, K);
++            tmp_gate.get(), (float *) glu->data, M_gpu, M_pad, N, K);
+         CUDA_CHECK(cudaGetLastError());
+     } else {
+         mmq_iu4_gfx1151_gemm_kernel<false, 256><<<grid, 256, 0, stream>>>(
+             act_q4.get(), act_scales.get(), g_entry.q4_data, g_entry.scales,
+-            nullptr, tmp_gate.get(), M, M_pad, N, K);
++            nullptr, tmp_gate.get(), M_gpu, M_pad, N, K);
+         CUDA_CHECK(cudaGetLastError());
+ 
+         mmq_iu4_gfx1151_gemm_kernel<true, 256><<<grid, 256, 0, stream>>>(
+             act_q4.get(), act_scales.get(), u_entry.q4_data, u_entry.scales,
+-            tmp_gate.get(), (float *) glu->data, M, M_pad, N, K);
++            tmp_gate.get(), (float *) glu->data, M_gpu, M_pad, N, K);
+         CUDA_CHECK(cudaGetLastError());
+     }
++
++    if (use_npu) {
++        ggml_cuda_npu_xdna2_join_and_unpack((float *) glu->data, M_gpu, N, true, stream);
++    }
+ }
+ 
+ void ggml_cuda_mul_mat_q_iu4_glu(
+diff --git a/ggml/src/ggml-cuda/mmq_npu_xdna2.cu b/ggml/src/ggml-cuda/mmq_npu_xdna2.cu
+new file mode 100644
+index 000000000..161a4aa9a
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq_npu_xdna2.cu
+@@ -0,0 +1,685 @@
++#include "mmq_npu_xdna2.cuh"
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dlfcn.h>
++#include <mutex>
++#include <shared_mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++
++#if defined(GGML_USE_HIP)
++
++namespace {
++
++// ============================================================================
++// Configuration (all opt-in, default OFF)
++// ============================================================================
++
++struct npu_config {
++    bool enabled = false;
++    bool verbose = false;
++    int  min_m   = 1280;  // Optimal break-even for M_npu=256 (override via LLAMA_NPU_MIN_M>=512)
++    std::string xclbin_dir;
++};
++
++static const npu_config & get_npu_config() {
++    static const npu_config cfg = []() {
++        npu_config c;
++        if (const char * env = std::getenv("LLAMA_NPU_COPREFILL")) {
++            c.enabled = (std::atoi(env) != 0);
++        }
++        if (const char * env = std::getenv("LLAMA_NPU_VERBOSE")) {
++            c.verbose = (std::atoi(env) != 0);
++        }
++        if (const char * env = std::getenv("LLAMA_NPU_MIN_M")) {
++            const int v = std::atoi(env);
++            c.min_m = v >= 512 ? v : 512;
++        }
++        if (const char * env = std::getenv("LLAMA_NPU_XCLBIN_DIR")) {
++            c.xclbin_dir = env;
++        } else {
++            // Default: /npu inside box.sh container, fallback to host path
++            if (FILE * f = std::fopen("/npu/gate_up_256_iu4.xclbin", "rb")) {
++                std::fclose(f);
++                c.xclbin_dir = "/npu";
++            } else {
++                c.xclbin_dir = "./npu-xclbins";
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++// ============================================================================
++// Dynamic XRT Helper ABI (loaded via dlopen, zero build-time XRT dependency)
++// ============================================================================
++
++using fn_npu_init_t         = int    (*)(const char *);
++using fn_npu_get_io_t       = void   (*)(void **, void **, void **, void **, void **);
++using fn_npu_alloc_weight_t = void * (*)(int, size_t, void **);
++using fn_npu_sync_weight_t  = void   (*)(void *);
++using fn_npu_free_weight_t  = void   (*)(void *);
++using fn_npu_run_t          = int    (*)(int, void *, int, int);
++
++struct npu_runtime {
++    bool   attempted   = false;
++    bool   ready       = false;
++    void * dl_handle   = nullptr;
++
++    fn_npu_init_t         fn_init         = nullptr;
++    fn_npu_get_io_t       fn_get_io       = nullptr;
++    fn_npu_alloc_weight_t fn_alloc_weight = nullptr;
++    fn_npu_sync_weight_t  fn_sync_weight  = nullptr;
++    fn_npu_free_weight_t  fn_free_weight  = nullptr;
++    fn_npu_run_t          fn_run          = nullptr;
++
++    // Host-mapped XRT BO pointers
++    void * host_a_gu   = nullptr;
++    void * host_a_dn   = nullptr;
++    void * host_c_gate = nullptr;
++    void * host_c_up   = nullptr;
++    void * host_c_down = nullptr;
++
++    // Device/zero-copy pointers for NPU I/O
++    bool   zero_copy   = false;
++    void * dev_a_gu    = nullptr;
++    void * dev_a_dn    = nullptr;
++    void * dev_c_gate  = nullptr;
++    void * dev_c_up    = nullptr;
++    void * dev_c_down  = nullptr;
++    void * pin_a_gu    = nullptr;
++    void * pin_a_dn    = nullptr;
++    void * pin_c_gate  = nullptr;
++    void * pin_c_up    = nullptr;
++    void * pin_c_down  = nullptr;
++    void * dev_w_stage = nullptr;
++    size_t dev_w_cap   = 0;
++
++    cudaEvent_t ev_act_ready = nullptr;
++
++    // Persistent worker thread for async NPU execution
++    std::thread             worker;
++    std::mutex              mtx;
++    std::condition_variable cv_start;
++    std::condition_variable cv_done;
++    bool                    stop_worker = false;
++    bool                    job_pending = false;
++    bool                    job_done    = true;
++    int                     job_is_down = 0;
++    bool                    job_is_glu  = false;
++    void                  * job_w0      = nullptr;
++    void                  * job_w1      = nullptr;
++
++    ~npu_runtime() {
++        if (worker.joinable()) {
++            {
++                std::lock_guard<std::mutex> lk(mtx);
++                stop_worker = true;
++            }
++            cv_start.notify_one();
++            worker.join();
++        }
++    }
++};
++
++static npu_runtime g_rt;
++static std::mutex  g_init_mtx;
++
++struct npu_weight_entry {
++    void * bo_handle = nullptr;
++    size_t src_bytes = 0;
++    int    K         = 0;
++    int    N         = 0;
++};
++
++static std::shared_mutex g_npu_w_mtx;
++static std::unordered_map<const void *, npu_weight_entry> g_npu_weights;
++static std::atomic<size_t> g_npu_w_count{0};
++
++static void npu_worker_loop() {
++    while (true) {
++        int    is_down = 0;
++        bool   is_glu  = false;
++        void * w0      = nullptr;
++        void * w1      = nullptr;
++        {
++            std::unique_lock<std::mutex> lk(g_rt.mtx);
++            g_rt.cv_start.wait(lk, []() { return g_rt.job_pending || g_rt.stop_worker; });
++            if (g_rt.stop_worker) return;
++            is_down = g_rt.job_is_down;
++            is_glu  = g_rt.job_is_glu;
++            w0      = g_rt.job_w0;
++            w1      = g_rt.job_w1;
++            g_rt.job_pending = false;
++        }
++
++        // Wait for tiny activation pack (+ async pinned D2H if not zero-copy) on GPU stream
++        (void) cudaEventSynchronize(g_rt.ev_act_ready);
++
++        if (!g_rt.zero_copy) {
++            const size_t szA = is_down ? (4ULL * 317ULL * 2048ULL) : (4ULL * 106ULL * 2048ULL);
++            std::memcpy(is_down ? g_rt.host_a_dn : g_rt.host_a_gu,
++                        is_down ? g_rt.pin_a_dn  : g_rt.pin_a_gu, szA);
++        }
++
++        if (is_glu) {
++            (void) g_rt.fn_run(0, w0, 0, 1); // gate -> slot 0 (sync A)
++            (void) g_rt.fn_run(0, w1, 1, 0); // up   -> slot 1 (A already synced)
++            if (!g_rt.zero_copy) {
++                constexpr size_t szC_gu = 256ULL * 19968ULL * sizeof(float);
++                std::memcpy(g_rt.pin_c_gate, g_rt.host_c_gate, szC_gu);
++                std::memcpy(g_rt.pin_c_up,   g_rt.host_c_up,   szC_gu);
++            }
++        } else {
++            (void) g_rt.fn_run(is_down, w0, 0, 1);
++            if (!g_rt.zero_copy) {
++                const size_t szC = is_down ? (256ULL * 6656ULL * sizeof(float)) : (256ULL * 19968ULL * sizeof(float));
++                std::memcpy(is_down ? g_rt.pin_c_down  : g_rt.pin_c_gate,
++                            is_down ? g_rt.host_c_down : g_rt.host_c_gate, szC);
++            }
++        }
++
++        {
++            std::lock_guard<std::mutex> lk(g_rt.mtx);
++            g_rt.job_done = true;
++        }
++        g_rt.cv_done.notify_one();
++    }
++}
++
++static bool ensure_npu_init() {
++    if (!get_npu_config().enabled) return false;
++    if (g_rt.attempted) return g_rt.ready;
++
++    std::lock_guard<std::mutex> lk(g_init_mtx);
++    if (g_rt.attempted) return g_rt.ready;
++    g_rt.attempted = true;
++
++    const std::string & dir = get_npu_config().xclbin_dir;
++    const std::string lib_path = dir + "/libglimmer_npu_xdna2.so";
++    g_rt.dl_handle = dlopen(lib_path.c_str(), RTLD_LAZY);
++    if (!g_rt.dl_handle) {
++        g_rt.dl_handle = dlopen("libglimmer_npu_xdna2.so", RTLD_LAZY);
++    }
++    if (!g_rt.dl_handle) {
++        if (get_npu_config().verbose) {
++            std::fprintf(stderr, "[npu] dlopen(%s) failed: %s (falling back to GPU-only)\n",
++                lib_path.c_str(), dlerror());
++        }
++        return false;
++    }
++
++    g_rt.fn_init         = (fn_npu_init_t)         dlsym(g_rt.dl_handle, "glimmer_npu_init");
++    g_rt.fn_get_io       = (fn_npu_get_io_t)       dlsym(g_rt.dl_handle, "glimmer_npu_get_io");
++    g_rt.fn_alloc_weight = (fn_npu_alloc_weight_t) dlsym(g_rt.dl_handle, "glimmer_npu_alloc_weight");
++    g_rt.fn_sync_weight  = (fn_npu_sync_weight_t)  dlsym(g_rt.dl_handle, "glimmer_npu_sync_weight");
++    g_rt.fn_free_weight  = (fn_npu_free_weight_t)  dlsym(g_rt.dl_handle, "glimmer_npu_free_weight");
++    g_rt.fn_run          = (fn_npu_run_t)          dlsym(g_rt.dl_handle, "glimmer_npu_run");
++
++    if (!g_rt.fn_init || !g_rt.fn_get_io || !g_rt.fn_alloc_weight ||
++        !g_rt.fn_sync_weight || !g_rt.fn_free_weight || !g_rt.fn_run) {
++        std::fprintf(stderr, "[npu] missing symbol in libglimmer_npu_xdna2.so\n");
++        return false;
++    }
++
++    const int rc = g_rt.fn_init(dir.c_str());
++    if (rc != 0) {
++        if (get_npu_config().verbose) {
++            std::fprintf(stderr, "[npu] glimmer_npu_init(%s) returned %d (falling back to GPU-only)\n",
++                dir.c_str(), rc);
++        }
++        return false;
++    }
++
++    g_rt.fn_get_io(&g_rt.host_a_gu, &g_rt.host_a_dn, &g_rt.host_c_gate, &g_rt.host_c_up, &g_rt.host_c_down);
++
++    constexpr size_t szA_gu = 4ULL * 106ULL * 2048ULL;
++    constexpr size_t szA_dn = 4ULL * 317ULL * 2048ULL;
++    constexpr size_t szC_gu = 256ULL * 19968ULL * sizeof(float);
++    constexpr size_t szC_dn = 256ULL * 6656ULL  * sizeof(float);
++
++    // Try zero-copy hipHostRegister on XRT host_only BOs first; fallback to pinned cudaHostAlloc bounce buffers
++    // so GPU streams NEVER stall synchronously on non-pinned host memory!
++    bool zc_ok = (hipHostRegister(g_rt.host_a_gu,   szA_gu, hipHostRegisterMapped) == hipSuccess) &&
++                 (hipHostRegister(g_rt.host_a_dn,   szA_dn, hipHostRegisterMapped) == hipSuccess) &&
++                 (hipHostRegister(g_rt.host_c_gate, szC_gu, hipHostRegisterMapped) == hipSuccess) &&
++                 (hipHostRegister(g_rt.host_c_up,   szC_gu, hipHostRegisterMapped) == hipSuccess) &&
++                 (hipHostRegister(g_rt.host_c_down, szC_dn, hipHostRegisterMapped) == hipSuccess);
++    if (zc_ok) {
++        zc_ok = (hipHostGetDevicePointer(&g_rt.dev_a_gu,   g_rt.host_a_gu,   0) == hipSuccess) &&
++                (hipHostGetDevicePointer(&g_rt.dev_a_dn,   g_rt.host_a_dn,   0) == hipSuccess) &&
++                (hipHostGetDevicePointer(&g_rt.dev_c_gate, g_rt.host_c_gate, 0) == hipSuccess) &&
++                (hipHostGetDevicePointer(&g_rt.dev_c_up,   g_rt.host_c_up,   0) == hipSuccess) &&
++                (hipHostGetDevicePointer(&g_rt.dev_c_down, g_rt.host_c_down, 0) == hipSuccess);
++    }
++    if (zc_ok) {
++        g_rt.zero_copy = true;
++    } else {
++        (void) hipGetLastError();
++        g_rt.zero_copy = false;
++        if (hipHostMalloc(&g_rt.pin_a_gu,   szA_gu, hipHostMallocMapped) != hipSuccess ||
++            hipHostMalloc(&g_rt.pin_a_dn,   szA_dn, hipHostMallocMapped) != hipSuccess ||
++            hipHostMalloc(&g_rt.pin_c_gate, szC_gu, hipHostMallocMapped) != hipSuccess ||
++            hipHostMalloc(&g_rt.pin_c_up,   szC_gu, hipHostMallocMapped) != hipSuccess ||
++            hipHostMalloc(&g_rt.pin_c_down, szC_dn, hipHostMallocMapped) != hipSuccess ||
++            hipHostGetDevicePointer(&g_rt.dev_a_gu,   g_rt.pin_a_gu,   0) != hipSuccess ||
++            hipHostGetDevicePointer(&g_rt.dev_a_dn,   g_rt.pin_a_dn,   0) != hipSuccess ||
++            hipHostGetDevicePointer(&g_rt.dev_c_gate, g_rt.pin_c_gate, 0) != hipSuccess ||
++            hipHostGetDevicePointer(&g_rt.dev_c_up,   g_rt.pin_c_up,   0) != hipSuccess ||
++            hipHostGetDevicePointer(&g_rt.dev_c_down, g_rt.pin_c_down, 0) != hipSuccess) {
++            (void) hipGetLastError();
++            std::fprintf(stderr, "[npu] hipHostMalloc pinned staging buffers failed\n");
++            return false;
++        }
++    }
++
++    if (cudaEventCreateWithFlags(&g_rt.ev_act_ready, cudaEventDisableTiming) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++
++    g_rt.worker = std::thread(npu_worker_loop);
++    g_rt.ready  = true;
++
++    if (get_npu_config().verbose) {
++        std::fprintf(stderr, "[npu] XDNA2 co-prefill initialized (xclbins=%s, min_m=%d, split_m=256, zero_copy=%d)\n",
++            dir.c_str(), get_npu_config().min_m, g_rt.zero_copy ? 1 : 0);
++    }
++    return true;
++}
++
++// ============================================================================
++// GPU Kernels: Pack IU4 -> NPU 2048B-Tile Layout & Unpack NPU Output -> F32
++// ============================================================================
++
++static __device__ __forceinline__ uint16_t half_to_bf16_bits(const half h) {
++    const float f = __half2float(h);
++    uint32_t u = __float_as_uint(f);
++    u += 0x7FFFu + ((u >> 16) & 1u);
++    return (uint16_t) (u >> 16);
++}
++
++// Pack weight W from GPU IU4 [N, K/8] uint32 + scales [K/256, N] half
++// into NPU B layout: [8 cols][N_tiles][tiles_per_nt][2048 B]
++// 1 block (256 threads) per (col, nt) tile column!
++__global__ void npu_pack_weight_from_iu4_kernel(
++        const uint32_t * __restrict__ src_q4,
++        const half     * __restrict__ src_scales,
++        uint8_t        * __restrict__ dst_npu_b,
++        const int K,
++        const int N) {
++    const int c       = (int) blockIdx.y; // 0..7
++    const int nt      = (int) blockIdx.x; // 0..N_tiles-1
++    const int N_tiles = N / 512;
++    const int K_grps  = K / 256;
++    const int n_kblks = K_grps;
++    const int n_scale = (K_grps + 15) / 16;
++    const int tiles_per_nt = K_grps * 4 + n_scale;
++
++    const int n_base = (nt * 8 + c) * 64;
++    const size_t base_tile = ((size_t) c * N_tiles + nt) * tiles_per_nt;
++    const int tid = threadIdx.x; // 0..255
++
++    // 1. Pack scale tiles (16 groups * 64 bf16 = 1024 uint16s per scale tile)
++    for (int sc_idx = 0; sc_idx < n_scale; ++sc_idx) {
++        const int g0 = sc_idx * 16;
++        const int ng = min(16, K_grps - g0);
++        const int t_idx = sc_idx * (1 + 16 * 4);
++        uint16_t * sc_dst = reinterpret_cast<uint16_t *>(dst_npu_b + (base_tile + t_idx) * 2048ULL);
++        for (int idx = tid; idx < 1024; idx += 256) {
++            const int g = idx >> 6;
++            const int j = idx & 63;
++            sc_dst[idx] = (g < ng) ? half_to_bf16_bits(src_scales[(size_t) (g0 + g) * N + (n_base + j)]) : 0u;
++        }
++    }
++
++    // 2. Pack data tiles: each group g has 4 sub-tiles (k=64); each sub-tile has 8x8=64 micro-tiles of 8x8 int4 (32 B)
++    // 256 threads: each thread handles 1 (kr, nr, row_k_pair) or 1 micro-tile per iteration.
++    // 64 micro-tiles per sub-tile -> 4 threads per micro-tile (tid 0..255 -> mt = tid/4, pair = tid%4 -> 2 rows of 8 nibbles!)
++    const int mt   = tid >> 2; // 0..63
++    const int pair = tid & 3;  // 0..3 -> handles i = pair*2 and pair*2+1
++    const int kr   = mt >> 3;  // 0..7
++    const int nr   = mt & 7;   // 0..7
++    const int n0   = n_base + nr * 8;
++
++    for (int g = 0; g < K_grps; ++g) {
++        const int sc_idx = g >> 4;
++        const int g_in   = g & 15;
++        const int t_base = sc_idx * (1 + 16 * 4) + 1 + g_in * 4;
++        for (int sub = 0; sub < 4; ++sub) {
++            const int k_word = g * 32 + sub * 8 + kr; // uint32 word index along K (8 nibbles)
++            // Load 8 uint32s for n = n0..n0+7 at k_word, extract 2 rows (i0, i1) of 8 nibbles each
++            const int i0 = pair * 2;
++            const int i1 = i0 + 1;
++            uint32_t out0 = 0u, out1 = 0u;
++            #pragma unroll
++            for (int nj = 0; nj < 8; ++nj) {
++                const uint32_t w = src_q4[(size_t) (n0 + nj) * (n_kblks * 32) + k_word];
++                const uint32_t nib0 = (w >> (4 * i0)) & 0xFu;
++                const uint32_t nib1 = (w >> (4 * i1)) & 0xFu;
++                out0 |= nib0 << (4 * nj);
++                out1 |= nib1 << (4 * nj);
++            }
++            uint32_t * tile_dst = reinterpret_cast<uint32_t *>(
++                dst_npu_b + (base_tile + t_base + sub) * 2048ULL + mt * 32);
++            tile_dst[i0] = out0;
++            tile_dst[i1] = out1;
++        }
++    }
++}
++
++// Pack activation A rows [row_offset, row_offset + 256) from GPU IU4 [M_pad, K/8] uint32 + scales [K/256, M_pad] half
++// into NPU A layout: [4 rows][tiles_per_nt][2048 B]
++// 1 block (256 threads) per row_blk r (0..3)!
++__global__ void npu_pack_act_from_iu4_kernel(
++        const uint32_t * __restrict__ src_q4,
++        const half     * __restrict__ src_scales,
++        uint8_t        * __restrict__ dst_npu_a,
++        const int M_pad,
++        const int row_offset,
++        const int K) {
++    const int r       = (int) blockIdx.x; // 0..3 (each = 64 rows)
++    const int K_grps  = K / 256;
++    const int n_scale = (K_grps + 15) / 16;
++    const int tiles_per_nt = K_grps * 4 + n_scale;
++    const int tid = threadIdx.x; // 0..255
++
++    const size_t base_tile = (size_t) r * tiles_per_nt;
++    const int m_base = row_offset + r * 64;
++
++    // 1. Pack scale tiles
++    for (int sc_idx = 0; sc_idx < n_scale; ++sc_idx) {
++        const int g0 = sc_idx * 16;
++        const int ng = min(16, K_grps - g0);
++        const int t_idx = sc_idx * (1 + 16 * 4);
++        uint16_t * sc_dst = reinterpret_cast<uint16_t *>(dst_npu_a + (base_tile + t_idx) * 2048ULL);
++        for (int idx = tid; idx < 1024; idx += 256) {
++            const int g = idx >> 6;
++            const int i = idx & 63;
++            sc_dst[idx] = (g < ng) ? half_to_bf16_bits(src_scales[(size_t) (g0 + g) * M_pad + (m_base + i)]) : 0u;
++        }
++    }
++
++    // 2. Pack data tiles: each sub-tile is 512 uint32s (64 rows * 8 uint32s) -> 2 uint32s per thread!
++    // No bit manipulation needed: lane = sub*8 + kr holds the exact 8 nibbles of an 8x8 A micro-tile row!
++    for (int g = 0; g < K_grps; ++g) {
++        const int sc_idx = g >> 4;
++        const int g_in   = g & 15;
++        const int t_base = sc_idx * (1 + 16 * 4) + 1 + g_in * 4;
++        for (int sub = 0; sub < 4; ++sub) {
++            uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(dst_npu_a + (base_tile + t_base + sub) * 2048ULL);
++            #pragma unroll
++            for (int pass = 0; pass < 2; ++pass) {
++                const int w_idx = tid + pass * 256; // 0..511
++                const int mt = w_idx >> 3;          // 0..63 = mr*8 + kr
++                const int mi = w_idx & 7;           // 0..7
++                const int mr = mt >> 3;             // 0..7
++                const int kr = mt & 7;              // 0..7
++                const int row = m_base + mr * 8 + mi;
++                const int k_word = g * 32 + sub * 8 + kr;
++                dst_u32[w_idx] = src_q4[(size_t) row * (K_grps * 32) + k_word];
++            }
++        }
++    }
++}
++
++// Unpack NPU C output [8 cols][N_tiles][4 rows][8 mr][8 nr][8 mi][8 ni] float
++// into GGML row-major dst [M, N] starting at row_offset (256 rows).
++// When is_glu=true, computes silu(gate) * up!
++template <bool is_glu>
++__global__ void npu_unpack_out_kernel(
++        const float * __restrict__ src_c0,
++        const float * __restrict__ src_c1,
++        float       * __restrict__ dst_f32,
++        const int row_offset,
++        const int N) {
++    // Grid: (N / 64, 256) -> 1 block of 64 threads per (n_blk=col*64, row=0..255)!
++    const int n_blk   = (int) blockIdx.x; // 0 .. N/64 - 1
++    const int row_loc = (int) blockIdx.y; // 0 .. 255
++    const int j       = (int) threadIdx.x; // 0 .. 63
++
++    const int N_tiles = N / 512;
++    const int nt      = n_blk >> 3;
++    const int c       = n_blk & 7;
++    const int r       = row_loc >> 6;        // 0..3
++    const int mr      = (row_loc >> 3) & 7;  // 0..7
++    const int mi      = row_loc & 7;         // 0..7
++    const int nr      = j >> 3;              // 0..7
++    const int ni      = j & 7;               // 0..7
++
++    const size_t src_idx = ((((size_t) c * N_tiles + nt) * 4 + r) * 4096ULL)
++                         + (size_t) (mr * 8 + nr) * 64 + mi * 8 + ni;
++    const size_t dst_idx = (size_t) (row_offset + row_loc) * N + (size_t) n_blk * 64 + j;
++
++    float v0 = src_c0[src_idx];
++    if constexpr (is_glu) {
++        const float v1 = src_c1[src_idx];
++        const float sig = 1.0f / (1.0f + expf(-v0));
++        dst_f32[dst_idx] = (v0 * sig) * v1;
++    } else {
++        dst_f32[dst_idx] = v0;
++    }
++}
++
++} // namespace
++
++// ============================================================================
++// Public Entry Points
++// ============================================================================
++
++void ggml_cuda_npu_xdna2_build_weight(
++        const void    * src_key,
++        const size_t    src_bytes,
++        const uint8_t * iu4_q4,
++        const half    * iu4_scales,
++        const int64_t   K,
++        const int64_t   N,
++        cudaStream_t    stream) {
++    if (!get_npu_config().enabled) return;
++    const bool is_gu = (K == 6656  && N == 19968);
++    const bool is_dn = (K == 19968 && N == 6656);
++    if (!is_gu && !is_dn) return;
++    if (!ensure_npu_init()) return;
++
++    const int K_grps       = (int) (K / 256);
++    const int N_tiles      = (int) (N / 512);
++    const int n_scale      = (K_grps + 15) / 16;
++    const int tiles_per_nt = K_grps * 4 + n_scale;
++    const size_t npu_bytes = (size_t) 8 * N_tiles * tiles_per_nt * 2048ULL;
++
++    void * host_w = nullptr;
++    void * handle = g_rt.fn_alloc_weight(is_dn ? 1 : 0, npu_bytes, &host_w);
++    if (!handle || !host_w) return;
++
++    // Ensure reusable device staging buffer for weight packing
++    if (g_rt.dev_w_cap < npu_bytes) {
++        if (g_rt.dev_w_stage) (void) cudaFree(g_rt.dev_w_stage);
++        if (cudaMalloc(&g_rt.dev_w_stage, npu_bytes) != cudaSuccess) {
++            (void) cudaGetLastError();
++            g_rt.fn_free_weight(handle);
++            g_rt.dev_w_stage = nullptr;
++            g_rt.dev_w_cap   = 0;
++            return;
++        }
++        g_rt.dev_w_cap = npu_bytes;
++    }
++
++    dim3 grid(N_tiles, 8);
++    npu_pack_weight_from_iu4_kernel<<<grid, 256, 0, stream>>>(
++        reinterpret_cast<const uint32_t *>(iu4_q4), iu4_scales,
++        reinterpret_cast<uint8_t *>(g_rt.dev_w_stage), (int) K, (int) N);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaMemcpyAsync(host_w, g_rt.dev_w_stage, npu_bytes, cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    g_rt.fn_sync_weight(handle);
++
++    npu_weight_entry e;
++    e.bo_handle = handle;
++    e.src_bytes = src_bytes;
++    e.K         = (int) K;
++    e.N         = (int) N;
++
++    {
++        std::unique_lock<std::shared_mutex> ulk(g_npu_w_mtx);
++        auto it = g_npu_weights.find(src_key);
++        if (it != g_npu_weights.end()) {
++            g_rt.fn_free_weight(it->second.bo_handle);
++            g_npu_weights.erase(it);
++        }
++        g_npu_weights.emplace(src_key, e);
++        g_npu_w_count.store(g_npu_weights.size(), std::memory_order_release);
++    }
++
++    if (get_npu_config().verbose) {
++        std::fprintf(stderr, "[npu] packed XDNA2 weight [%lld x %lld] (%.2f MiB)\n",
++            (long long) K, (long long) N, npu_bytes / (1024.0 * 1024.0));
++    }
++}
++
++void ggml_cuda_npu_xdna2_forget_range(const void * base, const size_t size) {
++    if (!base || size == 0 || g_npu_w_count.load(std::memory_order_acquire) == 0) return;
++    const uintptr_t lo = (uintptr_t) base;
++    const uintptr_t hi = lo + size;
++
++    std::unique_lock<std::shared_mutex> ulk(g_npu_w_mtx);
++    for (auto it = g_npu_weights.begin(); it != g_npu_weights.end(); ) {
++        const uintptr_t elo = (uintptr_t) it->first;
++        const uintptr_t ehi = elo + it->second.src_bytes;
++        if (elo < hi && lo < ehi) {
++            if (g_rt.fn_free_weight && it->second.bo_handle) {
++                g_rt.fn_free_weight(it->second.bo_handle);
++            }
++            it = g_npu_weights.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    g_npu_w_count.store(g_npu_weights.size(), std::memory_order_release);
++}
++
++bool ggml_cuda_npu_xdna2_graph_needs_sync(const int M) {
++    if (!g_rt.ready) return false;
++    const npu_config & cfg = get_npu_config();
++    return cfg.enabled && M >= cfg.min_m && M >= 512 && g_npu_w_count.load(std::memory_order_acquire) > 0;
++}
++
++bool ggml_cuda_npu_xdna2_can_split(
++        const int    M,
++        const int    K,
++        const int    N,
++        const int    group_k,
++        const void * w0_key,
++        const void * w1_key,
++        int        & out_m_npu) {
++    if (!g_rt.ready || group_k != 256) return false;
++    const npu_config & cfg = get_npu_config();
++    if (!cfg.enabled || M < cfg.min_m || M < 512) return false;
++    if (!((K == 6656 && N == 19968) || (K == 19968 && N == 6656))) return false;
++    if (g_npu_w_count.load(std::memory_order_acquire) == 0) return false;
++
++    std::shared_lock<std::shared_mutex> slk(g_npu_w_mtx);
++    if (g_npu_weights.find(w0_key) == g_npu_weights.end()) return false;
++    if (w1_key && g_npu_weights.find(w1_key) == g_npu_weights.end()) return false;
++    out_m_npu = 256;
++    return true;
++}
++
++void ggml_cuda_npu_xdna2_launch_async(
++        const uint8_t * act_q4,
++        const half    * act_scales,
++        const int       M_pad,
++        const int       row_offset,
++        const int       K,
++        const int       N,
++        const void    * w0_key,
++        const void    * w1_key,
++        const bool      is_glu,
++        cudaStream_t    stream) {
++    const int is_down = (K == 19968 && N == 6656) ? 1 : 0;
++    void * dev_a      = is_down ? g_rt.dev_a_dn  : g_rt.dev_a_gu;
++
++    void * w0_bo = nullptr;
++    void * w1_bo = nullptr;
++    {
++        std::shared_lock<std::shared_mutex> slk(g_npu_w_mtx);
++        auto it0 = g_npu_weights.find(w0_key);
++        GGML_ASSERT(it0 != g_npu_weights.end());
++        w0_bo = it0->second.bo_handle;
++        if (is_glu) {
++            auto it1 = g_npu_weights.find(w1_key);
++            GGML_ASSERT(it1 != g_npu_weights.end());
++            w1_bo = it1->second.bo_handle;
++        }
++    }
++
++    // 1. Pack 256 activation rows directly into mapped zero-copy (or pinned) NPU buffer
++    npu_pack_act_from_iu4_kernel<<<4, 256, 0, stream>>>(
++        reinterpret_cast<const uint32_t *>(act_q4), act_scales,
++        reinterpret_cast<uint8_t *>(dev_a), M_pad, row_offset, K);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaEventRecord(g_rt.ev_act_ready, stream));
++
++    // 2. Wake persistent NPU worker thread (runs concurrently while GPU executes M_gpu GEMM!)
++    {
++        std::lock_guard<std::mutex> lk(g_rt.mtx);
++        g_rt.job_is_down = is_down;
++        g_rt.job_is_glu  = is_glu;
++        g_rt.job_w0      = w0_bo;
++        g_rt.job_w1      = w1_bo;
++        g_rt.job_done    = false;
++        g_rt.job_pending = true;
++    }
++    g_rt.cv_start.notify_one();
++}
++
++void ggml_cuda_npu_xdna2_join_and_unpack(
++        float      * dst_f32,
++        const int    row_offset,
++        const int    N,
++        const bool   is_glu,
++        cudaStream_t stream) {
++    // 1. Wait for NPU worker thread to finish
++    {
++        std::unique_lock<std::mutex> lk(g_rt.mtx);
++        g_rt.cv_done.wait(lk, []() { return g_rt.job_done; });
++    }
++
++    // 2. Unpack directly from mapped zero-copy (or pinned) NPU output BO(s) into dst_f32 + row_offset * N
++    dim3 grid(N / 64, 256);
++    if (is_glu) {
++        npu_unpack_out_kernel<true><<<grid, 64, 0, stream>>>(
++            reinterpret_cast<const float *>(g_rt.dev_c_gate),
++            reinterpret_cast<const float *>(g_rt.dev_c_up),
++            dst_f32, row_offset, N);
++    } else {
++        void * dev_c = (N == 6656) ? g_rt.dev_c_down : g_rt.dev_c_gate;
++        npu_unpack_out_kernel<false><<<grid, 64, 0, stream>>>(
++            reinterpret_cast<const float *>(dev_c),
++            nullptr, dst_f32, row_offset, N);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++#else // !GGML_USE_HIP
++
++bool ggml_cuda_npu_xdna2_graph_needs_sync(int) { return false; }
++void ggml_cuda_npu_xdna2_build_weight(const void *, size_t, const uint8_t *, const half *, int64_t, int64_t, cudaStream_t) {}
++void ggml_cuda_npu_xdna2_forget_range(const void *, size_t) {}
++bool ggml_cuda_npu_xdna2_graph_needs_sync(const int M) {
++    if (!g_rt.ready) return false;
++    const npu_config & cfg = get_npu_config();
++    return cfg.enabled && M >= cfg.min_m && M >= 512 && g_npu_w_count.load(std::memory_order_acquire) > 0;
++}
++
++bool ggml_cuda_npu_xdna2_can_split(int, int, int, int, const void *, const void *, int &) { return false; }
++void ggml_cuda_npu_xdna2_launch_async(const uint8_t *, const half *, int, int, int, int, const void *, const void *, bool, cudaStream_t) {}
++void ggml_cuda_npu_xdna2_join_and_unpack(float *, int, int, bool, cudaStream_t) {}
++
++#endif
+diff --git a/ggml/src/ggml-cuda/mmq_npu_xdna2.cuh b/ggml/src/ggml-cuda/mmq_npu_xdna2.cuh
+new file mode 100644
+index 000000000..52dc62379
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq_npu_xdna2.cuh
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include "common.cuh"
++
++// ============================================================================
++// Phase 3: XDNA2 NPU Split-Batch Co-Prefill for Strix Halo (RyzenAI-npu5)
++//
++// Opt-in via LLAMA_NPU_COPREFILL=1 (default 0) alongside LLAMA_IU4_PREFILL=1.
++// Dynamically loads libglimmer_npu_xdna2.so via dlopen (zero build-time XRT
++// dependency, graceful fallback to GPU-only IU4 if XRT/NPU is absent).
++//
++// Uses the exact same trusted-provenance Hadamard-rotated IU4 (G=256) weights
++// and activations built on-load from the loaded GGUF, running M_npu=256 rows
++// on the 32-core AIE2P NPU concurrently with M_gpu = M - 256 rows on gfx1151.
++// ============================================================================
++
++void ggml_cuda_npu_xdna2_build_weight(
++        const void   * src_key,
++        const size_t   src_bytes,
++        const uint8_t * iu4_q4,
++        const half    * iu4_scales,
++        const int64_t  K,
++        const int64_t  N,
++        cudaStream_t   stream);
++
++void ggml_cuda_npu_xdna2_forget_range(const void * base, const size_t size);
++
++// Returns true if this graph's prefill batch M will invoke XDNA2 NPU sync
++// (so HIP graph capture is skipped for that prefill graph while decode stays graphed).
++bool ggml_cuda_npu_xdna2_graph_needs_sync(const int M);
++
++// Returns true if NPU co-prefill is enabled, initialized, M >= min_m, and
++// weight(s) are cached on XDNA2. Sets out_m_npu = 256.
++bool ggml_cuda_npu_xdna2_can_split(
++        const int      M,
++        const int      K,
++        const int      N,
++        const int      group_k,
++        const void   * w0_key,
++        const void   * w1_key,
++        int          & out_m_npu);
++
++// Async dispatch of NPU rows [row_offset, row_offset + 256) for ffn_down
++// (is_glu=false) or fused ffn_gate + ffn_up (is_glu=true).
++// Packs activations on `stream`, records an event, wakes the persistent NPU
++// worker thread, and returns immediately so the caller can launch GPU GEMM.
++void ggml_cuda_npu_xdna2_launch_async(
++        const uint8_t * act_q4,
++        const half    * act_scales,
++        const int       M_pad,
++        const int       row_offset,
++        const int       K,
++        const int       N,
++        const void    * w0_key,
++        const void    * w1_key,
++        const bool      is_glu,
++        cudaStream_t    stream);
++
++// Waits for the in-flight NPU job and unpacks the NPU output rows into
++// `dst_f32 + row_offset * N` (applying silu(gate) * up when is_glu=true).
++void ggml_cuda_npu_xdna2_join_and_unpack(
++        float        * dst_f32,
++        const int      row_offset,
++        const int      N,
++        const bool     is_glu,
++        cudaStream_t   stream);
