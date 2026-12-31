@@ -19,6 +19,12 @@ Across four phases (Phase 0 roofline & profiling → Phase 1 lossless HIP kernel
 - **Real-world OpenCode DFlash2 forced-output replays (Gorgon Halo, `--spec-draft-branch`)**:
   - **1-Agent (`s15`, `w1-short`)**: **`275.32s` (`master`) → `160.77s` (`ev4`) → `146.36s` (`prefill-p1p2-v3-replay`)** (**1.88×** vs `master`, `-30.7%` reading time vs `ev4`, `69.2 t/s` writing, `0` `>1.0s` pauses).
   - **4-Agent (`t15_7`, `w4-short`)**: **`286.32s` (`master s7`) → `160.48s` (`ev4`) → `135.95s` (`prefill-p1p2-v3-replay`)** (**2.11×** vs `master`, `-29.6%` reading time vs `ev4`, `133.6 t/s` writing, **`0` `>1.0s` pauses** down from `114` on `master` and `39` on `ev4`).
+- **Unified `next-all` (`fakv16` + Norm/Gate fusions + 6-node FP16 FFN + opt-in `LLAMA_IU4_ATTN=1` + native `Q8_0` KV)**:
+  - **Lossless (`IU4=0`, `f16` KV)**: `pp2048 = 766.35`, `pp16384 = 711.52`, **`pp32768 = 683.10 t/s` (+17.6% vs `ev4`)**.
+  - **IU4 FFN-only (`IU4=1, ATTN=0`)**: **`pp2048 = 1,199.99`**, `pp16384 = 1,093.86`, **`pp32768 = 1,012.92 t/s`** (>1,000 t/s at 32K!).
+  - **IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV, 3/3 100% 64K NIAH, `0.0000` `M=16` decode KLD)**: **`pp512 = 1,347.07`** (+92.0%), **`pp2048 = 1,318.75`** (**+96.6%** vs `ev4`), **`pp8192 = 1,222.60`** (+90.5%), **`pp16384 = 1,165.36`** (**1.80×** Crucible #704), **`pp32768 = 1,094.85 t/s`** (**+88.5%** vs `ev4`), `tg64 = 15.01` (0% reg).
+  - **Native `Q8_0` KV-cache (`-ctk q8_0 -ctv q8_0`, `0.000397` KLD / `99.58%` Top-1)**: **`+23.0%`** DFlash2 decode at 35K context (`40.4 → 49.7 t/s`) + `+4.7%` 35K prefill on Strix Halo.
+  - **OpenCode DFlash2 forced-output replays (`next-all-replay`, bit-identical `out_sha`)**: 1-agent `s15` **`144.91s`** (**1.90×** vs `master`, reading `28.58s` / `-35.4%` vs `ev4`), 4-agent `t15_7` **`135.18s`** (**2.12×** vs `master`, reading `46.17s` / `-33.8%` vs `ev4`, **`0` `>1.0s` pauses**, max `0.813s`).
 - **Phase 3 XDNA2 NPU co-prefill (`prefill-p3`, `LLAMA_NPU_COPREFILL=1`)**: bit-exact 32-core AIE2P `W4A4 G=256` kernels (`17.74 TOPS` gate/up, `17.67 TOPS` down) delivered **+7.41%** end-to-end `pp2048` speedup (`870.99 → 935.54 t/s`) on lower-TDP Strix Halo (~94–105 W), but triggered a **~119 W `amd_pmf` power clamp** on high-TDP Gorgon Halo (`auto` DPM: `-221 to -548 MHz` `sclk`, `-5.3%` to `-12.1%`). Forcing `DPM=high` + `platform_profile=performance` recovered `sclk` to `2,974 MHz` (`1,049.63 t/s` `pp2048`, **+1.4%** vs `-ub 2048` GPU-only), while sustained `pp8192` still trailed `-5.5%` (`897.12` vs `949.35 t/s`) due to shared LPDDR5X bandwidth contention.
 
 ---
@@ -154,6 +160,32 @@ XDNA2 kernel & XRT shim build sources: [npu/README.md](../npu/README.md) (`mm_iu
 
 ---
 
+## Unified `next-all` Release (`fakv16` + Norm/Gate Fusions + `IU4_ATTN` + Native `Q8_0` KV)
+
+Patch: [patches/next-all-delta.patch](../patches/next-all-delta.patch) (relative to `cazlo/strix-llama.cpp` `everything` `4ca07960a`)
+
+### Key Additions on Top of `prefill-p1p2-v3`
+1. **`fakv16` Long-Context GQA16 Prefill FlashAttention** (`ggml/src/ggml-cuda/fattn.cu`): `gfx1151` GQA16 (`G=16, D=128, NK=32, BT=8`, `F16` + `Q8_0` KV) with single-buffered `17,408 B` XOR-swizzled `V^T` LDS, MALL KV-head-first CTA mapping, and strict `[kv_min, kv_max)` SWA-2048 clamping (`fa_kernel16<false/true>` `VGPR=190/192`, `SPILL=0`, `8 waves/SIMD`; `scan_kv_bounds<8>` `VGPR=22`, `SPILL=0`).
+2. **Lossless Attention Norm/Gate Fusions**:
+   - Reordered `Q_norm → Q_rope` and `K_norm → K_rope` in `src/models/muse-glimmer.cpp` so all 52 layers fire `rms_norm_mul_rope` + `rms_norm_mul_rope_set_rows` in prefill & decode.
+   - `mmb_q4k_tile_sigmoid_mul_cvt_f16_kernel` (`VGPR=78`, `SPILL=0`) fuses `attn_out * sigmoid(gate)` directly into `q4k_xh / q4k_sc` before `o_proj` (skipped automatically when `LLAMA_IU4_ATTN=1` routes `o_proj` to IU4).
+3. **6-Node FP16 FFN Fusion & Opt-In `LLAMA_IU4_ATTN=1`** (`mmq_iu4_gfx1151.cu`):
+   - Extends IU4 dispatch (`default 0`, opt-in via `LLAMA_IU4_ATTN=1`) to `q_proj`, `q_gate`, and `o_proj` (`[6656, 4096]`), keeping `k/v` high-precision (`gemm_kernel` `VGPR=172`, `fused_glu_kernel` `VGPR=176`, `SPILL=0`).
+4. **Native `Q8_0` KV-Cache in `gqa16_fa_hip_kernel`** (`fattn-gqa16.cu`): `gqa16_fa_hip_kernel<8/16, true>` (`VGPR=186`, `SPILL=0`, `LDS=10,496 B`) eliminates fallback when `-ctk q8_0 -ctv q8_0` is enabled, boosting 35K-context DFlash2 decode by **`+23.0%`** (`40.4 → 49.7 t/s`) and 35K prefill by `+4.7%` on Strix Halo.
+
+### `next-all` Verification Gates (Strix Halo)
+- **ELF Audit (`llvm-readelf --notes`)**: **PASS (0 spills across all combined kernels)** — `mmq_iu4` `172/176`, `gqa16_fa_hip_kernel` `185/186`, `fa_kernel16` `190/192`, `sigmoid_mul_cvt` `78`; `test-backend-ops -b ROCm0 -o FATTN_GQA16` 100% PASS.
+- **KLD & 64K NIAH (`ub=1024` vs `ev4`)**:
+
+| Mode (`next-all`) | `c2048` Mean KLD (8ch) | `c2048` Top-1 | `c4096` Mean KLD (4ch) | `c4096` Top-1 | `M=16` Decode KLD | 64K NIAH Recall |
+|---|---:|---:|---:|---:|---:|---|
+| Default-off (`IU4=0`, `f16` KV) | `0.000070` | `99.85%` | `0.000197` | `99.68%` | **`0.000000`** (`100.00%`) | — |
+| Native `Q8_0` KV (`-ctk q8_0 -ctv q8_0`, `IU4=0`) | `0.000397` | `99.58%` | `0.000379` | `99.58%` | `0.000189` (`99.61%`) | — |
+| `IU4` FFN-only (`IU4=1, ATTN=0`) | `0.057271` | `93.98%` | `0.023813` | `96.73%` | **`0.000000`** (`100.00%`) | **3/3 (100%)** |
+| **`IU4` FFN+Attn (`IU4=1, ATTN=1`)** | `0.080612` | `92.79%` | `0.035609` | `95.57%` | **`0.000000`** (`100.00%`) | **3/3 (100%)** |
+
+---
+
 ## Complete Benchmark & Replay Summary (Gorgon Halo)
 
 ### `llama-bench` Progression (`-ngl 99 -fa on -lm none -r 3`)
@@ -170,7 +202,11 @@ XDNA2 kernel & XRT shim build sources: [npu/README.md](../npu/README.md) (`mm_iu
 | `prefill-p1p2` V1 (`IU4=1`) | IOMMU ON | `1024` | `976.67 ± 7.46` | `998.45 ± 0.83` | `913.36 ± 0.37` | — | `788.42 ± 0.37` | `15.02 ± 0.01` |
 | `prefill-p1p2-v2` (`IU4=1`) | IOMMU ON | `1024` | `989.99 ± 3.60` | `1,052.56 ± 2.31` | `967.94 ± 0.51` | — | `818.81 ± 11.78` | `15.01 ± 0.00` |
 | `prefill-p1p2-v2` (`IU4=1`) | `amd_iommu=off` | `1024` | `1,116.41 ± 6.26` | `1,141.18 ± 2.61` | `1,034.26 ± 7.88` | — | `896.30 ± 0.70` | `14.89 ± 0.01` |
-| **`prefill-p1p2-v3`** (`IU4=1`) | **`iommu=pt`, `DPM=high`** | **`1024`** | **`1,122.75 ± 1.92`** | **`1,173.05 ± 2.30`** | **`1,073.01 ± 1.68`** | **`1,010.57 ± 0.45`** | **`918.22 ± 0.81`** | **`15.01 ± 0.00`** |
+| `prefill-p1p2-v3` (`IU4=1`) | `iommu=pt`, `DPM=high` | `1024` | `1,122.75 ± 1.92` | `1,173.05 ± 2.30` | `1,073.01 ± 1.68` | `1,010.57 ± 0.45` | `918.22 ± 0.81` | `15.01 ± 0.00` |
+| `next-all` Lossless (`IU4=0`, `f16` KV) | `iommu=pt`, `DPM=high` | `1024` | `717.43 ± 7.29` | `766.35 ± 6.86` | `730.41 ± 1.15` | `711.52 ± 0.51` | `683.10 ± 0.56` | `15.02 ± 0.00` |
+| `next-all` IU4 FFN-only (`IU4=1, ATTN=0`) | `iommu=pt`, `DPM=high` | `1024` | `1,164.74 ± 13.96` | `1,199.99 ± 8.96` | `1,130.35 ± 0.29` | `1,093.86 ± 0.15` | `1,012.92 ± 22.96` | `15.02 ± 0.00` |
+| **`next-all` IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV)** | **`iommu=pt`, `DPM=high`** | **`1024`** | **`1,347.07 ± 9.22`** | **`1,318.75 ± 2.82`** | **`1,222.60 ± 5.63`** | **`1,165.36 ± 1.28`** | **`1,094.85 ± 1.07`** | **`15.01 ± 0.01`** |
+| `next-all` IU4 FFN+Attn + `Q8_0` KV | `iommu=pt`, `DPM=high` | `1024` | `1,323.02 ± 7.63` | `1,281.92 ± 2.92` | `1,175.89 ± 4.85` | `1,107.46 ± 1.14` | `1,017.07 ± 1.05` | `14.78 ± 0.01` |
 
 ### OpenCode Forced-Output DFlash2 Replays (Gorgon Halo, `--spec-draft-branch`)
 
@@ -183,7 +219,8 @@ XDNA2 kernel & XRT shim build sources: [npu/README.md](../npu/README.md) (`mm_iu
 | `prefill-p1-replay` V2 | `160.16s` | `43.73s` | `68.7 t/s` | `98.9 ms` (`102.0`) | `0` | `6.83` (`6766/17400`) |
 | `prefill-p1p2` V1 (`IU4=1`) | `151.71s` | `34.79s` (`32.65s`) | `68.4 t/s` (`39.4` / `118.1`) | `98.9 ms` (`102.2`) | `0` (`0.310s`) | `6.80` (`6761/17475`) |
 | `prefill-p1p2-v2-replay` (`IU4=1`, pre-fix) | `156.26s` | `33.80s` (`31.67s`) | `65.3 t/s` (`38.8` / `107.0`) | `98.7 ms` (`101.8`) | `0` | `6.47` (`6701/18375`) |
-| **`prefill-p1p2-v3-replay`** (`IU4=1`, fixed) | **`146.36s`** | **`30.67s` (`28.56s`)** | **`69.2 t/s` (`39.8` / `120.5`)** | **`98.3 ms` (`100.6`)** | **`0` (`0.307s`)** | **`6.82` (`6764/17430`)** |
+| `prefill-p1p2-v3-replay` (`IU4=1`, fixed) | `146.36s` | `30.67s` (`28.56s`) | `69.2 t/s` (`39.8` / `120.5`) | `98.3 ms` (`100.6`) | `0` (`0.307s`) | `6.82` (`6764/17430`) |
+| **`next-all-replay`** (`IU4=1, ATTN=1`) | **`144.91s`** | **`28.58s` (`26.47s`)** | **`68.8 t/s` (`39.5` / `119.8`)** | **`98.6 ms` (`100.8`)** | **`0` (`0.308s`)** | **`6.80` (`6761/17475`)** |
 
 #### 4-Agent (`t15_7`, `w4-short`, `out_sha=aff3cfec98fc` bit-identical)
 
@@ -194,4 +231,5 @@ XDNA2 kernel & XRT shim build sources: [npu/README.md](../npu/README.md) (`mm_iu
 | `prefill-p1-replay` V2 | `159.25s` | `68.65s` | `128.2 t/s` | `100.5 / 103.3 / 123.4 / 134.7 ms` | `31` | — |
 | `prefill-p1p2` V1 (`IU4=1`) | `141.72s` | `53.67s` (`49.73s`) | `132.0 t/s` (`93.5` / `172.0`) | `99.9 / 103.3 / 116.7 / 127.3 ms` | `0` (`0.907s` / `0.768s`) | `15.06` (`10173/16799`) |
 | `prefill-p1p2-v2-replay` (`IU4=1`, pre-fix) | `143.73s` | `53.62s` (`49.45s`) | `126.3 t/s` (`89.6` / `165.5`) | `100.6 / 103.7 / 123.7 / 129.7 ms` | `0` (`0.901s` / `0.760s`) | `15.06` (`10064/17546`) |
-| **`prefill-p1p2-v3-replay`** (`IU4=1`, fixed) | **`135.95s`** | **`49.12s` (`45.25s`)** | **`133.6 t/s` (`94.7` / `174.1`)** | **`99.2 / 102.3 / 115.5 / 125.2 ms`** | **`0` (`0.838s` / `0.700s`)** | **`15.06` (`10169/16827`)** |
+| `prefill-p1p2-v3-replay` (`IU4=1`, fixed) | `135.95s` | `49.12s` (`45.25s`) | `133.6 t/s` (`94.7` / `174.1`) | `99.2 / 102.3 / 115.5 / 125.2 ms` | `0` (`0.838s` / `0.700s`) | `15.06` (`10169/16827`) |
+| **`next-all-replay`** (`IU4=1, ATTN=1`) | **`135.18s`** | **`46.17s` (`42.13s`)** | **`130.3 t/s` (`91.7` / `170.5`)** | **`99.7 / 102.8 / 121.7 / 129.5 ms`** | **`0` (`0.813s` / `0.650s`)** | **`15.05` (`10166/16856`)** |

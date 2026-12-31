@@ -43,15 +43,19 @@ On top of the `everything` (`ev4-replay`) integration baseline, Phases 0–3 tar
 
 ### `llama-bench` Prefill & Decode (Gorgon Halo, `gfx1151`, ROCm 10.2, `-ngl 99 -fa on -lm none -b 1024 -ub 1024 -r 3`)
 
-| Build | Host Config | `pp512` (t/s) | `pp2048` (t/s) | `pp8192` (t/s) | `pp16384` (t/s) | `pp32768` (t/s) | `tg64` (t/s) | Quality (`c2048` / `c4096`) |
+| Build / Mode | Host Config | `pp512` (t/s) | `pp2048` (t/s) | `pp8192` (t/s) | `pp16384` (t/s) | `pp32768` (t/s) | `tg64` (t/s) | Quality (`c2048` / `c4096`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `ev4-replay` (baseline) | IOMMU ON / `iommu=pt` | 701.72 | 674.84 (`670.85` pt) | 641.79 | — | 580.93 | 15.00 | Reference |
 | `ev4-replay` (baseline) | `amd_iommu=off` | 719.58 | 690.25 | 657.17 | — | 603.09 | 14.89 | Reference |
-| **`prefill-p1-v3`** (Phase 1, lossless) | IOMMU ON | 703.75 | **758.67** (+12.4%) | **714.99** (+11.4%) | — | **640.66** (+10.3%) | 15.01 | **`0.0000` KLD** (`100.0%` Top-1) |
-| `prefill-p1p2-v2` (`IU4=1`) | `amd_iommu=off` | 1,116.41 | 1,141.18 | 1,034.26 | — | 896.30 | 14.89 | `G=256` opt-in (`100%` 64K NIAH) |
-| **`prefill-p1p2-v3`** (P1 V3 + P2 V7, `IU4=1`) | `iommu=pt`, `DPM=high` | **1,122.75** | **1,173.05** (**+74.9%**) | **1,073.01** (**+67.2%**) | **1,010.57** | **918.22** (**+58.1%**) | **15.01** | `G=256` opt-in, `0.0000` `M=16` decode KLD |
+| `prefill-p1-v3` (Phase 1, lossless) | IOMMU ON | 703.75 | 758.67 (+12.4%) | 714.99 (+11.4%) | — | 640.66 (+10.3%) | 15.01 | `0.0000` KLD (`100.0%` Top-1) |
+| **`next-all` Lossless (`IU4=0`, `f16` KV)** | `iommu=pt`, `DPM=high` | 717.43 | **766.35** (+14.2%) | **730.41** (+13.8%) | **711.52** | **683.10** (**+17.6%**) | **15.02** | `0.00007` / `0.00020` KLD (`99.85%` / `99.68%` Top-1) |
+| `prefill-p1p2-v3` (P1 V3 + P2 V7, `IU4=1`) | `iommu=pt`, `DPM=high` | 1,122.75 | 1,173.05 (+74.9%) | 1,073.01 (+67.2%) | 1,010.57 | 918.22 (+58.1%) | 15.01 | `G=256` opt-in (`100%` 64K NIAH) |
+| **`next-all` IU4 FFN-only (`IU4=1, ATTN=0`)** | `iommu=pt`, `DPM=high` | 1,164.74 | **1,199.99** (+78.9%) | **1,130.35** (+76.1%) | **1,093.86** | **1,012.92** (+74.4%) | **15.02** | `0.0573` / `0.0238` KLD (`93.98%` / `96.73%` Top-1) |
+| **`next-all` IU4 FFN+Attn (`IU4=1, ATTN=1`, `f16` KV)** | `iommu=pt`, `DPM=high` | **1,347.07** (**+92.0%**) | **1,318.75** (**+96.6%**) | **1,222.60** (**+90.5%**) | **1,165.36** | **1,094.85** (**+88.5%**) | **15.01** | `0.0806` / `0.0356` KLD (**3/3 100% 64K NIAH**, `0.0000` decode) |
+| **`next-all` IU4 FFN+Attn + `Q8_0` KV** | `iommu=pt`, `DPM=high` | 1,323.02 | 1,281.92 | 1,175.89 | 1,107.46 | 1,017.07 | 14.78 | `Q8_0` KV: `0.000397` KLD (`99.58%` Top-1), **+23.0%** 35K DFlash2 decode |
 
 - **85.35 TOPS** sustained on IU4 FFN (`fused_glu_kernel` **87.01 TOPS**, `ffn_down` **82.22 TOPS**) — **2.12×** faster than baseline FP16 WMMA FFN (`40.32 TF`), reaching **76.7%** of the `111.3 TOPS` `v_wmma_i32_16x16x16_iu4` hardware ceiling ([bench/wmma_gfx1151_roofline.hip](bench/wmma_gfx1151_roofline.hip)).
+- **Unified `next-all` additions**: `fakv16` (`VGPR=190/192`, `0` spills) long-context GQA16 prefill FlashAttention, `Q_norm/K_norm → RoPE` fusion, `SIGMOID*attn_out + colscale F16` fusion before `o_proj`, 6-node FP16 FFN fusion, opt-in `LLAMA_IU4_ATTN=1` (`q/q_gate/o`), and native `Q8_0` KV-cache support in `gqa16_fa_hip_kernel` (`VGPR=186`, `0` spills, `+23.0%` DFlash2 decode at 35K context on Strix Halo: `40.4 → 49.7 t/s`).
 
 ### Forced-Output OpenCode DFlash2 Replays (Gorgon Halo, `--spec-draft-branch`)
 
@@ -59,10 +63,12 @@ On top of the `everything` (`ev4-replay`) integration baseline, Phases 0–3 tar
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
 | **1-Agent (`s15`, `w1-short`)** | `master` (`0d74e79f9`) | 275.32s | 65.09s | 37.95 t/s (19.9 / 74.2) | 152.3 ms | 0 (0.440s) | 1.00× |
 | | `ev4-replay` (`everything`) | 160.77s | 44.24s | 68.7 t/s (39.6 / 119.2) | 98.9 ms | 0 (0.312s) | 1.71× |
-| | **`prefill-p1p2-v3-replay`** (`IU4=1`) | **146.36s** | **30.67s** (-30.7%) | **69.2 t/s** (39.8 / 120.5) | **98.3 ms** | **0 (0.307s)** | **1.88×** |
+| | `prefill-p1p2-v3-replay` (`IU4=1`) | 146.36s | 30.67s (-30.7%) | 69.2 t/s (39.8 / 120.5) | 98.3 ms | 0 (0.307s) | 1.88× |
+| | **`next-all-replay`** (`IU4=1, ATTN=1`) | **144.91s** | **28.58s** (**-35.4%**) | **68.8 t/s** (39.5 / 119.8) | **98.6 ms** | **0 (0.308s)** | **1.90×** |
 | **4-Agent (`t15_7`, `w4-short`)** | `master` (`s7`, `0d74e79f9`) | 286.32s | 114.46s | 65.8 t/s (44.5 / 88.8) | 140.3 / 172.6 / 212.9 / 243.4 ms | 114 (1.745s) | 1.00× |
 | | `ev4-replay` (`everything`) | 160.48s | 69.74s | 127.9 t/s (89.8 / 167.9) | 100.8 / 103.8 / 124.1 / 134.8 ms | 39 (1.167s) | 1.78× |
-| | **`prefill-p1p2-v3-replay`** (`IU4=1`) | **135.95s** | **49.12s** (-29.6%) | **133.6 t/s** (94.7 / 174.1) | **99.2 / 102.3 / 115.5 / 125.2 ms** | **0 (0.838s)** | **2.11×** |
+| | `prefill-p1p2-v3-replay` (`IU4=1`) | 135.95s | 49.12s (-29.6%) | 133.6 t/s (94.7 / 174.1) | 99.2 / 102.3 / 115.5 / 125.2 ms | 0 (0.838s) | 2.11× |
+| | **`next-all-replay`** (`IU4=1, ATTN=1`) | **135.18s** | **46.17s** (**-33.8%**) | **130.3 t/s** (91.7 / 170.5) | **99.7 / 102.8 / 121.7 / 129.5 ms** | **0 (0.813s)** | **2.12×** |
 
 ### Phase 3 XDNA2 NPU Co-Prefill Experiment (Mixed Results by TDP Envelope)
 
@@ -76,10 +82,11 @@ We built full-K accumulating 32-core AIE2P `W4A4 G=256` XDNA2 kernels (`17.74 TO
 ### Prefill Runtime Flags & Host Tuning Notes
 
 - **Default (Lossless Phase 1 V3)**: `LLAMA_IU4_PREFILL=0` and `LLAMA_NPU_COPREFILL=0` by default (`0.0000` KLD). Use `-b 1024 -ub 1024 --no-mmap`.
-- **Opt-In Fast W4A4 Prefill**: set `LLAMA_IU4_PREFILL=1` (optional: `LLAMA_IU4_GROUP=256|128`, `LLAMA_IU4_MIN_M=256`, `LLAMA_IU4_SKIP_LAYERS`, `LLAMA_IU4_SKIP_PROJ`).
+- **Opt-In Fast W4A4 Prefill**: set `LLAMA_IU4_PREFILL=1` for FFN-only (`1,200 t/s` `pp2048`), and add `LLAMA_IU4_ATTN=1` for FFN+Attn (`q/q_gate/o`, `1,347 t/s` `pp512` / `1,319 t/s` `pp2048`, 3/3 64K NIAH, `0.0000` decode KLD). Optional: `LLAMA_IU4_GROUP=256|128`, `LLAMA_IU4_MIN_M=256`, `LLAMA_IU4_SKIP_LAYERS`, `LLAMA_IU4_SKIP_PROJ`.
+- **Native `Q8_0` KV-Cache**: pass `-ctk q8_0 -ctv q8_0` for `0.000397` KLD (`99.58%` Top-1) and `+23.0%` DFlash2 decode at 35K context (`gqa16_fa_hip_kernel<T, true>`).
 - **Opt-In XDNA2 NPU Co-Prefill**: set `LLAMA_IU4_PREFILL=1 LLAMA_NPU_COPREFILL=1 LLAMA_NPU_XCLBIN_DIR=<dir>` with `-b 2048 -ub 2048` (requires `iommu=pt` and `RLIMIT_MEMLOCK` >= 64 MiB — e.g. `<user> - memlock unlimited` in `/etc/security/limits.d/99-npu-memlock.conf`). Build the XDNA2 `.xclbin`s and `libglimmer_npu_xdna2.so` from source via [npu/README.md](npu/README.md).
 - **IOMMU & DPM**: `amd_iommu=off` adds +7.9–8.4% on pure-GPU IU4 over `iommu=pt`, but hard-disables `amdxdna`. Pinning `power_dpm_force_performance_level=high` keeps `sclk` at `2996–3000 MHz`.
-- **Delta patches** (against `cazlo/strix-llama.cpp` `everything` `4ca07960a`): [patches/prefill-p1-v3-delta.patch](patches/prefill-p1-v3-delta.patch), [patches/prefill-p2-v7-delta.patch](patches/prefill-p2-v7-delta.patch), [patches/p1p2-fix.patch](patches/p1p2-fix.patch) (required 1-line fix when combining P1 V3 + P2 V7), [patches/prefill-p3-npu-only.patch](patches/prefill-p3-npu-only.patch) (Phase 3 NPU-only delta), and [patches/prefill-p1p2p3-delta.patch](patches/prefill-p1p2p3-delta.patch) (combined P1+P2+P3).
+- **Delta patches** (against `cazlo/strix-llama.cpp` `everything` `4ca07960a`): **[patches/next-all-delta.patch](patches/next-all-delta.patch)** (recommended unified `next-all` patch combining all GPU + `fakv16` + `IU4_ATTN` + `Q8_0` KV gains), plus individual phase deltas [patches/prefill-p1-v3-delta.patch](patches/prefill-p1-v3-delta.patch), [patches/prefill-p2-v7-delta.patch](patches/prefill-p2-v7-delta.patch), [patches/p1p2-fix.patch](patches/p1p2-fix.patch), [patches/prefill-p3-npu-only.patch](patches/prefill-p3-npu-only.patch), and [patches/prefill-p1p2p3-delta.patch](patches/prefill-p1p2p3-delta.patch).
 
 ## Build it yourself
 
